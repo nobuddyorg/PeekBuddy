@@ -13,6 +13,8 @@
 //! - [`InterfaceWatch`]: arrival and removal of volume device interfaces.
 //! - [`PowerWatch`]: `PowerRegisterSuspendResumeNotification` in callback
 //!   form, which is the form that works with Modern Standby.
+//! - [`stop_with_volumes`]: ends the program when the volume of its exe or
+//!   its data goes away (#85).
 
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -232,6 +234,44 @@ impl Drop for HandleWatch {
         // context any more.
         drop(unsafe { Box::from_raw(self.context) });
     }
+}
+
+/// Whether `notice`, for the volume a program runs from (its exe or its
+/// data), means the program has to end: the volume is going away. A lock,
+/// a failed query and the rest leave it running.
+#[must_use]
+pub const fn ends_the_volume(notice: Notice) -> bool {
+    matches!(
+        notice,
+        Notice::QueryRemove | Notice::RemovePending | Notice::RemoveComplete | Notice::Dismount
+    )
+}
+
+/// Calls `stop` once when the volume of one of `dirs` (`\\?\` paths) is
+/// going away ([`ends_the_volume`]), so that a program running from a USB
+/// drive or keeping its data there ends and "Safely Remove Hardware" can go
+/// on (#85). `stop` runs on a system thread and must only post (close a
+/// window). Returns how many of `dirs` are watched; one that cannot be opened
+/// is skipped.
+///
+/// The registrations are never dropped: they live until the process ends, so
+/// no callback can wait for its own unregistration, and the process ending
+/// is what closes their handles.
+pub fn stop_with_volumes(dirs: &[Vec<u16>], stop: Arc<dyn Fn() + Send + Sync>) -> usize {
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handler: Arc<NoticeHandler> = Arc::new(move |notice| {
+        if ends_the_volume(notice) && !fired.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            stop();
+        }
+    });
+    let mut watched = 0;
+    for dir in dirs {
+        if let Ok(watch) = HandleWatch::register(dir, Arc::clone(&handler)) {
+            Box::leak(Box::new(watch));
+            watched += 1;
+        }
+    }
+    watched
 }
 
 /// The handler of an [`InterfaceWatch`]: `true` for an arrival.
