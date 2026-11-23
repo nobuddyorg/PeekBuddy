@@ -97,3 +97,54 @@ fn registrations_can_be_made_and_dropped_repeatedly() {
     // Nothing happened to the volume of the temp directory.
     assert_eq!(seen.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn only_a_volume_going_away_ends_the_program() {
+    use peekbuddy_win::pnp::ends_the_volume;
+    for notice in [
+        Notice::QueryRemove,
+        Notice::RemovePending,
+        Notice::RemoveComplete,
+        Notice::Dismount,
+    ] {
+        assert!(ends_the_volume(notice), "{notice:?}");
+    }
+    for notice in [
+        Notice::QueryRemoveFailed,
+        Notice::Lock,
+        Notice::LockFailed,
+        Notice::Unlock,
+        Notice::DismountFailed,
+        Notice::Mount,
+        Notice::FveChange,
+    ] {
+        assert!(!ends_the_volume(notice), "{notice:?}");
+    }
+}
+
+#[test]
+fn the_volumes_of_existing_folders_are_watched_and_a_missing_one_skipped() {
+    use peekbuddy_win::pnp::stop_with_volumes;
+    let long = |path: &std::path::Path| {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        to_long_path(&wide).unwrap()
+    };
+    let temp = std::env::temp_dir();
+    let exe_dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let missing = temp.join(format!("pb-pnp-missing-{}", std::process::id()));
+    let stops = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&stops);
+    let watched = stop_with_volumes(
+        &[long(&temp), long(&exe_dir), long(&missing)],
+        Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    assert_eq!(watched, 2);
+    // Nothing is going away: nothing is stopped.
+    assert_eq!(stops.load(Ordering::Relaxed), 0);
+}
