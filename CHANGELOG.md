@@ -3,6 +3,12 @@
 All notable changes to PeekBuddy are in this file. It is generated from the
 commit messages by release-plz and git-cliff.
 
+## [1.2.0] - 2026-11-28
+
+### Features (1.2.0)
+
+- Quit when the drive of the exe or data goes ([#608](https://github.com/nobuddyorg/PeekBuddy/pull/608))
+
 ## [1.1.1] - 2026-11-22
 
 A maintenance release: dependency updates and test fixes, no change in what
