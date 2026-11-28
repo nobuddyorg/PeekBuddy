@@ -1193,6 +1193,34 @@ pub fn run(options: Options) -> std::io::Result<()> {
     fail(&data_dir, &failures.join("\n"))
 }
 
+/// Closes the window when the volume of the exe or of the data folder is
+/// going away (#85): a portable copy on a USB drive lets go of the drive, so
+/// "Safely Remove Hardware" works once the engine has quit too.
+fn close_with_own_volumes(ctx: egui::Context, data_dir: &Path) {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut dirs = vec![data_dir.to_path_buf()];
+    if let Some(folder) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        dirs.push(folder);
+    }
+    let long: Vec<Vec<u16>> = dirs
+        .iter()
+        .filter_map(|dir| {
+            let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            peekbuddy_win::io::path::to_long_path(&wide).ok()
+        })
+        .collect();
+    peekbuddy_win::pnp::stop_with_volumes(
+        &long,
+        Arc::new(move || {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }),
+    );
+}
+
 /// The renderer or the window could not start: tells the user in a message
 /// box and puts the error in the log.
 fn fail(data_dir: &Path, error: &str) -> std::io::Result<()> {
@@ -1227,6 +1255,7 @@ fn creator(
             show_signal,
             Arc::clone(&show_requested),
         )?;
+        close_with_own_volumes(cc.egui_ctx.clone(), &options.data_dir);
         if let Some(probe) = &options.probe {
             spawn_probe(
                 cc.egui_ctx.clone(),

@@ -234,6 +234,12 @@ jobs:
         env:
           PEEKBUDDY_VHD_TESTS: "1"
           PEEKBUDDY_VHD_NOTES: ${{ runner.temp }}\vhd-notes.txt
+      # The data folder on a vdisk that is detached (#85): the engine quits
+      # through its shutdown and does not hold the disk.
+      - name: Data folder on a removed drive (#85)
+        run: cargo nextest run --locked --profile ci -p peekbuddy -E 'binary(fs_serial_vhd_data)'
+        env:
+          PEEKBUDDY_VHD_TESTS: "1"
       # A real full volume (#266): the store on a small vdisk filled to the
       # last byte, then freed.
       - name: Full volume (#266)

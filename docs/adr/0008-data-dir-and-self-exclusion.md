@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-10-22
-- Implemented or verified by: #59, #62, #40
+- Implemented or verified by: #59, #62, #40, #85
 
 ## Context and problem statement
 
@@ -37,6 +37,22 @@ Chosen option 2.
 
 - Good: no feedback loop; per-user isolation by Windows ACLs.
 - Bad: two locations to document.
+
+## Amendment: a drive that goes away (#85, 2026-11-28)
+
+A portable copy runs from, and writes to, a removable drive. While it runs,
+its exe image, its database and its log are open on that drive, so "Safely
+Remove Hardware" could not finish. The engine and the viewer now register for
+the volumes of the exe's folder and of the data directory
+(`peekbuddy_win::pnp::stop_with_volumes`). On a query remove, a remove or a
+dismount of either volume the engine closes its hidden window, which runs the
+normal shutdown (flush, commit, close the database) and ends the process; the
+viewer closes its window. The callbacks only post, as every Plug and Play
+callback here does: the removal goes on at once or, while the processes are
+still ending, on a second try. A lock or a refused query leaves PeekBuddy
+running. The registrations live until the process ends, so no callback can
+wait for its own unregistration. FAT and exFAT roots already fall back to the
+plain `ReadDirectoryChangesW` class (F4, `rdcw.rs`).
 
 ## Evidence
 
