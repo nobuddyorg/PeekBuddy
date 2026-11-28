@@ -436,7 +436,13 @@ fn triggers_during_a_walk_become_one_follow_up() {
     let gate = Gate::new(false);
     let (mut reconciler, log) = start(&scratch, &gate);
     reconciler.trigger(ROOT, Some(GapReason::BufferOverflow));
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait until the walk is parked on its first row: triggers sent before it
+    // is picked up merge into that walk instead of a follow-up.
+    let until = Instant::now() + Duration::from_secs(60);
+    while !gate.parked.load(Ordering::Acquire) {
+        assert!(Instant::now() < until, "the walk never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     for _ in 0..4 {
         reconciler.trigger(ROOT, Some(GapReason::RingFull));
     }
