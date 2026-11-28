@@ -5,6 +5,11 @@
 mode). It is versioned, validated strictly and written atomically. Hand edits
 take effect on the next start: nothing watches the file.
 
+When the drive of the exe or of the data directory is about to go away (a
+portable copy on a USB drive and "Safely Remove Hardware", or a detached
+virtual disk), the engine runs its normal shutdown and quits, and the viewer
+closes its window, so PeekBuddy does not hold the drive (#85, ADR 0008).
+
 ## Rules
 
 - `version` is required. This build reads and writes version **1**.
