@@ -5,9 +5,32 @@ commit messages by release-plz and git-cliff.
 
 ## [1.2.0] - 2026-11-28
 
+Two additions from the backlog (#85): the viewer hashes a selected file on
+demand, and a portable copy on a USB drive lets go of the drive when it is
+removed. Known limitations, unchanged since 1.0.0:
+
+- The build is unsigned: Windows SmartScreen warns on the first run and Smart
+  App Control blocks it. Check the download with `SHA256SUMS` and
+  `gh attestation verify` (see the README).
+- Watching a network share (UNC path) is not supported.
+- Windows 10 is best effort; Windows 11 is the target.
+- arm64 is validated in CI only, on no arm64 device.
+
 ### Features (1.2.0)
 
+- Hash a row's file on demand: SHA-256 in the details pane, cancellable, never for cloud placeholders ([#591](https://github.com/nobuddyorg/PeekBuddy/pull/591))
 - Quit when the drive of the exe or data goes ([#608](https://github.com/nobuddyorg/PeekBuddy/pull/608))
+
+### Refactor (1.2.0)
+
+- Share the own-volume watch in pnp ([#611](https://github.com/nobuddyorg/PeekBuddy/pull/611))
+
+### Tests (1.2.0)
+
+- Kill the store and core survivors ([#587](https://github.com/nobuddyorg/PeekBuddy/pull/587))
+- Kill the engine log and spawn survivors ([#589](https://github.com/nobuddyorg/PeekBuddy/pull/589))
+- Kill the peekbuddy-win survivors ([#590](https://github.com/nobuddyorg/PeekBuddy/pull/590))
+- Wait for the parked walk before triggering ([#609](https://github.com/nobuddyorg/PeekBuddy/pull/609))
 
 ## [1.1.1] - 2026-11-22
 
