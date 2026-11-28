@@ -148,3 +148,21 @@ fn the_volumes_of_existing_folders_are_watched_and_a_missing_one_skipped() {
     // Nothing is going away: nothing is stopped.
     assert_eq!(stops.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn the_data_folder_and_the_exe_folder_are_both_watched() {
+    use peekbuddy_win::pnp::stop_with_own_volumes;
+    let stops = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&stops);
+    let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    assert_eq!(
+        stop_with_own_volumes(&std::env::temp_dir(), Arc::clone(&stop)),
+        2
+    );
+    // A data folder that does not exist yet leaves the exe folder.
+    let missing = std::env::temp_dir().join(format!("pb-pnp-nodata-{}", std::process::id()));
+    assert_eq!(stop_with_own_volumes(&missing, stop), 1);
+    assert_eq!(stops.load(Ordering::Relaxed), 0);
+}

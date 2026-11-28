@@ -13,8 +13,8 @@
 //! - [`InterfaceWatch`]: arrival and removal of volume device interfaces.
 //! - [`PowerWatch`]: `PowerRegisterSuspendResumeNotification` in callback
 //!   form, which is the form that works with Modern Standby.
-//! - [`stop_with_volumes`]: ends the program when the volume of its exe or
-//!   its data goes away (#85).
+//! - [`stop_with_volumes`] and [`stop_with_own_volumes`]: end the program
+//!   when the volume of its exe or its data goes away (#85).
 
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -272,6 +272,30 @@ pub fn stop_with_volumes(dirs: &[Vec<u16>], stop: Arc<dyn Fn() + Send + Sync>) -
         }
     }
     watched
+}
+
+/// [`stop_with_volumes`] for `data_dir` and the folder of the running exe,
+/// the two places a portable copy holds open. Returns how many are watched.
+pub fn stop_with_own_volumes(
+    data_dir: &std::path::Path,
+    stop: Arc<dyn Fn() + Send + Sync>,
+) -> usize {
+    use std::os::windows::ffi::OsStrExt as _;
+    let mut dirs = vec![data_dir.to_path_buf()];
+    if let Some(folder) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    {
+        dirs.push(folder);
+    }
+    let long: Vec<Vec<u16>> = dirs
+        .iter()
+        .filter_map(|dir| {
+            let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+            crate::io::path::to_long_path(&wide).ok()
+        })
+        .collect();
+    stop_with_volumes(&long, stop)
 }
 
 /// The handler of an [`InterfaceWatch`]: `true` for an arrival.

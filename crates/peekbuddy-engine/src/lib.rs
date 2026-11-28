@@ -895,8 +895,10 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
     }
 
     /// What closes the hidden window, and so runs the shutdown, from outside:
-    /// Ctrl+C for a console engine, and the drive of the exe or the data going
-    /// away.
+    /// Ctrl+C for a console engine, and the volume of the exe or of the data
+    /// folder going away (#85): a portable copy on a USB drive closes its
+    /// database and quits, so "Safely Remove Hardware" works (at the latest
+    /// on a second try, once the process is gone).
     fn close_on_outside_events(
         options: &Options,
         data: &DataDir,
@@ -905,32 +907,9 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
         if options.headless || options.probe.is_some() {
             close_window_on_ctrl_c(hidden.handle())?;
         }
-        stop_with_own_volumes(data, hidden.handle());
-        Ok(())
-    }
-
-    /// Ends the engine through its normal shutdown when the volume of its exe
-    /// or of its data folder is going away (#85): a portable copy on a USB
-    /// drive closes its database and quits, so "Safely Remove Hardware" works
-    /// (at the latest on a second try, once the process is gone).
-    fn stop_with_own_volumes(data: &DataDir, window: peekbuddy_win::window::WindowHandle) {
-        use std::os::windows::ffi::OsStrExt as _;
-        let mut dirs = vec![data.root.clone()];
-        if let Some(folder) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-        {
-            dirs.push(folder);
-        }
-        let long: Vec<Vec<u16>> = dirs
-            .iter()
-            .filter_map(|dir| {
-                let wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-                peekbuddy_win::io::path::to_long_path(&wide).ok()
-            })
-            .collect();
-        peekbuddy_win::pnp::stop_with_volumes(
-            &long,
+        let window = hidden.handle();
+        peekbuddy_win::pnp::stop_with_own_volumes(
+            &data.root,
             Arc::new(move || {
                 crate::instrument::log(
                     "the drive of PeekBuddy or its data is going away: stopping",
@@ -938,6 +917,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
                 let _ = window.post_close();
             }),
         );
+        Ok(())
     }
 
     /// The shutdown step that unregisters the ETW provider.
