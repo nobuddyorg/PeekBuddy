@@ -237,11 +237,8 @@ fn filter(c: &mut Criterion) {
             let mut recorded = 0u32;
             for name in &names {
                 let mut marked = event;
-                recorded += u32::from(set.mark(
-                    black_box(&mut marked),
-                    WideStr::new(name),
-                    &mut scratch,
-                ));
+                recorded +=
+                    u32::from(set.mark(black_box(&mut marked), WideStr::new(name), &mut scratch));
             }
             recorded
         });
