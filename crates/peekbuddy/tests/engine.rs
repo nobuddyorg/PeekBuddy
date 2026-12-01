@@ -275,6 +275,9 @@ fn a_first_start_writes_the_default_settings_and_a_corrupt_file_survives() {
     let text = std::fs::read_to_string(data.join("settings.toml")).unwrap();
     assert!(text.contains("version = 1"), "{text}");
     assert!(text.contains("first_run = true"), "{text}");
+    // #615: a new install has the documented retention caps.
+    assert!(text.contains("max_age_days = 30"), "{text}");
+    assert!(text.contains("max_total_mb = 2048"), "{text}");
     quit(window, &mut first.0);
 
     // A corrupt file: the engine still starts and leaves it byte for byte.

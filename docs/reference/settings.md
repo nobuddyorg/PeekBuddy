@@ -36,7 +36,7 @@ closes its window, so PeekBuddy does not hold the drive (#85, ADR 0008).
 | `[general] theme` | `system`, `light`, `dark` | `system` | |
 | `[general] first_run` | bool | true | cleared by onboarding (#70) |
 | `[general] desktop_notifications` | bool | false | rule notifications as Windows toasts; creates the Start-menu shortcut `PeekBuddy.lnk` that toasts need, and removes it when turned off (#81). Takes effect when the engine starts |
-| `[store] max_age_days` | integer 1-36500 | 30 in a new file | no cap when absent; a segment whose newest event is older goes |
+| `[store] max_age_days` | integer 1-36500 | 30 in a new file | no cap when absent; a segment whose newest event is older goes. A file from an older build without caps keeps none (retention deletes history); the Settings tab says so while every cap is empty |
 | `[store] max_total_mb` | integer >= 1 | 2048 in a new file | no cap when absent; the oldest segments go while the total is over |
 | `[store] max_rows` | integer >= 1 | none | no cap when absent; counted over all segments |
 | `[view] coalesce_ms` | integer 50-500 | 150 | |

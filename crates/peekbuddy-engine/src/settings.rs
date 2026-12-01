@@ -116,7 +116,7 @@ pub fn load_or_create(data: &DataDir) -> LoadedSettings {
             Err(_) => return invalid(String::from("the file is not valid UTF-8")),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let defaults = Settings::default();
+            let defaults = settings::first_run();
             let written = settings::to_toml(&defaults)
                 .map_err(std::io::Error::other)
                 .and_then(|text| peekbuddy_win::atomic::write_atomic(path, text.as_bytes()));
@@ -210,7 +210,7 @@ pub fn inspect(path: &Path, data_dir: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use peekbuddy_core::settings::Settings;
+    use peekbuddy_core::settings::{self, Settings};
 
     use super::{State, inspect, load_or_create, persist_migration};
     use crate::datadir::DataDir;
@@ -230,7 +230,9 @@ mod tests {
         let data = data("first");
         let first = load_or_create(&data);
         assert_eq!(first.state, State::Created);
-        assert_eq!(first.settings, Settings::default());
+        assert_eq!(first.settings, settings::first_run());
+        assert_eq!(first.settings.store.max_age_days, Some(30));
+        assert_eq!(first.settings.store.max_total_mb, Some(2048));
         assert!(data.settings.is_file());
         let second = load_or_create(&data);
         assert_eq!(
@@ -240,6 +242,27 @@ mod tests {
             }
         );
         assert!(second.settings.general.first_run);
+        assert_eq!(second.settings, first.settings);
+        clean(&data);
+    }
+
+    /// #615: retention deletes history, so a file written by an older build
+    /// without caps keeps none: the engine reads it and leaves it as it is.
+    #[test]
+    fn an_existing_file_without_caps_is_left_without_caps() {
+        let data = data("uncapped");
+        let text = "version = 1\n[general]\nfirst_run = false\n[store]\n";
+        std::fs::write(&data.settings, text).unwrap();
+        let loaded = load_or_create(&data);
+        assert_eq!(
+            loaded.state,
+            State::Loaded {
+                migrated_from: None
+            }
+        );
+        assert_eq!(loaded.settings.store.max_age_days, None);
+        assert_eq!(loaded.settings.store.max_total_mb, None);
+        assert_eq!(std::fs::read_to_string(&data.settings).unwrap(), text);
         clean(&data);
     }
 
