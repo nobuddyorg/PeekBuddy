@@ -28,6 +28,22 @@ pub enum Tab {
     Settings,
 }
 
+impl Tab {
+    /// The tab of a `--tab` name (`log`, `watches`, `changes`, `stats`,
+    /// `settings`), for the command line and the tray (#629).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "log" => Some(Self::Log),
+            "watches" => Some(Self::Watches),
+            "changes" => Some(Self::Changes),
+            "stats" => Some(Self::Stats),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+}
+
 /// The shape in front of a state's label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {

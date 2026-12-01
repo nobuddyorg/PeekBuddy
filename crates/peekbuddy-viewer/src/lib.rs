@@ -95,6 +95,9 @@ pub struct Options {
     pub engine_args: Vec<OsString>,
     /// Name of the event a second launch raises to bring this window up.
     pub show_event: String,
+    /// The tab to start on (`--tab`); a second launch that asks for the
+    /// Settings tab raises [`settings_event`] of [`Options::show_event`].
+    pub tab: Option<watches::Tab>,
     /// The window title: `PeekBuddy`, or [`isolated_title`].
     pub title: String,
     /// The milestones table of this process (F7).
@@ -103,6 +106,13 @@ pub struct Options {
     pub probe: Option<Probe>,
     /// What the About section shows about this build.
     pub about: settings_ui::About,
+}
+
+/// The name of the event a second launch raises to switch the open viewer to
+/// its Settings tab (#629), derived from the show event.
+#[must_use]
+pub fn settings_event(show_event: &str) -> String {
+    format!("{show_event}.Settings")
 }
 
 /// Runs the viewer window until it is closed.
@@ -146,6 +156,7 @@ mod tests {
             exe: "peekbuddy.exe".into(),
             engine_args: Vec::new(),
             show_event: String::from("event"),
+            tab: None,
             title: String::from("PeekBuddy"),
             table: Arc::new(MilestoneTable::new()),
             probe: None,

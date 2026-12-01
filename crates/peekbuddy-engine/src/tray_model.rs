@@ -398,6 +398,9 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
 pub trait Actions {
     /// Open the viewer, or focus the running one.
     fn open_viewer(&mut self);
+    /// Open the viewer on its Settings tab, or switch the open one to it
+    /// (#629).
+    fn open_settings(&mut self);
     /// Show the data folder in Explorer.
     fn open_data_folder(&mut self);
     /// Shut the engine down.
@@ -421,7 +424,11 @@ pub trait Actions {
 pub fn dispatch(state: &mut TrayState, command: Command, actions: &mut dyn Actions) -> bool {
     match command {
         Command::Refresh => true,
-        Command::OpenViewer | Command::OpenSettings => {
+        Command::OpenSettings => {
+            actions.open_settings();
+            false
+        }
+        Command::OpenViewer => {
             actions.open_viewer();
             false
         }
@@ -776,6 +783,9 @@ mod tests {
         fn open_viewer(&mut self) {
             self.calls.push(String::from("viewer"));
         }
+        fn open_settings(&mut self) {
+            self.calls.push(String::from("settings"));
+        }
         fn open_data_folder(&mut self) {
             self.calls.push(String::from("folder"));
         }
@@ -808,7 +818,7 @@ mod tests {
         }
         assert_eq!(
             actions.calls,
-            ["viewer", "viewer", "folder", "mark", "quit"]
+            ["viewer", "settings", "folder", "mark", "quit"]
         );
     }
 

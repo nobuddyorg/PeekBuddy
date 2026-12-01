@@ -56,6 +56,8 @@ pub struct Invocation {
     pub full: bool,
     /// `--viewer-probe`: open the viewer, leave it idle, report, close.
     pub viewer_probe: Option<ViewerProbe>,
+    /// `--tab <name>`: the viewer tab to show (#629).
+    pub viewer_tab: Option<String>,
 }
 
 impl Invocation {
@@ -66,6 +68,7 @@ impl Invocation {
             engine: Options::default(),
             full: false,
             viewer_probe: None,
+            viewer_tab: None,
         }
     }
 }
@@ -87,6 +90,8 @@ pub enum Error {
     OrphanFlag(&'static str),
     /// Flags of one role together with another role.
     RoleFlagsMixed,
+    /// `--tab` with a name that is no tab.
+    UnknownTab(String),
 }
 
 impl std::fmt::Display for Error {
@@ -101,6 +106,10 @@ impl std::fmt::Display for Error {
                  or --diagnostics"
             ),
             Self::OrphanFlag(flag) => write!(f, "{flag} needs its command"),
+            Self::UnknownTab(name) => write!(
+                f,
+                "--tab {name} is no tab: log, watches, changes, stats or settings"
+            ),
             Self::RoleFlagsMixed => write!(
                 f,
                 "--viewer, --diagnostics and the engine flags exclude each other"
@@ -135,6 +144,30 @@ fn attach_probe_flags(
     Ok(())
 }
 
+/// The role of the flags, and whether the engine flags go with it.
+fn role_of(
+    (viewer, diagnostics, ping): (bool, bool, bool),
+    options: &Options,
+) -> Result<Role, Error> {
+    let role = match (viewer, diagnostics, ping) {
+        (true, false, false) => Role::Viewer,
+        (false, true, false) => Role::Diagnostics,
+        (false, false, true) => Role::Ping,
+        (false, false, false) => Role::Engine,
+        _ => return Err(Error::RoleFlagsMixed),
+    };
+    // `--data-dir` selects the engine a ping, the viewer or the diagnostics
+    // talk to (an isolated one); no other engine flag goes with those roles.
+    let isolated = Options {
+        data_dir: options.data_dir.clone(),
+        ..Options::default()
+    };
+    if role != Role::Engine && *options != isolated {
+        return Err(Error::RoleFlagsMixed);
+    }
+    Ok(role)
+}
+
 /// Parses the arguments after the program name.
 ///
 /// # Errors
@@ -148,6 +181,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
     let mut probe_out = None;
     let mut viewer_probe = None;
     let mut scroll = false;
+    let mut viewer_tab = None;
     let mut options = Options::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -180,6 +214,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
                 });
             }
             "--viewer-probe-scroll" => scroll = true,
+            "--tab" => {
+                let value = args.next().ok_or(Error::MissingValue("--tab"))?;
+                if peekbuddy_viewer::watches::Tab::from_name(&value).is_none() {
+                    return Err(Error::UnknownTab(value));
+                }
+                viewer_tab = Some(value);
+            }
             "--perf-probe-out" => {
                 let value = args.next().ok_or(Error::MissingValue("--perf-probe-out"))?;
                 probe_out = Some(PathBuf::from(value));
@@ -200,6 +241,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
     if viewer_probe.is_some() && !viewer {
         return Err(Error::OrphanFlag("--viewer-probe"));
     }
+    if viewer_tab.is_some() && !viewer {
+        return Err(Error::OrphanFlag("--tab"));
+    }
     if options.tray && !options.headless {
         return Err(Error::OrphanFlag("--tray"));
     }
@@ -215,27 +259,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
     {
         return Err(Error::DataDirNeedsHeadless);
     }
-    let role = match (viewer, diagnostics, ping) {
-        (true, false, false) => Role::Viewer,
-        (false, true, false) => Role::Diagnostics,
-        (false, false, true) => Role::Ping,
-        (false, false, false) => Role::Engine,
-        _ => return Err(Error::RoleFlagsMixed),
-    };
-    // `--data-dir` selects the engine a ping, the viewer or the diagnostics
-    // talk to (an isolated one); no other engine flag goes with those roles.
-    let isolated = Options {
-        data_dir: options.data_dir.clone(),
-        ..Options::default()
-    };
-    if role != Role::Engine && options != isolated {
-        return Err(Error::RoleFlagsMixed);
-    }
+    let role = role_of((viewer, diagnostics, ping), &options)?;
     Ok(Invocation {
         role,
         engine: options,
         full,
         viewer_probe,
+        viewer_tab,
     })
 }
 
@@ -447,6 +477,21 @@ mod tests {
         assert_eq!(
             parse(args(&["--diagnostics", "--viewer"])),
             Err(Error::RoleFlagsMixed)
+        );
+    }
+
+    /// #629: `--tab` names a viewer tab and needs `--viewer`.
+    #[test]
+    fn the_viewer_takes_a_tab() {
+        let invocation = parse(args(&["--viewer", "--tab", "settings"])).unwrap();
+        assert_eq!(invocation.viewer_tab.as_deref(), Some("settings"));
+        assert_eq!(
+            parse(args(&["--viewer", "--tab", "nope"])),
+            Err(Error::UnknownTab(String::from("nope")))
+        );
+        assert_eq!(
+            parse(args(&["--tab", "log"])),
+            Err(Error::OrphanFlag("--tab"))
         );
     }
 }
