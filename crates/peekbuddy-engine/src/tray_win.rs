@@ -42,6 +42,15 @@ impl Actions for RealActions {
         crate::instrument::spawn_viewer(&self.exe, &self.viewer_args);
     }
 
+    fn open_settings(&mut self) {
+        let mut args = self.viewer_args.clone();
+        args.extend([
+            std::ffi::OsString::from("--tab"),
+            std::ffi::OsString::from("settings"),
+        ]);
+        crate::instrument::spawn_viewer(&self.exe, &args);
+    }
+
     fn open_data_folder(&mut self) {
         let _ = std::process::Command::new("explorer.exe")
             .arg(plain(&self.data_root))

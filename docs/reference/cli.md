@@ -29,6 +29,7 @@ redirected output) and exits with code 2.
 | `--viewer-probe-scroll` | viewer, with `--viewer-probe` | Scrolls the log with the wheel for the probe's seconds instead of leaving it alone, and reports the frame times ([viewer](viewer.md#scrolling---viewer-probe-scroll)). |
 | `--perf-probe-out <file>` | either probe | Writes the probe's JSON to `<file>` instead of standard output. |
 | `--full` | `--diagnostics` | See above. |
+| `--tab <name>` | viewer | Opens the viewer on the tab `log`, `watches`, `changes`, `stats` or `settings`. With a viewer already open, `settings` switches it to its Settings tab; the tray's **Settings** does that (#629). |
 
 ## Exit codes
 

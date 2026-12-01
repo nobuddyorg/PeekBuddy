@@ -100,11 +100,20 @@ fn run_viewer(invocation: &Invocation, table: &Arc<MilestoneTable>) -> std::io::
         ),
     };
     let show_event = format!("{VIEWER_EVENT}{suffix}");
+    let tab = invocation
+        .viewer_tab
+        .as_deref()
+        .and_then(peekbuddy_viewer::watches::Tab::from_name);
     let Some(_instance) = SingleInstance::acquire(&format!("{VIEWER_MUTEX}{suffix}"))? else {
         // A viewer is open: let it take the foreground, then leave. Failing
         // to reach it is not worth an error; the user clicked twice.
         peekbuddy_win::chrome::allow_any_foreground();
-        let _ = peekbuddy_win::signal::Signal::open(&show_event).and_then(|event| event.raise());
+        let event = if tab == Some(peekbuddy_viewer::watches::Tab::Settings) {
+            peekbuddy_viewer::settings_event(&show_event)
+        } else {
+            show_event
+        };
+        let _ = peekbuddy_win::signal::Signal::open(&event).and_then(|event| event.raise());
         return Ok(());
     };
     peekbuddy_viewer::run(peekbuddy_viewer::Options {
@@ -114,6 +123,7 @@ fn run_viewer(invocation: &Invocation, table: &Arc<MilestoneTable>) -> std::io::
         exe,
         engine_args,
         show_event,
+        tab,
         title,
         table: Arc::clone(table),
         probe: invocation.viewer_probe.clone(),
@@ -130,6 +140,7 @@ fn run_viewer(invocation: &Invocation, table: &Arc<MilestoneTable>) -> std::io::
         exe: PathBuf::new(),
         engine_args: Vec::new(),
         show_event: String::new(),
+        tab: None,
         title: String::new(),
         table: Arc::clone(table),
         probe: invocation.viewer_probe.clone(),
@@ -299,6 +310,7 @@ mod tests {
             engine: peekbuddy_engine::Options::default(),
             full: false,
             viewer_probe: None,
+            viewer_tab: None,
         };
         run(
             &invocation,
