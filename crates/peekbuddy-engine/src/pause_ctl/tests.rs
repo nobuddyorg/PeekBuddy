@@ -402,6 +402,39 @@ fn applied_settings_keep_the_watches_and_a_later_pause_does_not_undo_them() {
     assert!(!again.watches[0].enabled);
 }
 
+/// #616: rules from the settings screen are saved, and the answer says
+/// they wait for the next start; one that names a watch the engine does not
+/// have is refused and nothing is written.
+#[test]
+fn applied_rules_are_saved_and_wait_for_the_next_start() {
+    use peekbuddy_core::rules::Rule;
+
+    let (ctl, _rows, path) = ctl("apply-rules", vec![watch("a", true)], true);
+    let rule = Rule {
+        name: String::from("new"),
+        watches: vec![String::from("a")],
+        ..Rule::default()
+    };
+    let mut new = Settings {
+        rules: vec![rule.clone()],
+        ..Settings::default()
+    };
+    assert_eq!(ctl.apply_settings(&new), Ok(true));
+    assert_eq!(reload(&path).rules, std::slice::from_ref(&rule));
+    // A pause writes the file from the control's state, which has the rule.
+    ctl.set_watch("a", true).unwrap();
+    assert_eq!(reload(&path).rules, [rule]);
+    // Back to the rules the engine runs: nothing waits.
+    assert_eq!(ctl.apply_settings(&Settings::default()), Ok(false));
+    assert_eq!(reload(&path).rules, []);
+
+    let before = std::fs::read_to_string(&path).unwrap();
+    new.rules[0].watches = vec![String::from("gone")];
+    let refused = ctl.apply_settings(&new).unwrap_err();
+    assert!(refused.contains("gone"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
 #[test]
 fn settings_from_a_newer_version_are_not_applied() {
     let (ctl, _rows, path) = ctl("apply-newer", vec![watch("a", true)], false);
