@@ -135,8 +135,14 @@ fn exercise(class: Class, info_class: i32, tag: &str) {
     let Some(bytes) = capture(&dir, info_class, move || {
         std::fs::write(target.join("héllo wörld.txt"), b"data").unwrap();
     }) else {
-        // Only the full class (Windows 11 22H2+) may be missing.
-        assert_eq!(class, Class::Full, "class {info_class} rejected");
+        // The full class (Windows 11 22H2+) may be missing anywhere; the
+        // extended one only on a volume that is not NTFS (some hosted
+        // runners keep RUNNER_TEMP on one). The plain class never is.
+        let fs = peekbuddy_win::fs::file_system_name(&dir).unwrap_or_default();
+        assert!(
+            class == Class::Full || (class == Class::Extended && fs != "NTFS"),
+            "class {info_class} rejected on {fs}"
+        );
         return;
     };
     let mut names = Vec::new();
