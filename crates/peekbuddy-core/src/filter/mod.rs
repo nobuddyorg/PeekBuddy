@@ -695,6 +695,17 @@ impl FilterSet {
             .map_or(self.options.default_case, |&(_, mode)| mode)
     }
 
+    /// Evaluates `ev` as [`FilterSet::eval`] does and marks it: an event a
+    /// rule hides in views gets [`Flags::EXCLUDED`], which the default view
+    /// hides (#614). `false` when the event is never recorded.
+    pub fn mark(&self, ev: &mut Event, name: WideStr<'_>, scratch: &mut Scratch) -> bool {
+        let verdict = self.eval(ev, name, scratch);
+        if verdict.record && !verdict.visible {
+            ev.flags = ev.flags.union(Flags::EXCLUDED);
+        }
+        verdict.record
+    }
+
     /// Evaluates one event whose delivered name is `name`.
     pub fn eval(&self, ev: &Event, name: WideStr<'_>, scratch: &mut Scratch) -> Verdict {
         self.eval_with_resolved(ev, name, None, scratch)

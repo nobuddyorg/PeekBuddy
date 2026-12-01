@@ -70,5 +70,7 @@ the gap row exists: it says where the log is incomplete.
 - Leave it alone: gaps close themselves.
 - If a watch stays **Lost**, check that the folder exists and the drive is
   connected; PeekBuddy keeps trying and records when it is back.
-- If the same folder overflows often, watch a smaller part of it, or exclude
-  the noisy subfolders (a build output, a cache) in the watch's filters.
+- If the same folder overflows often, watch a smaller part of it. Excluding
+  the noisy subfolders (a build output, a cache) in the watch's filters hides
+  their rows in the view but does not help: Windows still reports every
+  change, and PeekBuddy still records it.

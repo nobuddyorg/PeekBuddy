@@ -141,8 +141,14 @@ impl Flags {
     pub const NAME_UNRESOLVED: Self = Self(1 << 4);
     /// A gap row follows this event.
     pub const GAP_FOLLOWS: Self = Self(1 << 5);
+    /// What a fresh view hides: cloud sync churn and the rows the filters of
+    /// the settings exclude.
+    pub const HIDDEN_BY_DEFAULT: Self = Self(Self::CLOUD_CHURN.0 | Self::EXCLUDED.0);
+    /// A filter rule of the settings (a preset, an exclude glob or regex)
+    /// hides it in views; it is recorded like any other row (#614).
+    pub const EXCLUDED: Self = Self(1 << 6);
 
-    const ALL_BITS: u16 = 0b11_1111;
+    const ALL_BITS: u16 = 0b111_1111;
 
     /// The raw bits.
     #[must_use]
@@ -275,6 +281,7 @@ pub(crate) mod tests {
             (Flags::SHORT_DUP, 0x08),
             (Flags::NAME_UNRESOLVED, 0x10),
             (Flags::GAP_FOLLOWS, 0x20),
+            (Flags::EXCLUDED, 0x40),
         ];
         for (flag, bits) in all {
             assert_eq!(flag.bits(), bits);
@@ -288,7 +295,7 @@ pub(crate) mod tests {
     fn flags_reject_undefined_bits() {
         assert_eq!(Flags::from_bits(0), Some(Flags::NONE));
         assert!(Flags::from_bits(Flags::ALL_BITS).is_some());
-        assert_eq!(Flags::from_bits(1 << 6), None);
+        assert_eq!(Flags::from_bits(1 << 7), None);
         assert!(Flags::TEMP.union(Flags::CLOUD_CHURN).contains(Flags::TEMP));
         assert!(!Flags::TEMP.contains(Flags::CLOUD_CHURN));
     }
