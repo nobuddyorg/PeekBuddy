@@ -391,6 +391,26 @@ impl PauseCtl {
         Ok(())
     }
 
+    /// Clears `first_run` after the first start with a tray. Through this
+    /// control, so its later writes keep the flag cleared and its record of
+    /// the file stays the file the engine wrote (#624); a file the engine
+    /// does not write is left alone.
+    ///
+    /// # Errors
+    ///
+    /// Why the file could not be written.
+    pub fn mark_first_run_done(&self) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| String::from("settings control is unavailable"))?;
+        if inner.locked.is_some() || !inner.settings.general.first_run {
+            return Ok(());
+        }
+        inner.settings.general.first_run = false;
+        inner.persist()
+    }
+
     /// The watches for the tray menu, in settings order without the removed
     /// ones: settings position, path, and whether it is paused on its own or
     /// by a global pause.

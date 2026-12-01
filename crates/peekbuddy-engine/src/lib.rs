@@ -908,7 +908,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
             mark(milestones, Milestone::TrayShown);
             if loaded.settings.general.first_run && !loaded.state.is_problem() {
                 controller.first_run_balloon();
-                let _ = crate::settings::mark_first_run_done(data, loaded);
+                let _ = pause.mark_first_run_done();
             }
         }
         *cell.borrow_mut() = Some(controller);
