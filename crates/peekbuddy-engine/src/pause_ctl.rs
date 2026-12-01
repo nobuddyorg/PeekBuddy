@@ -419,23 +419,24 @@ impl PauseCtl {
         Ok(restart)
     }
 
-    /// Clears `first_run` after the first start with a tray. Through this
-    /// control, so its later writes keep the flag cleared and its record of
-    /// the file stays the file the engine wrote (#624); a file the engine
-    /// does not write is left alone.
+    /// Notes that the tray's hint was shown, so it appears once per data
+    /// folder (#620). Through this control, so its later writes keep the
+    /// note and its record of the file stays the file the engine wrote
+    /// (#624); a file the engine does not write is left alone. `first_run`
+    /// is the viewer's: its welcome screens clear it.
     ///
     /// # Errors
     ///
     /// Why the file could not be written.
-    pub fn mark_first_run_done(&self) -> Result<(), String> {
+    pub fn mark_tray_hint_shown(&self) -> Result<(), String> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| String::from("settings control is unavailable"))?;
-        if inner.locked.is_some() || !inner.settings.general.first_run {
+        if inner.locked.is_some() || inner.settings.general.tray_hint_shown {
             return Ok(());
         }
-        inner.settings.general.first_run = false;
+        inner.settings.general.tray_hint_shown = true;
         inner.persist()
     }
 

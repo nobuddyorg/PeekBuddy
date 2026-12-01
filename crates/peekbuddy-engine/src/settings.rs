@@ -415,6 +415,24 @@ autostrat = true
         assert!(newer.problem().is_some());
     }
 
+    /// #620: a start with a tray on a folder where nothing was set up opens
+    /// the viewer; a set-up folder, a headless engine or a broken file does
+    /// not.
+    #[test]
+    fn a_first_start_with_a_tray_opens_the_viewer() {
+        let fresh = Settings::default();
+        let ok = State::Created;
+        assert!(crate::opens_viewer_at_start(false, &fresh, &ok));
+        assert!(!crate::opens_viewer_at_start(true, &fresh, &ok));
+        let mut done = Settings::default();
+        done.general.first_run = false;
+        assert!(!crate::opens_viewer_at_start(false, &done, &ok));
+        let broken = State::Invalid {
+            problems: vec![String::from("1:1: bad")],
+        };
+        assert!(!crate::opens_viewer_at_start(false, &fresh, &broken));
+    }
+
     #[test]
     fn states_describe_themselves() {
         assert!(State::Created.describe().contains("first run"));

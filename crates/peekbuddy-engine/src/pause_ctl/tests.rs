@@ -520,11 +520,12 @@ fn a_hand_edit_made_while_the_engine_runs_survives() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
 }
 
-/// The first start clears `first_run` through the control: a pause later
-/// in the same session keeps it cleared and is not refused as a hand edit,
-/// and a file the engine does not write is left alone.
+/// #620: the tray hint is noted through the control, once: a pause later
+/// in the same session keeps the note and is not refused as a hand edit,
+/// `first_run` stays for the viewer, and a file the engine does not write
+/// is left alone.
 #[test]
-fn the_first_run_flag_is_cleared_once_and_kept_cleared() {
+fn the_tray_hint_is_noted_once_and_first_run_is_left_to_the_viewer() {
     let mut settings = Settings {
         watches: vec![watch("a", true)],
         ..Settings::default()
@@ -539,10 +540,12 @@ fn the_first_run_flag_is_cleared_once_and_kept_cleared() {
         Box::new(Rows::default()),
         || (1, 2),
     );
-    ctl.mark_first_run_done().unwrap();
-    assert!(!reload(&path).general.first_run);
+    ctl.mark_tray_hint_shown().unwrap();
+    let saved = reload(&path);
+    assert!(saved.general.tray_hint_shown);
+    assert!(saved.general.first_run);
     ctl.set_watch("a", true).unwrap();
-    assert!(!reload(&path).general.first_run);
+    assert!(reload(&path).general.tray_hint_shown);
 
     let path = temp("firstrun-locked");
     std::fs::write(&path, to_toml(&settings).unwrap()).unwrap();
@@ -554,7 +557,7 @@ fn the_first_run_flag_is_cleared_once_and_kept_cleared() {
         || (1, 2),
     );
     let before = std::fs::read(&path).unwrap();
-    locked.mark_first_run_done().unwrap();
+    locked.mark_tray_hint_shown().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
