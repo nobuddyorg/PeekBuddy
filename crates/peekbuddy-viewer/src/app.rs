@@ -109,6 +109,7 @@ fn log_view(
         Order::Descending
     });
     view.set_column_widths(&settings.viewer.column_widths);
+    view.set_coalesce_ms(settings.view.coalesce_ms);
     view.set_export_dirs(options.segments.clone(), options.data_dir.join("exports"));
     view.set_hasher(Arc::new(peekbuddy_win::hash::sha256_file));
     Ok(view)
@@ -433,6 +434,7 @@ impl ViewerApp {
                     self.settings_screen.on_result(ok, &message, saved.as_ref());
                     if let (true, Some(saved)) = (ok, saved) {
                         self.theme_pending = Some(saved.general.theme);
+                        self.view.set_coalesce_ms(saved.view.coalesce_ms);
                         self.settings = saved;
                     }
                 }
@@ -567,6 +569,7 @@ impl ViewerApp {
                             Some(&current),
                         );
                         self.theme_pending = Some(current.general.theme);
+                        self.view.set_coalesce_ms(current.view.coalesce_ms);
                         self.settings = current;
                     }
                     Err(error) => self.settings_screen.on_result(
