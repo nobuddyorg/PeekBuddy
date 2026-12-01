@@ -124,6 +124,21 @@ impl WindowHandle {
         self.0 as HWND
     }
 
+    /// Posts the menu command `id` (`WM_COMMAND` with no control), without
+    /// waiting: how another thread asks the window's thread to act.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the message cannot be posted.
+    pub fn post_command(self, id: u32) -> std::io::Result<()> {
+        // SAFETY: PostMessageW accepts any window handle and fails cleanly on
+        // a stale one; a WM_COMMAND with lparam 0 carries no pointer.
+        if unsafe { PostMessageW(self.hwnd(), WM_COMMAND, id as usize, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Asks the window to close (`WM_CLOSE`), without waiting.
     ///
     /// # Errors
