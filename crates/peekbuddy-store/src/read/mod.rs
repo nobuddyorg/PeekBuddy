@@ -158,6 +158,41 @@ impl Reader {
         self.pages().page(request, cancel)
     }
 
+    /// The oldest and the newest event id of the log, as `(oldest, newest)`;
+    /// `None` when no segment holds a row.
+    ///
+    /// Sealed segments answer from the catalog. A segment that is not sealed
+    /// yet (the one the writer has open, or one whose seal still runs) is
+    /// read from its file: the catalog row of the open segment is written
+    /// only when the writer opens or rotates it, so it says nothing about the
+    /// rows of the running session (#613). The file answers with two lookups
+    /// of the primary key, not a scan.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's or SQLite's error. A segment file that is gone (retired
+    /// since the catalog was read) is skipped.
+    pub fn extent(&self) -> Result<Option<(i64, i64)>, CatalogError> {
+        let catalog = Catalog::open_for_reading(&self.dir.join("catalog.db"))?;
+        let mut extent: Option<(i64, i64)> = None;
+        for segment in catalog.list()? {
+            let ids = if segment.sealed {
+                (segment.rows > 0).then_some((segment.first_id, segment.last_id))
+            } else {
+                match open_segment(&self.dir.join(&segment.file)) {
+                    Ok(conn) => id_range(&conn)?,
+                    Err(_) => None,
+                }
+            };
+            if let Some((low, high)) = ids {
+                extent = Some(extent.map_or((low, high), |(oldest, newest)| {
+                    (oldest.min(low), newest.max(high))
+                }));
+            }
+        }
+        Ok(extent)
+    }
+
     /// A run of requests that keeps its connections open until it is
     /// dropped (see the module comment): for a reader that asks page after
     /// page, like an export.
@@ -882,6 +917,18 @@ fn segment_ids(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
     conn.query_row("SELECT min(id), max(id) FROM event", [], |row| {
         Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
     })
+    .map(|(low, high)| low.zip(high))
+}
+
+/// As [`segment_ids`], as two scalar subqueries: SQLite answers a lone
+/// `min(id)` or `max(id)` with one lookup of the primary key, while both in
+/// one statement walk the whole table.
+fn id_range(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.query_row(
+        "SELECT (SELECT min(id) FROM event), (SELECT max(id) FROM event)",
+        [],
+        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )
     .map(|(low, high)| low.zip(high))
 }
 
