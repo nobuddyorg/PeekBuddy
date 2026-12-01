@@ -55,7 +55,11 @@ fn ctl(tag: &str, watches: Vec<Watch>, writable: bool) -> (Arc<PauseCtl>, Rows, 
     let ctl = PauseCtl::new(
         settings,
         path.clone(),
-        writable,
+        if writable {
+            None
+        } else {
+            crate::settings::State::TooNew { version: 2 }.refusal()
+        },
         Box::new(rows.clone()),
         || (1, 2),
     );
@@ -107,7 +111,7 @@ fn a_single_watch_pause_is_persisted_and_logged_on_start() {
     // The next start: the watch comes up paused and says so.
     let settings = reload(&path);
     let rows = Rows::default();
-    let restarted = PauseCtl::new(settings, path.clone(), true, Box::new(rows.clone()), || {
+    let restarted = PauseCtl::new(settings, path.clone(), None, Box::new(rows.clone()), || {
         (1, 2)
     });
     assert!(restarted.pause().is_paused(RootIdx(1)));
@@ -173,7 +177,7 @@ fn the_pause_control_describes_itself_in_debug_output() {
     let ctl = PauseCtl::new(
         Settings::default(),
         std::env::temp_dir().join("pb-pausectl-debug.toml"),
-        false,
+        Some(String::from("locked")),
         Box::new(Rows::default()),
         now_ticks,
     );
@@ -426,4 +430,52 @@ fn the_tray_lists_an_added_watch_and_not_a_removed_one_with_their_positions() {
     // A global pause shows on every listed watch.
     ctl.pause_all();
     assert!(ctl.tray_watches().iter().all(|(_, _, paused)| *paused));
+}
+
+/// #618: an engine that could not use the file refuses every edit with what
+/// is wrong and where, not with the text for a file from a newer build.
+#[test]
+fn an_invalid_file_is_refused_with_its_problem_and_position() {
+    let state = crate::settings::State::Invalid {
+        problems: vec![String::from("3:1: unknown key `autostrat`")],
+    };
+    let path = temp("invalid-lock");
+    std::fs::write(&path, "version = 1\nautostrat = true\n").unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let ctl = PauseCtl::new(
+        Settings::default(),
+        path.clone(),
+        state.refusal(),
+        Box::new(Rows::default()),
+        || (1, 2),
+    );
+    let refused = ctl.apply_settings(&Settings::default()).unwrap_err();
+    assert!(refused.contains("has a problem"), "{refused}");
+    assert!(refused.contains("3:1"), "{refused}");
+    assert!(!refused.contains("newer version"), "{refused}");
+    let edit = ctl.add_watch("C:/added", false, &context()).unwrap_err();
+    assert!(edit.to_string().contains("3:1"), "{edit}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+/// #624: an edit made by hand while the engine runs is not written over by
+/// a pause, an add or an apply; each says why.
+#[test]
+fn a_hand_edit_made_while_the_engine_runs_survives() {
+    let (ctl, _rows, path) = ctl("hand-edit", vec![watch("a", true)], true);
+    // The engine's own writes go on as long as nobody else writes.
+    ctl.set_watch("a", true).unwrap();
+    ctl.set_watch("a", false).unwrap();
+    let mut edited = std::fs::read_to_string(&path).unwrap();
+    edited.insert_str(0, "# my note\n");
+    edited = edited.replace("recursive = true", "recursive = false");
+    std::fs::write(&path, &edited).unwrap();
+
+    let refused = ctl.set_watch("a", true).unwrap_err();
+    assert!(refused.contains("changed outside PeekBuddy"), "{refused}");
+    assert!(ctl.pause().is_paused(RootIdx(0)), "the pause itself holds");
+    assert!(ctl.apply_settings(&Settings::default()).is_err());
+    let _asked = bind_fake(&ctl, true);
+    assert!(ctl.add_watch("C:/added", false, &context()).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
 }

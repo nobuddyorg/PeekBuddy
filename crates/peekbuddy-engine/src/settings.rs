@@ -64,6 +64,54 @@ impl State {
     pub const fn is_problem(&self) -> bool {
         matches!(self, Self::Invalid { .. } | Self::TooNew { .. })
     }
+
+    /// The first problem with the file in a few words, for the tray (#618);
+    /// `None` when the file is fine.
+    #[must_use]
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Self::Created | Self::Loaded { .. } => None,
+            Self::TooNew { version } => Some(format!(
+                "settings.toml is version {version}, newer than this build"
+            )),
+            Self::Invalid { problems } => Some(format!(
+                "settings.toml {}",
+                problems.first().map_or("is invalid", String::as_str)
+            )),
+        }
+    }
+
+    /// Why the engine does not write the file, as every refused edit says it
+    /// (#618); `None` when it writes it.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Created | Self::Loaded { .. } => None,
+            Self::TooNew { .. } => Some(String::from(
+                "settings.toml is from a newer version and is not changed by this build",
+            )),
+            Self::Invalid { problems } => Some(format!(
+                "settings.toml has a problem and is not changed until it is fixed: {}",
+                problems.first().map_or("", String::as_str)
+            )),
+        }
+    }
+
+    /// The lines the engine log gets at start: every problem with its
+    /// position; nothing when the file is fine (#618).
+    #[must_use]
+    pub fn log_lines(&self) -> Vec<String> {
+        match self {
+            Self::Created | Self::Loaded { .. } => Vec::new(),
+            Self::TooNew { .. } => vec![format!("settings: {}", self.describe())],
+            Self::Invalid { problems } => std::iter::once(format!(
+                "settings: settings.toml is invalid, no watches applied, file left as is ({} problem(s))",
+                problems.len()
+            ))
+            .chain(problems.iter().map(|problem| format!("settings: {problem}")))
+            .collect(),
+        }
+    }
 }
 
 /// The settings in force and how they were obtained.
@@ -104,6 +152,17 @@ fn invalid(problem: String) -> LoadedSettings {
             problems: vec![problem],
         },
     }
+}
+
+/// As [`load_or_create`], with every problem of the file written to the
+/// engine log, so the reason is not only behind `--diagnostics` (#618).
+#[must_use]
+pub fn load_and_log(data: &DataDir) -> LoadedSettings {
+    let loaded = load_or_create(data);
+    for line in loaded.state.log_lines() {
+        crate::instrument::log(&line);
+    }
+    loaded
 }
 
 /// Loads the settings of `data`, creating the default file on first run.
@@ -342,6 +401,35 @@ autostrat = true
         .unwrap();
         assert!(inspect(&data.settings, "").starts_with("ok, 0 watch(es)"));
         clean(&data);
+    }
+
+    /// #618: the engine log, the tray and refused edits say what is wrong.
+    #[test]
+    fn a_problem_state_gives_log_lines_a_tray_text_and_a_refusal() {
+        let invalid = State::Invalid {
+            problems: vec![
+                String::from("3:1: unknown key `autostrat`"),
+                String::from("9:5: bad path"),
+            ],
+        };
+        let lines = invalid.log_lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.get(1).is_some_and(|line| line.contains("3:1")));
+        assert!(lines.get(2).is_some_and(|line| line.contains("9:5")));
+        assert_eq!(
+            invalid.problem().as_deref(),
+            Some("settings.toml 3:1: unknown key `autostrat`")
+        );
+        assert!(invalid.refusal().is_some_and(|text| text.contains("3:1")));
+        let fine = State::Loaded {
+            migrated_from: None,
+        };
+        assert_eq!(fine.log_lines(), Vec::<String>::new());
+        assert_eq!(fine.problem(), None);
+        assert_eq!(fine.refusal(), None);
+        let newer = State::TooNew { version: 9 };
+        assert!(newer.refusal().is_some_and(|text| text.contains("newer")));
+        assert!(newer.problem().is_some());
     }
 
     #[test]

@@ -75,6 +75,11 @@ pub fn now_ticks() -> (u64, u64) {
 /// `true` when the capture host took it.
 pub type ArmFn = Box<dyn Fn(RootIdx, &Watch) -> bool + Send + Sync>;
 
+/// What a refused write says when `settings.toml` changed on disk while the
+/// engine ran (#624).
+pub const HAND_EDITED: &str = "settings.toml was changed outside PeekBuddy while it runs and is \
+                               not written over; restart PeekBuddy to use the edited file";
+
 struct Inner {
     settings: Settings,
     /// How many watches the capture host armed at start: positions below
@@ -87,8 +92,13 @@ struct Inner {
     /// they are armed.
     removed: BTreeSet<usize>,
     settings_path: PathBuf,
-    /// False for a file from a newer build: it is never written.
-    writable: bool,
+    /// Why the file is never written (one from a newer build, or one the
+    /// engine could not use, #618); `None` when it is written.
+    locked: Option<String>,
+    /// The bytes of the file as the engine last read or wrote it; `None`
+    /// when there was no file. A file that differs was edited by hand while
+    /// the engine ran, and is not written over (#624).
+    on_disk: Option<Vec<u8>>,
     rows: Box<dyn RowSink>,
     clock: Clock,
 }
@@ -123,7 +133,7 @@ impl PauseCtl {
     pub fn new(
         settings: Settings,
         settings_path: PathBuf,
-        writable: bool,
+        locked: Option<String>,
         rows: Box<dyn RowSink>,
         clock: Clock,
     ) -> Arc<Self> {
@@ -138,12 +148,13 @@ impl PauseCtl {
             signals: OnceLock::new(),
             arm: OnceLock::new(),
             inner: Mutex::new(Inner {
+                on_disk: std::fs::read(&settings_path).ok(),
                 started: settings.watches.len(),
                 armed_later: BTreeSet::new(),
                 removed: BTreeSet::new(),
                 settings,
                 settings_path,
-                writable,
+                locked,
                 rows,
                 clock,
             }),
@@ -360,10 +371,8 @@ impl PauseCtl {
             .inner
             .lock()
             .map_err(|_| String::from("settings control is unavailable"))?;
-        if !inner.writable {
-            return Err(String::from(
-                "settings.toml is from a newer version and is not changed by this build",
-            ));
+        if let Some(reason) = &inner.locked {
+            return Err(reason.clone());
         }
         let mut merged = inner.live_settings();
         merged.version = new.version;
@@ -495,19 +504,23 @@ impl Inner {
     }
 
     fn writable(&self) -> Result<(), EditError> {
-        if self.writable {
-            Ok(())
-        } else {
-            Err(EditError::Failed(String::from(
-                "settings.toml is from a newer version and is not changed by this build",
-            )))
-        }
+        self.locked
+            .as_ref()
+            .map_or(Ok(()), |reason| Err(EditError::Failed(reason.clone())))
     }
 
-    fn write(&self, settings: &Settings) -> Result<(), String> {
+    fn write(&mut self, settings: &Settings) -> Result<(), String> {
         let text = to_toml(settings)?;
+        // A hand edit made while the engine runs is kept: it takes effect at
+        // the next start, which a write from memory would undo (#624).
+        let now = std::fs::read(&self.settings_path).ok();
+        if now != self.on_disk {
+            return Err(String::from(HAND_EDITED));
+        }
         peekbuddy_win::atomic::write_atomic(&self.settings_path, text.as_bytes())
-            .map_err(|error| format!("could not write settings.toml: {error}"))
+            .map_err(|error| format!("could not write settings.toml: {error}"))?;
+        self.on_disk = Some(text.into_bytes());
+        Ok(())
     }
 
     fn emit(&mut self, transitions: &[Transition]) {
@@ -517,13 +530,14 @@ impl Inner {
         }
     }
 
-    fn persist(&self) -> Result<(), String> {
-        if !self.writable {
-            return Err(String::from(
-                "settings.toml is from a newer version and is not written; the pause lasts until the engine restarts",
+    fn persist(&mut self) -> Result<(), String> {
+        if let Some(reason) = &self.locked {
+            return Err(format!(
+                "{reason}; the pause lasts until the engine restarts"
             ));
         }
-        self.write(&self.live_settings())
+        let live = self.live_settings();
+        self.write(&live)
     }
 }
 

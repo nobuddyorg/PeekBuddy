@@ -15,6 +15,8 @@ pub enum ShellAction {
     StartEngine,
     /// Look for the engine again (after restarting PeekBuddy).
     Reconnect,
+    /// Show the data folder, where `settings.toml` is (#619).
+    OpenDataFolder,
 }
 
 /// What the shell shows.
@@ -22,14 +24,27 @@ pub enum ShellAction {
 pub struct Shell {
     /// The state of the engine link.
     pub link: LinkState,
+    /// The first problem of a `settings.toml` that does not load, with its
+    /// position (#619); `None` when the file is fine or missing.
+    pub settings_problem: Option<String>,
 }
 
 impl Default for Shell {
     fn default() -> Self {
         Self {
             link: LinkState::Connecting,
+            settings_problem: None,
         }
     }
+}
+
+/// The banner over a `settings.toml` that does not load (#619).
+#[must_use]
+pub fn settings_banner_text(problem: &str) -> String {
+    format!(
+        "settings.toml has a problem: {problem}. Nothing is watched and PeekBuddy does not \
+         change the file until it is fixed."
+    )
 }
 
 /// The text of the banner for a state, when it has one.
@@ -161,6 +176,16 @@ impl Shell {
                 });
             });
         }
+        if let Some(problem) = &self.settings_problem {
+            egui::Panel::top("settings-banner").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, settings_banner_text(problem));
+                    if ui.button("Open folder").clicked() {
+                        action = Some(ShellAction::OpenDataFolder);
+                    }
+                });
+            });
+        }
         egui::CentralPanel::default().show(ui, content);
         action
     }
@@ -184,7 +209,13 @@ mod tests {
                     *taken = Some(action);
                 }
             },
-            (Shell { link }, None),
+            (
+                Shell {
+                    link,
+                    settings_problem: None,
+                },
+                None,
+            ),
         )
     }
 
@@ -247,5 +278,35 @@ mod tests {
             states.iter().filter(|s| banner_text(s).is_some()).count(),
             2
         );
+    }
+
+    /// #619: a settings file that does not load is named, with the position
+    /// of its first problem, and the folder is one click away.
+    #[test]
+    fn a_broken_settings_file_gets_a_banner_with_its_position() {
+        let mut harness = Harness::new_ui_state(
+            |ui, (shell, taken): &mut (Shell, Option<ShellAction>)| {
+                if let Some(action) = shell.show(ui, |ui| {
+                    ui.label("content");
+                }) {
+                    *taken = Some(action);
+                }
+            },
+            (
+                Shell {
+                    link: LinkState::Gone,
+                    settings_problem: Some(String::from(
+                        "3:1: unknown key `autostrat`, did you mean `autostart`?",
+                    )),
+                },
+                None,
+            ),
+        );
+        harness.run();
+        harness.get_by_label_contains("settings.toml has a problem: 3:1: unknown key");
+        crate::a11y::assert_every_control_is_named(&harness);
+        harness.get_by_label("Open folder").click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(ShellAction::OpenDataFolder));
     }
 }

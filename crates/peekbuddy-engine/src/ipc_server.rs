@@ -365,7 +365,7 @@ mod tests {
                     ..peekbuddy_core::settings::Settings::default()
                 },
                 dir.join("settings.toml"),
-                true,
+                None,
                 Box::new(Rows),
                 crate::pause_ctl::now_ticks,
             ),

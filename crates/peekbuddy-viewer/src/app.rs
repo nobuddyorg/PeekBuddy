@@ -117,14 +117,22 @@ fn log_view(
 /// The settings screen, and the first-run screens when nothing is watched
 /// yet and the user was never onboarded. A measuring run (the probe) goes
 /// straight to the log.
-fn first_screens(options: &Options, settings: &Settings) -> (SettingsScreen, Option<Onboarding>) {
+fn first_screens(
+    options: &Options,
+    settings: &Settings,
+    broken: bool,
+) -> (SettingsScreen, Option<Onboarding>) {
     let screen = SettingsScreen::new(
         options.data_dir.display().to_string(),
         options.about.clone(),
     );
-    let onboarding =
-        (settings.watches.is_empty() && settings.general.first_run && options.probe.is_none())
-            .then(Onboarding::default);
+    // A file that does not load is not a fresh install (#619): its defaults
+    // say nothing about whether the user was onboarded.
+    let onboarding = (!broken
+        && settings.watches.is_empty()
+        && settings.general.first_run
+        && options.probe.is_none())
+    .then(Onboarding::default);
     (screen, onboarding)
 }
 
@@ -249,17 +257,74 @@ impl ProbeReport {
     }
 }
 
-/// The settings of the data directory, or the defaults when the file is
-/// missing, invalid or newer than this build (browsing still works).
+/// What the viewer found in `settings.toml` (#619).
+#[derive(Debug)]
+enum SettingsFile {
+    /// The file loads.
+    Valid(Box<Settings>),
+    /// There is no file yet.
+    Missing,
+    /// The file does not load (invalid, newer than this build, unreadable):
+    /// the first problem, with its position where known. The viewer never
+    /// writes over such a file.
+    Broken(String),
+}
+
+impl SettingsFile {
+    fn read(data_dir: &Path) -> Self {
+        let text = match std::fs::read(data_dir.join("settings.toml")) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => return Self::Broken(String::from("the file is not valid UTF-8")),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::Missing,
+            Err(error) => return Self::Broken(format!("the file could not be read: {error}")),
+        };
+        let context = Context {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            export_dir: None,
+        };
+        match settings::load(&text, &context) {
+            Loaded::Ok { settings, .. } => Self::Valid(settings),
+            Loaded::TooNew { version, .. } => {
+                Self::Broken(format!("version {version} is newer than this build reads"))
+            }
+            Loaded::Invalid(problems) => Self::Broken(
+                problems
+                    .first()
+                    .map_or_else(|| String::from("the file is invalid"), ToString::to_string),
+            ),
+        }
+    }
+
+    /// The problem, when the file does not load.
+    fn problem(&self) -> Option<String> {
+        match self {
+            Self::Broken(problem) => Some(problem.clone()),
+            Self::Valid(_) | Self::Missing => None,
+        }
+    }
+
+    /// The settings a save starts from: the file, or the defaults when there
+    /// is none. A file that does not load is never the base of a write: the
+    /// watches and rules in it would be lost.
+    fn base_for_save(self) -> Result<Settings, String> {
+        match self {
+            Self::Valid(settings) => Ok(*settings),
+            Self::Missing => Ok(Settings::default()),
+            Self::Broken(problem) => Err(format!(
+                "settings.toml has a problem and is not changed until it is fixed: {problem}"
+            )),
+        }
+    }
+}
+
+/// The settings of the data directory; `None` when the file is missing or
+/// does not load (browsing still works with the defaults).
 fn load_settings(data_dir: &Path) -> Option<Settings> {
-    let text = std::fs::read_to_string(data_dir.join("settings.toml")).ok()?;
-    let context = Context {
-        data_dir: data_dir.to_string_lossy().into_owned(),
-        export_dir: None,
-    };
-    match settings::load(&text, &context) {
-        Loaded::Ok { settings, .. } => Some(*settings),
-        _ => None,
+    match SettingsFile::read(data_dir) {
+        SettingsFile::Valid(settings) => Some(*settings),
+        SettingsFile::Missing | SettingsFile::Broken(_) => None,
     }
 }
 
@@ -542,7 +607,15 @@ impl ViewerApp {
     /// Saves a change of the settings: through the engine when it runs (it
     /// validates and owns the file), else after the same validation here.
     fn save_settings(&mut self, change: impl FnOnce(&mut Settings)) {
-        let mut current = load_settings(&self.options.data_dir).unwrap_or_default();
+        let file = SettingsFile::read(&self.options.data_dir);
+        self.shell.settings_problem = file.problem();
+        let mut current = match file.base_for_save() {
+            Ok(current) => current,
+            Err(why) => {
+                self.settings_screen.on_result(false, &why, None);
+                return;
+            }
+        };
         change(&mut current);
         let Ok(text) = settings::to_toml(&current) else {
             return;
@@ -594,7 +667,9 @@ impl ViewerApp {
 
     /// Fills the settings screen when its tab opens.
     fn open_settings(&mut self) {
-        let settings = load_settings(&self.options.data_dir).unwrap_or_default();
+        let file = SettingsFile::read(&self.options.data_dir);
+        self.shell.settings_problem = file.problem();
+        let settings = file.base_for_save().unwrap_or_default();
         self.settings_screen.load(&settings);
         self.settings_screen
             .set_usage(directory_size(&self.options.segments));
@@ -724,7 +799,9 @@ impl ViewerApp {
             let tag = self
                 .link
                 .send(Command::ApplySettings { toml: text.clone() });
-            if let Some((true, _)) = self.link.wait_result(tag, SAVE_WAIT) {
+            // A refusal (a file edited by hand, one that does not load) is
+            // final: only an engine that does not answer is written around.
+            if self.link.wait_result(tag, SAVE_WAIT).is_some() {
                 return;
             }
         }
@@ -988,6 +1065,7 @@ impl eframe::App for ViewerApp {
         match action {
             Some(ShellAction::StartEngine) => self.start_engine(),
             Some(ShellAction::Reconnect) => self.link.reconnect(),
+            Some(ShellAction::OpenDataFolder) => open_folder(&self.options.data_dir),
             None => {}
         }
         // F7: ready is the first presented frame that already shows the
@@ -1161,7 +1239,9 @@ fn icon() -> egui::IconData {
     reason = "the viewer owns its options for as long as it runs, as the callers pass them"
 )]
 pub fn run(options: Options) -> std::io::Result<()> {
-    let settings = load_settings(&options.data_dir).unwrap_or_default();
+    let file = SettingsFile::read(&options.data_dir);
+    let settings_problem = file.problem();
+    let settings = file.base_for_save().unwrap_or_default();
     let data_dir = options.data_dir.clone();
     let mut failures = Vec::new();
     // The renderers in order of preference (ADR 0005): on x64 glow, then
@@ -1175,7 +1255,7 @@ pub fn run(options: Options) -> std::io::Result<()> {
             gpu::native_options(renderer, viewport(&options.title)),
             creator(
                 options.clone(),
-                settings.clone(),
+                (settings.clone(), settings_problem.clone()),
                 Signal::open(&options.show_event)?,
                 Arc::clone(&created),
             ),
@@ -1219,7 +1299,7 @@ fn fail(data_dir: &Path, error: &str) -> std::io::Result<()> {
 /// failure before it can be retried with another renderer.
 fn creator(
     options: Options,
-    settings: Settings,
+    (settings, settings_problem): (Settings, Option<String>),
     show_signal: Signal,
     created: Arc<AtomicBool>,
 ) -> eframe::AppCreator<'static> {
@@ -1259,7 +1339,8 @@ fn creator(
         };
         let app_waker = Arc::clone(&waker);
         let view = log_view(&options, &settings, &waker)?;
-        let (settings_screen, onboarding) = first_screens(&options, &settings);
+        let (settings_screen, onboarding) =
+            first_screens(&options, &settings, settings_problem.is_some());
         let mut changes = ChangesPanel::new(
             options.segments.clone(),
             Arc::clone(&app_waker),
@@ -1284,7 +1365,10 @@ fn creator(
         )?;
         Ok(Box::new(ViewerApp {
             options,
-            shell: Shell::default(),
+            shell: Shell {
+                settings_problem,
+                ..Shell::default()
+            },
             link,
             view,
             tab: Tab::default(),
@@ -1330,7 +1414,7 @@ mod tests {
     use peekbuddy_core::perf::MilestoneTable;
     use peekbuddy_core::settings::{self, Context, Loaded, Settings, Watch};
 
-    use super::{ProbeReport, finish_onboarding, first_screens, json_string};
+    use super::{ProbeReport, SettingsFile, finish_onboarding, first_screens, json_string};
     use crate::gpu::Adapter;
     use crate::onboarding::Onboarding;
     use crate::settings_ui::About;
@@ -1426,15 +1510,15 @@ mod tests {
     fn the_first_run_screens_open_only_on_a_fresh_install() {
         let fresh = Settings::default();
         assert!(fresh.watches.is_empty() && fresh.general.first_run);
-        assert!(first_screens(&options(None), &fresh).1.is_some());
+        assert!(first_screens(&options(None), &fresh, false).1.is_some());
 
         // Someone who is set up already, with or without the flag, never sees them.
         let mut watching = Settings::default();
         watching.watches.push(watch());
-        assert!(first_screens(&options(None), &watching).1.is_none());
+        assert!(first_screens(&options(None), &watching, false).1.is_none());
         let mut done = Settings::default();
         done.general.first_run = false;
-        assert!(first_screens(&options(None), &done).1.is_none());
+        assert!(first_screens(&options(None), &done, false).1.is_none());
 
         // A measuring run goes straight to the log.
         let probe = Probe {
@@ -1442,7 +1526,40 @@ mod tests {
             scroll: false,
             out: None,
         };
-        assert!(first_screens(&options(Some(probe)), &fresh).1.is_none());
+        assert!(
+            first_screens(&options(Some(probe)), &fresh, false)
+                .1
+                .is_none()
+        );
+
+        // #619: the defaults that stand in for a file that does not load are
+        // not a fresh install.
+        assert!(first_screens(&options(None), &fresh, true).1.is_none());
+    }
+
+    /// #619: with no engine running, a save never starts from the defaults
+    /// that stand in for a file that does not load, so the file is kept.
+    #[test]
+    fn a_settings_file_that_does_not_load_is_never_the_base_of_a_save() {
+        let dir = std::env::temp_dir().join(format!("pb-viewer-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let broken = "version = 1\n[[watch]]\nid = \"docs\"\npath = 'C:/docs'\nautostrat = true\n";
+        std::fs::write(&path, broken).unwrap();
+        let file = SettingsFile::read(&dir);
+        let problem = file.problem().unwrap();
+        assert!(problem.contains("autostrat"), "{problem}");
+        let refused = file.base_for_save().unwrap_err();
+        assert!(refused.contains("has a problem"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(SettingsFile::read(&dir), SettingsFile::Missing));
+        assert_eq!(
+            SettingsFile::read(&dir).base_for_save().unwrap(),
+            Settings::default()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1461,7 +1578,7 @@ mod tests {
             return;
         };
         assert!(!read.general.first_run);
-        assert!(first_screens(&options(None), &read).1.is_none());
+        assert!(first_screens(&options(None), &read, false).1.is_none());
         // Even when the user removes every watch later.
         assert_eq!(read.watches.len(), 0);
     }

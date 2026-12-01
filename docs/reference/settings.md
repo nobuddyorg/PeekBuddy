@@ -5,6 +5,13 @@
 mode). It is versioned, validated strictly and written atomically. Hand edits
 take effect on the next start: nothing watches the file.
 
+While PeekBuddy runs, an edit by hand is safe: the engine remembers the file
+as it last read or wrote it and never writes over a file that changed since.
+Pausing a watch, adding or removing one, and saving in Settings are then
+refused with "settings.toml was changed outside PeekBuddy" until PeekBuddy
+starts again and reads the edit (#624). Whenever PeekBuddy writes the file
+itself, it writes it from its settings: comments in the file are not kept.
+
 When the drive of the exe or of the data directory is about to go away (a
 portable copy on a USB drive and "Safely Remove Hardware", or a detached
 virtual disk), the engine runs its normal shutdown and quits, and the viewer
@@ -19,8 +26,11 @@ closes its window, so PeekBuddy does not hold the drive (#85, ADR 0008).
 - An **older** file is migrated by pure `vN -> vN+1` steps. The original is
   kept once as `settings.v<N>.bak` before the migrated file is written.
 - A **corrupt** file never stops the engine: it starts with no watches
-  applied, the problem is shown by `--diagnostics` (and the tray, #60), and
-  the file is not overwritten.
+  applied and the file is not overwritten. Every problem, with its line and
+  column, goes to `logs\engine.log`; the tray tooltip names the first one
+  and the tray menu gets a line that opens the data folder; `--diagnostics`
+  reports it too. Edits from the viewer are refused with the same problem
+  (#618).
 - A missing file is created on first start with nothing watched and
   `first_run = true`.
 - Changes from the viewer (#61) are validated, applied and then written to
