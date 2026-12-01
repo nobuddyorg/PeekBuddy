@@ -24,3 +24,9 @@ pub mod segments;
 pub mod snapshot;
 pub mod spill;
 pub mod writer;
+
+/// The version of the bundled SQLite (`--diagnostics`, #628).
+#[must_use]
+pub fn sqlite_version() -> &'static str {
+    rusqlite::version()
+}
