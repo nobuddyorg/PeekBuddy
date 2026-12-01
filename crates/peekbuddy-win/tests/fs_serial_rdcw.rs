@@ -174,7 +174,14 @@ fn files_and_directories_in_a_recursive_watch() {
     let tmp = Scratch::new("recursive");
     let root = &tmp.0;
     let (watcher, probe, life, info) = start(1000, spec(root, true, 256 * 1024));
-    assert!(matches!(info.class, Class::Full | Class::Extended));
+    // NTFS gives the extended records at least; another file system (some
+    // hosted runners keep RUNNER_TEMP on one) may give only the plain ones.
+    let fs = peekbuddy_win::fs::file_system_name(root).unwrap_or_default();
+    assert!(
+        matches!(info.class, Class::Full | Class::Extended) || fs != "NTFS",
+        "{:?} on {fs}",
+        info.class
+    );
     assert_eq!(
         life.0.lock().unwrap().states.first().map(|s| s.0),
         Some(WatchState::Arming)
@@ -241,8 +248,21 @@ fn a_non_recursive_watch_ignores_subdirectories() {
 
 #[test]
 fn the_info_class_falls_back_when_the_file_system_refuses() {
+    // What the volume gives without a refusal; a refused class falls back to
+    // the next one the volume gives.
+    let natural = {
+        let tmp = Scratch::new("fallback-natural");
+        let (watcher, _probe, _life, info) = start(100, spec(&tmp.0, true, 64 * 1024));
+        let _ = watcher.stop();
+        info.class
+    };
+    let after_full = if natural == Class::Full {
+        Class::Extended
+    } else {
+        natural
+    };
     for (reject, expected) in [
-        (vec![Class::Full], Class::Extended),
+        (vec![Class::Full], after_full),
         (vec![Class::Full, Class::Extended], Class::Plain),
     ] {
         let tmp = Scratch::new("fallback");
