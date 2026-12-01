@@ -207,14 +207,20 @@ fn files_and_directories_in_a_recursive_watch() {
     assert_eq!(probe.names(Kind::RenamedFrom), ["sub\\a.txt"]);
     assert_eq!(probe.names(Kind::RenamedTo), ["sub\\b.txt"]);
     assert_eq!(probe.names(Kind::Deleted), ["sub\\b.txt", "sub"]);
-    // The directory is reported as one.
+    // The directory is reported as one: the attributes come with the
+    // extended and the full records; the plain ones carry none.
     let sub_is_dir = probe.with(|ring| {
         ring.events
             .iter()
             .find(|(e, n)| e.kind == Kind::Created && n == "sub")
             .map(|(e, _)| e.is_dir)
     });
-    assert_eq!(sub_is_dir, Some(true));
+    assert_eq!(
+        sub_is_dir,
+        Some(info.class != Class::Plain),
+        "{:?}",
+        info.class
+    );
     // Order within a root is preserved.
     let order: Vec<Kind> = probe.kinds().into_iter().map(|(k, _)| k).collect();
     assert_eq!(order.first(), Some(&Kind::Created));
