@@ -82,13 +82,22 @@ pub enum Theme {
 /// `[general]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one key of settings.toml, not a state machine"
+)]
 pub struct General {
     /// Start with Windows (the intent; the Run key is #63's job).
     pub autostart: bool,
     /// Viewer theme.
     pub theme: Theme,
-    /// Nothing has been configured yet; the tray and the viewer onboard.
+    /// Nothing has been configured yet: the viewer shows its welcome
+    /// screens, and finishing or skipping them clears it (#620).
     pub first_run: bool,
+    /// The tray's hint about the overflow flyout was shown once for this
+    /// data folder (#620). The engine sets it; `first_run` is the viewer's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tray_hint_shown: bool,
     /// Show rule notifications as Windows toasts (#81). Off: a tray balloon.
     /// Turning it on creates the Start-menu shortcut toasts need.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -101,6 +110,7 @@ impl Default for General {
             autostart: false,
             theme: Theme::System,
             first_run: true,
+            tray_hint_shown: false,
             desktop_notifications: false,
         }
     }
@@ -279,8 +289,13 @@ impl Default for Watch {
 pub(crate) const TOP_KEYS: &[&str] = &[
     "version", "general", "store", "view", "viewer", "filters", "watch", "rule",
 ];
-pub(crate) const GENERAL_KEYS: &[&str] =
-    &["autostart", "theme", "first_run", "desktop_notifications"];
+pub(crate) const GENERAL_KEYS: &[&str] = &[
+    "autostart",
+    "theme",
+    "first_run",
+    "tray_hint_shown",
+    "desktop_notifications",
+];
 pub(crate) const STORE_KEYS: &[&str] = &["max_age_days", "max_total_mb", "max_rows"];
 pub(crate) const VIEW_KEYS: &[&str] = &["coalesce_ms", "columns"];
 pub(crate) const VIEWER_KEYS: &[&str] = &[
