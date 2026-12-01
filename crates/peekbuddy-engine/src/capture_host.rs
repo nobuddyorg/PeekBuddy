@@ -996,6 +996,8 @@ fn handle(inner: &Arc<Inner>, root: RootIdx, signal: Signal) {
         if transition.from == State::Arming {
             settle(inner, index);
         }
+        // The tray shows the watches' health (#621).
+        crate::tray_win::request_refresh();
     }
     for action in out.actions() {
         act(inner, root, action);

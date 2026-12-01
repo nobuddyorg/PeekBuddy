@@ -894,6 +894,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
         (crashed, options): (bool, &Options),
         milestones: &MilestoneTable,
     ) -> std::io::Result<()> {
+        // The first look; the controller looks again on every change (#621).
         let health = if loaded.state.is_problem() || crashed {
             Health::Problem
         } else {
@@ -921,11 +922,14 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
                 watches,
                 problem: loaded.state.problem(),
             },
-        );
+        )
+        .with_notes(loaded.state.problem(), crashed);
+        crate::tray_win::bind_refresh(hidden.handle());
         // Not fatal when it fails: the engine keeps capturing and the icon is
         // added when the taskbar appears (`TaskbarCreated`).
         if controller.show() {
             mark(milestones, Milestone::TrayShown);
+            controller.reassess();
             if !loaded.settings.general.tray_hint_shown && !loaded.state.is_problem() {
                 controller.first_run_balloon();
                 let _ = pause.mark_tray_hint_shown();
