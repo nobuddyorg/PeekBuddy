@@ -7,6 +7,7 @@
 
 use super::validate::{Context, is_inside, is_unc, is_whole_drive, normalize_root};
 use super::{Settings, Watch};
+use crate::rules::Rule;
 
 /// Something about a new watch the user should know. Notices never stop an
 /// add, except [`Notice::WholeDrive`], which has to be confirmed.
@@ -127,6 +128,73 @@ pub struct Added {
 pub struct Removed {
     /// The watch that was taken out.
     pub watch: Watch,
+    /// What happened to the rules that named it.
+    pub rules: Affected,
+}
+
+/// The rules that name a watch, by what removing the watch does to them
+/// (#617): a rule must not name a watch that does not exist, or the next
+/// start refuses the whole file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Affected {
+    /// Rules that named only this watch: they go with it.
+    pub deleted: Vec<String>,
+    /// Rules that name other watches too: they lose this one.
+    pub narrowed: Vec<String>,
+}
+
+impl Affected {
+    /// What removing the watch `id` does to `rules`, without doing it.
+    #[must_use]
+    pub fn of(rules: &[Rule], id: &str) -> Self {
+        let mut affected = Self::default();
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.watches.iter().any(|w| w == id))
+        {
+            if rule.watches.iter().all(|w| w == id) {
+                affected.deleted.push(rule.name.clone());
+            } else {
+                affected.narrowed.push(rule.name.clone());
+            }
+        }
+        affected
+    }
+
+    /// Whether no rule names the watch.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.deleted.is_empty() && self.narrowed.is_empty()
+    }
+
+    /// The effect in words, for the question before a removal and the
+    /// answer after it; empty when no rule names the watch.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let quoted = |names: &[String]| {
+            names
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut parts = Vec::new();
+        if !self.deleted.is_empty() {
+            parts.push(format!(
+                "deletes the rule{} {} (it names only this watch)",
+                if self.deleted.len() == 1 { "" } else { "s" },
+                quoted(&self.deleted)
+            ));
+        }
+        if !self.narrowed.is_empty() {
+            parts.push(format!(
+                "takes this watch out of the rule{} {}",
+                if self.narrowed.len() == 1 { "" } else { "s" },
+                quoted(&self.narrowed)
+            ));
+        }
+        parts.join("; ")
+    }
 }
 
 /// Whether `path` is the data or export directory of `ctx`, or inside one.
@@ -225,7 +293,9 @@ pub fn add_watch(
     Ok(Added { watch, notices })
 }
 
-/// Removes the watch `id`. Rows already recorded stay in the log.
+/// Removes the watch `id`. Rows already recorded stay in the log. The rules
+/// that name it lose it, and a rule that named only it is deleted (see
+/// [`Affected`]), so the file stays valid.
 ///
 /// # Errors
 ///
@@ -236,8 +306,15 @@ pub fn remove_watch(settings: &mut Settings, id: &str) -> Result<Removed, Refusa
         .iter()
         .position(|watch| watch.id == id && watch.derived_from.is_none())
         .ok_or_else(|| Refusal::Unknown(id.to_owned()))?;
+    let rules = Affected::of(&settings.rules, id);
+    settings.rules.retain_mut(|rule| {
+        let named = rule.watches.len();
+        rule.watches.retain(|w| w != id);
+        named == 0 || !rule.watches.is_empty()
+    });
     Ok(Removed {
         watch: settings.watches.remove(index),
+        rules,
     })
 }
 

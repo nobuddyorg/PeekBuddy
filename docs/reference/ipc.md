@@ -86,7 +86,10 @@ covered by another watch). A whole drive without `confirmed` answers
 `ok: false` with a message that starts with the word `confirm:`; the viewer
 asks the user and sends the same command again with `confirmed: true`. `RemoveWatch`
 takes the watch out of the file and, when it is armed, pauses it at once (a
-state row says so); the rows already recorded stay. `ListWatches` is answered
+state row says so); the rows already recorded stay. A rule that named only
+that watch is deleted with it, and other rules lose its id; the answer names
+them (#617). The engine checks every file it writes the way the next start
+does and refuses to write one that start would reject. `ListWatches` is answered
 with `WatchList`: every watch in settings order with its F19 state, whether
 it is armed yet, and what a pause let pass. An added watch is armed at once
 (#553) and the answer to `AddWatch` says `it starts capturing now`; its first

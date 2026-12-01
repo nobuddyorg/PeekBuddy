@@ -152,13 +152,17 @@ fn add_watch(ctx: &Shared, path: &str, confirmed: bool) -> Message {
 
 fn remove_watch(ctx: &Shared, id: &str) -> Message {
     match ctx.pause.remove_watch(id) {
-        Ok(removed) => command_result(
-            true,
-            format!(
+        Ok(removed) => {
+            let mut message = format!(
                 "removed `{}`; the rows already recorded stay in the log",
                 removed.watch.id
-            ),
-        ),
+            );
+            if !removed.rules.is_empty() {
+                message.push_str("; this ");
+                message.push_str(&removed.rules.describe());
+            }
+            command_result(true, message)
+        }
         Err(error) => command_result(false, error.to_string()),
     }
 }
