@@ -15,8 +15,8 @@
 //! | kinds | `kind / 256 IN (...)` |
 //! | root | the root id in this segment by path, then `event_root` |
 //! | time | `stats` bounds the id range per hour, then `ts` refines |
-//! | subtree | a recursive CTE over `node`, then `event_node` |
-//! | name | the trigram index for three characters or more, else `LIKE` |
+//! | subtree | the segment's nodes below the directory, a [`nodes::NodeSet`] |
+//! | name | the trigram index for three characters or more, else `LIKE`, a [`nodes::NodeSet`] |
 //! | hide | `flags & mask = 0`; [`Reader::hidden`] counts the other side |
 //!
 //! A glob or regex runs in Rust over the reconstructed path, in chunks of
@@ -27,19 +27,24 @@
 //! cheap and shrinks when they are not, so a step ends after about the
 //! budget, not after a row count.
 //!
-//! The subtree and name filters test their dictionary ids with `+node_id`,
-//! which keeps SQLite from sorting every match (`USE TEMP B-TREE FOR ORDER
-//! BY`) before it can return the first page: the plan walks the ids in order
-//! and checks membership. A page that finds its rows in the first window costs
-//! the same as without the filter; one that finds none costs one window per
-//! step instead of a sort of everything.
+//! The subtree and name filters resolve to a set of node ids per segment, a
+//! [`nodes::NodeSet`] built in budgeted steps and kept between calls (#657).
+//! The id walk reads the ids in order without a node clause and tests each
+//! row's node against the set, so SQLite never sorts every match (`USE TEMP
+//! B-TREE FOR ORDER BY`) and never builds the set again: a page costs about
+//! the same as without the filter. A filter whose nodes have few events
+//! (`SELECTIVE_EVENTS`, counted while the set is built) takes the
+//! `event_node` index and a sort instead.
 //!
 //! # Memory
 //!
 //! Rows come in chunks of at most [`CHUNK`]; the path cache holds at most
 //! [`PATH_CACHE_NODES`] nodes and as many directory paths of at most
 //! [`PATH_CACHE_UNITS`] units together, and each part is dropped when it is
-//! full.
+//! full. A node filter's set takes one bit per node id of the segment from
+//! the subtree's directory on (two bitmaps for a subtree: its nodes and the
+//! matches), about 125 KiB per million nodes each, and only the current
+//! filter's set is kept per segment.
 //!
 //! # Connections
 //!
@@ -51,6 +56,7 @@
 //! (see `open_segment`).
 
 pub mod changes;
+mod nodes;
 pub mod stats;
 
 use std::collections::HashMap;
@@ -74,6 +80,8 @@ use crate::ids::{FileIdColumns, join};
 use crate::interner::TOP_LEVEL;
 use crate::names::{from_columns, to_columns};
 use crate::schema::{TICKS_PER_HOUR, hour_bucket};
+
+use self::nodes::{NameTest, NodeSet, NodeSpec};
 
 /// Rows fetched from SQLite at once for a post-filter.
 pub const CHUNK: usize = 1_000;
@@ -364,7 +372,7 @@ impl Pages<'_> {
             match conn {
                 Ok(conn) if path.exists() => {
                     let cache = reader.take_cache(&segment.file);
-                    let (result, cache) = walk.segment(&conn, cache);
+                    let (result, cache) = walk.segment(&conn, cache, segment.sealed);
                     reader.keep_cache(&segment.file, cache);
                     result?;
                     open = Some((segment.file.clone(), conn));
@@ -511,19 +519,83 @@ impl<'a> Walk<'a> {
     fn segment(
         &mut self,
         conn: &Connection,
-        cache: PathCache,
+        mut cache: PathCache,
+        sealed: bool,
     ) -> (Result<(), CatalogError>, PathCache) {
+        // The node set is held apart while the rows are completed, which
+        // borrows the rest of the cache.
+        let mut node_set = cache.node_set.take();
         let mut paths = Paths::with_cache(conn, cache);
-        let result = self.scan(conn, &mut paths);
-        (result, paths.into_cache())
+        let result = self.scan(conn, &mut paths, &mut node_set, sealed);
+        let mut cache = paths.into_cache();
+        cache.node_set = node_set;
+        (result, cache)
     }
 
-    fn scan(&mut self, conn: &Connection, paths: &mut Paths<'_>) -> Result<(), CatalogError> {
+    /// Starts the budget at the first segment that is scanned: opening the
+    /// segment and reading its bounds do not use it up (#654).
+    fn start_budget(&mut self) {
+        if !self.scanned_any {
+            self.scanned_any = true;
+            self.started = Instant::now();
+        }
+    }
+
+    /// Builds or extends the segment's node set for `spec` within the
+    /// budget. `false` when the walk of this segment cannot start: the
+    /// segment is empty, or the set is not complete yet and the page says
+    /// where to resume.
+    fn node_set(
+        &mut self,
+        conn: &Connection,
+        spec: NodeSpec,
+        kept: &mut Option<NodeSet>,
+    ) -> Result<bool, CatalogError> {
+        let Some((low, high)) = segment_ids(conn)? else {
+            return Ok(false);
+        };
+        self.start_budget();
+        let set = match kept.take() {
+            Some(set) if set.is_for(&spec) => kept.insert(set),
+            _ => kept.insert(NodeSet::new(spec)),
+        };
+        let (budget, started, cancel) = (self.budget, self.started, self.cancel);
+        let complete = set.extend(conn, &mut || {
+            started.elapsed() >= budget || cancel.is_cancelled()
+        })?;
+        if !complete {
+            // The set is built in steps: the next call goes on with it from
+            // the same place (#657).
+            self.page.cancelled = cancel.is_cancelled();
+            self.page.resume = Some(self.cursor.unwrap_or(match self.request.direction {
+                Direction::Older => high.saturating_add(1),
+                Direction::Newer => low.saturating_sub(1),
+            }));
+            self.stopped = true;
+        }
+        Ok(complete)
+    }
+
+    fn scan(
+        &mut self,
+        conn: &Connection,
+        paths: &mut Paths<'_>,
+        kept: &mut Option<NodeSet>,
+        sealed: bool,
+    ) -> Result<(), CatalogError> {
         let Some(mut query) = SegmentQuery::new(conn, &self.request.filter)? else {
             return Ok(());
         };
-        query.choose(conn)?;
         let direction = self.request.direction;
+        let by_set = query.nodes.is_some();
+        if let Some(spec) = query.nodes.take()
+            && !self.node_set(conn, spec, kept)?
+        {
+            return Ok(());
+        }
+        query.choose(conn, kept.as_ref().filter(|_| by_set), sealed)?;
+        // The index statement tests the nodes itself.
+        let by_set = by_set && !query.use_index;
         // Queries that cannot start from an index scan in windows of ids.
         let bounds = if query.walks_windows() {
             let Some(bounds) = segment_ids(conn)? else {
@@ -533,12 +605,7 @@ impl<'a> Walk<'a> {
         } else {
             None
         };
-        // The budget is for the windows: opening the segment and reading its
-        // bounds do not use it up before the first window ran (#654).
-        if !self.scanned_any {
-            self.scanned_any = true;
-            self.started = Instant::now();
-        }
+        self.start_budget();
         let stepped = query.walks_windows() || self.scratch.is_some();
         let limit = self.request.limit;
         loop {
@@ -547,7 +614,8 @@ impl<'a> Walk<'a> {
                 self.stopped = true;
                 return Ok(());
             }
-            let want = if self.scratch.is_some() {
+            // Rows a post-filter rejects count against the limit as well.
+            let want = if self.scratch.is_some() || by_set {
                 CHUNK
             } else {
                 (limit + 1).saturating_sub(self.rows.len()).max(1)
@@ -570,11 +638,12 @@ impl<'a> Walk<'a> {
                 (None, Direction::Newer) => (self.cursor, i64::MAX),
             };
             let fetch_started = Instant::now();
-            let fetched = query.fetch(conn, start, direction, want, bound)?;
+            let set = kept.as_mut().filter(|_| by_set);
+            let fetched = query.fetch(conn, start, direction, want, bound, set)?;
             let took = fetch_started.elapsed();
-            let count = fetched.len();
-            for found in fetched {
-                self.page.scanned += 1;
+            let count = fetched.seen;
+            self.page.scanned += u64::try_from(fetched.seen).unwrap_or(u64::MAX);
+            for found in fetched.rows {
                 self.cursor = Some(found.id);
                 let row = paths.complete(found);
                 if self.passes(&row) {
@@ -584,6 +653,9 @@ impl<'a> Walk<'a> {
                         return Ok(());
                     }
                 }
+            }
+            if fetched.last.is_some() {
+                self.cursor = fetched.last;
             }
             let exhausted = count < want;
             if let (Some((low, high)), true) = (bounds, exhausted) {
@@ -677,6 +749,12 @@ struct SegmentQuery {
     /// counts them (capped), to tell which of the two is cheaper.
     indexed: Option<(String, String)>,
     params: Vec<Value>,
+    /// The parameters the id walk binds: the node tests' come last, and the
+    /// id walk of a page leaves them to a [`NodeSet`].
+    walk_params: usize,
+    /// The node tests for a [`NodeSet`]; `None` without a subtree or name
+    /// filter, or for a count.
+    nodes: Option<NodeSpec>,
     /// The query has no index to start from: it walks windows of ids.
     windowed: bool,
     /// The sorting statement was chosen for this segment.
@@ -751,34 +829,16 @@ impl SegmentQuery {
                 clauses.push(format!("e.ts <= ?{at}"));
             }
         }
-        let mut prefix = String::new();
-        let mut nodes: Vec<String> = Vec::new();
-        if let Some(dir) = &filter.subtree {
-            let Some(node) = find_node(conn, dir)? else {
-                return Ok(None);
-            };
-            let at = bind(Value::Integer(node));
-            prefix = format!(
-                "WITH RECURSIVE sub(id) AS (SELECT ?{at} UNION ALL \
-                 SELECT n.id FROM node n JOIN sub ON n.parent_id = sub.id) "
-            );
-            nodes.push("e.node_id IN (SELECT id FROM sub)".to_owned());
-            windowed = true;
-        }
-        if let Some(name) = filter.name.as_deref().filter(|name| !name.is_empty()) {
-            if is_indexable(name) {
-                let at = bind(Value::Text(fts_phrase(name)));
-                nodes.push(format!(
-                    "e.node_id IN (SELECT rowid FROM node_fts WHERE node_fts MATCH ?{at})"
-                ));
-            } else {
-                let at = bind(Value::Text(like_literal(name)));
-                nodes.push(format!(
-                    "e.node_id IN (SELECT id FROM node WHERE name LIKE ?{at} ESCAPE '\\')"
-                ));
-            }
-        }
-        windowed |= filter.name.as_deref().is_some_and(|name| !name.is_empty());
+        // The node tests bind their values last: the id walk leaves them out.
+        let walk_params = params.len();
+        let mut bind = |value: Value| {
+            params.push(value);
+            params.len() + 3
+        };
+        let Some((prefix, nodes, spec)) = node_tests(conn, filter, &mut bind)? else {
+            return Ok(None);
+        };
+        windowed |= !nodes.is_empty();
         let mask = filter.hide.bits();
         if mask != 0 {
             let test = if hidden { "!= 0" } else { "= 0" };
@@ -798,10 +858,15 @@ impl SegmentQuery {
              FROM event e LEFT JOIN node n ON n.id = e.node_id"
         };
         let (sql, indexed) = statements(&prefix, select, &clauses, &nodes, hidden);
+        // A count tests the nodes in its statement: it runs once per
+        // segment and request.
+        let by_set = !nodes.is_empty() && !hidden;
         Ok(Some(Self {
             sql,
             indexed,
+            walk_params: if by_set { walk_params } else { params.len() },
             params,
+            nodes: by_set.then_some(spec),
             windowed,
             use_index: false,
         }))
@@ -809,17 +874,40 @@ impl SegmentQuery {
 
     /// Picks the statement for this segment: a node filter whose events are
     /// few is answered through the index and a sort, any other walks the ids.
-    fn choose(&mut self, conn: &Connection) -> rusqlite::Result<()> {
+    /// The set counted the events while it was built; in the segment the
+    /// writer has open, a set that counted few is checked again with the
+    /// capped count, since its nodes may have had events since (a set that
+    /// counted many stays right).
+    fn choose(
+        &mut self,
+        conn: &Connection,
+        set: Option<&NodeSet>,
+        sealed: bool,
+    ) -> rusqlite::Result<()> {
         self.use_index = false;
-        if let Some((_, probe)) = &self.indexed {
-            let head = [Value::Null, Value::Null, Value::Null];
-            let found: i64 = conn.prepare_cached(probe)?.query_row(
-                params_from_iter(head.iter().chain(self.params.iter())),
-                |row| row.get(0),
-            )?;
-            self.use_index = found <= SELECTIVE_EVENTS;
+        if let (Some((_, probe)), Some(set)) = (&self.indexed, set)
+            && set.selective()
+        {
+            self.use_index = sealed || {
+                let head = [Value::Null, Value::Null, Value::Null];
+                let found: i64 = conn.prepare_cached(probe)?.query_row(
+                    params_from_iter(head.iter().chain(self.params.iter())),
+                    |row| row.get(0),
+                )?;
+                found <= SELECTIVE_EVENTS
+            };
         }
         Ok(())
+    }
+
+    /// The parameters the statement in use binds after the three of the
+    /// page.
+    fn bound(&self) -> &[Value] {
+        if self.use_index {
+            &self.params
+        } else {
+            self.params.get(..self.walk_params).unwrap_or(&self.params)
+        }
     }
 
     /// Whether the statement in use walks windows of ids.
@@ -851,7 +939,7 @@ impl SegmentQuery {
             Value::Integer(i64::MIN),
         ];
         let rows = statement.query_map(
-            params_from_iter(head.iter().chain(self.params.iter())),
+            params_from_iter(head.iter().chain(self.bound().iter())),
             |row| row.get::<_, String>(3),
         )?;
         rows.collect()
@@ -871,6 +959,10 @@ impl SegmentQuery {
             .replace("{order}", order)
     }
 
+    /// Up to `limit` rows from `cursor` to `bound`. With a node set, a row
+    /// whose node the set rejects is counted and skipped without being read
+    /// further. A row of a node the writer added after the set was extended
+    /// makes the set catch up before that row is tested.
     fn fetch(
         &self,
         conn: &Connection,
@@ -878,7 +970,8 @@ impl SegmentQuery {
         direction: Direction,
         limit: usize,
         bound: i64,
-    ) -> rusqlite::Result<Vec<Found>> {
+        set: Option<&mut NodeSet>,
+    ) -> rusqlite::Result<Fetched> {
         let start = match direction {
             Direction::Older => i64::MAX,
             Direction::Newer => i64::MIN,
@@ -889,55 +982,135 @@ impl SegmentQuery {
             Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
             Value::Integer(bound),
         ];
-        let rows = statement.query_map(
-            params_from_iter(head.iter().chain(self.params.iter())),
-            |row| {
-                let kind: i64 = row.get(2)?;
-                let source: i64 = row.get(3)?;
-                let lo: Option<i64> = row.get(9)?;
-                let hi: Option<i64> = row.get(10)?;
-                Ok(Found {
-                    id: row.get(0)?,
-                    ts: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                    kind: kind_of(kind),
-                    source: u8::try_from(source)
-                        .ok()
-                        .and_then(Source::from_tag)
-                        .unwrap_or(Source::System),
-                    raw_mask: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    node_id: row.get(5)?,
-                    is_dir: row.get::<_, i64>(6)? != 0,
-                    size: row
-                        .get::<_, Option<i64>>(7)?
-                        .and_then(|size| u64::try_from(size).ok()),
-                    attrs: row
-                        .get::<_, Option<i64>>(8)?
-                        .and_then(|attrs| u32::try_from(attrs).ok()),
-                    file_id: join(FileIdColumns {
-                        lo: lo.unwrap_or(0),
-                        hi,
-                    }),
-                    old_node_id: row.get(11)?,
-                    root_id: row.get(12)?,
-                    flags: u16::try_from(row.get::<_, i64>(13)?).unwrap_or(0),
-                    reparse_tag: row
-                        .get::<_, Option<i64>>(14)?
-                        .and_then(|tag| u32::try_from(tag).ok())
-                        .unwrap_or(0),
-                    leaf: match (row.get::<_, Option<i64>>(15)?, text_at(row, 16)?) {
-                        (Some(parent), Some(text)) => from_columns(text, blob_at(row, 17)?)
-                            .map(|name| (parent, name.into_units())),
-                        _ => None,
-                    },
-                })
-            },
-        )?;
-        let mut found = Vec::with_capacity(limit.min(RESERVE_ROWS));
-        for row in rows {
-            found.push(row?);
+        let mut rows = statement.query(params_from_iter(head.iter().chain(self.bound().iter())))?;
+        let mut fetched = Fetched {
+            rows: Vec::with_capacity(limit.min(RESERVE_ROWS)),
+            seen: 0,
+            last: None,
+        };
+        let mut late = false;
+        while let Some(row) = rows.next()? {
+            fetched.seen += 1;
+            let id: i64 = row.get(0)?;
+            fetched.last = Some(id);
+            let node_id: i64 = row.get(5)?;
+            if let Some(set) = set.as_deref() {
+                if !set.knows(node_id) {
+                    late = true;
+                } else if !set.contains(node_id) {
+                    continue;
+                }
+            }
+            fetched.rows.push(found_of(row, id, node_id)?);
         }
-        Ok(found)
+        drop(rows);
+        if late && let Some(set) = set {
+            set.extend(conn, &mut || false)?;
+            fetched.rows.retain(|found| set.contains(found.node_id));
+        }
+        Ok(fetched)
     }
+}
+
+/// What one fetch read.
+struct Fetched {
+    /// The rows that passed the node set (all of them without one).
+    rows: Vec<Found>,
+    /// The rows SQLite returned.
+    seen: usize,
+    /// The id of the last of them.
+    last: Option<i64>,
+}
+
+/// A row of the page statement, its id and node already read.
+fn found_of(row: &rusqlite::Row<'_>, id: i64, node_id: i64) -> rusqlite::Result<Found> {
+    let kind: i64 = row.get(2)?;
+    let source: i64 = row.get(3)?;
+    let lo: Option<i64> = row.get(9)?;
+    let hi: Option<i64> = row.get(10)?;
+    Ok(Found {
+        id,
+        ts: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+        kind: kind_of(kind),
+        source: u8::try_from(source)
+            .ok()
+            .and_then(Source::from_tag)
+            .unwrap_or(Source::System),
+        raw_mask: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+        node_id,
+        is_dir: row.get::<_, i64>(6)? != 0,
+        size: row
+            .get::<_, Option<i64>>(7)?
+            .and_then(|size| u64::try_from(size).ok()),
+        attrs: row
+            .get::<_, Option<i64>>(8)?
+            .and_then(|attrs| u32::try_from(attrs).ok()),
+        file_id: join(FileIdColumns {
+            lo: lo.unwrap_or(0),
+            hi,
+        }),
+        old_node_id: row.get(11)?,
+        root_id: row.get(12)?,
+        flags: u16::try_from(row.get::<_, i64>(13)?).unwrap_or(0),
+        reparse_tag: row
+            .get::<_, Option<i64>>(14)?
+            .and_then(|tag| u32::try_from(tag).ok())
+            .unwrap_or(0),
+        leaf: match (row.get::<_, Option<i64>>(15)?, text_at(row, 16)?) {
+            (Some(parent), Some(text)) => {
+                from_columns(text, blob_at(row, 17)?).map(|name| (parent, name.into_units()))
+            }
+            _ => None,
+        },
+    })
+}
+
+/// The node tests of `filter` in one segment: the prefix of a subtree's
+/// recursive CTE, the `IN` clauses of the index statement, the probe and a
+/// count, and the same tests for a [`NodeSet`]. Values are bound with
+/// `bind`, which answers their parameter number. `None` when the subtree's
+/// directory is not in the segment.
+fn node_tests(
+    conn: &Connection,
+    filter: &Filter,
+    bind: &mut dyn FnMut(Value) -> usize,
+) -> rusqlite::Result<Option<(String, Vec<String>, NodeSpec)>> {
+    let mut prefix = String::new();
+    let mut nodes: Vec<String> = Vec::new();
+    let mut spec = NodeSpec {
+        subtree: None,
+        name: None,
+    };
+    if let Some(dir) = &filter.subtree {
+        let Some(node) = find_node(conn, dir)? else {
+            return Ok(None);
+        };
+        spec.subtree = Some(node);
+        let at = bind(Value::Integer(node));
+        prefix = format!(
+            "WITH RECURSIVE sub(id) AS (SELECT ?{at} UNION ALL \
+             SELECT n.id FROM node n JOIN sub ON n.parent_id = sub.id) "
+        );
+        nodes.push("e.node_id IN (SELECT id FROM sub)".to_owned());
+    }
+    if let Some(name) = filter.name.as_deref().filter(|name| !name.is_empty()) {
+        if is_indexable(name) {
+            let phrase = fts_phrase(name);
+            let at = bind(Value::Text(phrase.clone()));
+            nodes.push(format!(
+                "e.node_id IN (SELECT rowid FROM node_fts WHERE node_fts MATCH ?{at})"
+            ));
+            spec.name = Some(NameTest::Trigram(phrase));
+        } else {
+            let pattern = like_literal(name);
+            let at = bind(Value::Text(pattern.clone()));
+            nodes.push(format!(
+                "e.node_id IN (SELECT id FROM node WHERE name LIKE ?{at} ESCAPE '\\')"
+            ));
+            spec.name = Some(NameTest::Like(pattern));
+        }
+    }
+    Ok(Some((prefix, nodes, spec)))
 }
 
 /// A text column borrowed from the row, without a copy.
@@ -965,7 +1138,10 @@ fn statements(
     nodes: &[String],
     hidden: bool,
 ) -> (String, Option<(String, String)>) {
-    let mut sql = format!("{prefix}{select} WHERE e.id {{cmp}} ?1 AND e.id {{win}} ?3");
+    // The id walk of a page tests the nodes against a `NodeSet` (#657); a
+    // count tests them here.
+    let walk_prefix = if hidden { prefix } else { "" };
+    let mut sql = format!("{walk_prefix}{select} WHERE e.id {{cmp}} ?1 AND e.id {{win}} ?3");
     let mut index = format!("{prefix}{select} WHERE e.id {{cmp}} ?1");
     // The probe counts the events of the matching nodes alone, so it visits
     // at most `SELECTIVE_EVENTS + 1` of them whatever the other clauses
@@ -984,10 +1160,12 @@ fn statements(
         index.push_str(clause);
     }
     for clause in nodes {
-        // The unary plus keeps the planner from the `event_node` index:
-        // the ids are walked in order and the node is looked up.
-        sql.push_str(" AND +");
-        sql.push_str(clause);
+        if hidden {
+            // The unary plus keeps the planner from the `event_node` index:
+            // the ids are walked in order and the node is looked up.
+            sql.push_str(" AND +");
+            sql.push_str(clause);
+        }
         for text in [&mut index, &mut probe] {
             text.push_str(" AND ");
             text.push_str(clause);
@@ -1112,6 +1290,8 @@ struct PathCache {
     /// The units in `dirs`, for its bound.
     dir_units: usize,
     roots: HashMap<i64, Vec<u16>>,
+    /// The nodes the current subtree or name filter matches (#657).
+    node_set: Option<NodeSet>,
 }
 
 impl<'a> Paths<'a> {
