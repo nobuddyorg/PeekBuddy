@@ -162,6 +162,8 @@ struct Startup {
     ready_ms: f64,
     cpu_ms: f64,
     disk_read_mb: f64,
+    /// `WatcherArmed` milestones: [`WATCHES`] when the workload ran.
+    armed: u64,
 }
 
 /// The numbers of one idle run, from the probe's two samples.
@@ -204,7 +206,31 @@ fn startup_from(probe: &Value) -> Result<Startup, String> {
         ready_ms: ready_us(probe)? / 1_000.0,
         cpu_ms: ticks / 10_000.0,
         disk_read_mb: field(probe, &[start[0], start[1], "readBytes"])? / 1_000_000.0,
+        armed: armed(probe),
     })
+}
+
+/// How many watchers the probe saw armed (the count of `WatcherArmed`).
+fn armed(probe: &Value) -> u64 {
+    probe
+        .get("milestones")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|row| row["name"] == "WatcherArmed"))
+        .and_then(|row| row["count"].as_u64())
+        .unwrap_or(0)
+}
+
+/// Refuses a run that did not arm the whole workload: its numbers would be
+/// those of a smaller engine (#671).
+fn check_armed(scenario: &str, armed: u64) -> Result<(), String> {
+    if armed == WATCHES as u64 {
+        Ok(())
+    } else {
+        Err(format!(
+            "the {scenario} run armed {armed} of {WATCHES} watches: the numbers would not be \
+             those of the budgeted workload"
+        ))
+    }
 }
 
 /// What an outside observer saw while the engine idled: seconds observed, CPU
@@ -432,6 +458,43 @@ struct External {
     switches: Option<u64>,
 }
 
+/// The watches the startup and idle scenarios run with: the "10 roots" of
+/// the budget table (#671).
+const WATCHES: usize = 10;
+/// Folders in each watched tree.
+const TREE_FOLDERS: usize = 10;
+/// Files in each of those folders.
+const TREE_FILES: usize = 10;
+
+/// The workload column of the startup and idle rows: what [`launch::seed`]
+/// writes. A test holds `perf/budgets.toml` to it, and the notes name it.
+fn workload() -> String {
+    format!(
+        "{WATCHES} roots of {} entries each, one preset, one rule",
+        TREE_FOLDERS * (TREE_FILES + 1)
+    )
+}
+
+/// The `settings.toml` of the startup and idle scenarios: [`WATCHES`]
+/// recursive watches over `tree\w0`, `tree\w1`, ..., one embedded preset and
+/// one rule, with the first-run screens done.
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "the scenarios launch the exe on Windows only")
+)]
+fn workload_settings(tree: &Path) -> String {
+    let mut text = String::from(
+        "version = 1\n\n[general]\nfirst_run = false\n\n[filters]\npresets = [\"build-dirs\"]\n",
+    );
+    for index in 0..WATCHES {
+        let path = tree.join(format!("w{index}"));
+        let quoted = toml::Value::String(path.display().to_string()).to_string();
+        let _ = write!(text, "\n[[watch]]\nid = \"w{index}\"\npath = {quoted}\n");
+    }
+    text.push_str("\n[[rule]]\nname = \"New logs\"\nglob = \"*.log\"\nkinds = [\"created\"]\n");
+    text
+}
+
 /// Launching needs job objects and `NtQuerySystemInformation`: Windows only.
 #[cfg(not(windows))]
 mod launch {
@@ -463,12 +526,39 @@ mod launch {
     use peekbuddy_win::metrics::{self, ContextSwitches};
     use serde_json::Value;
 
-    use super::External;
+    use super::{External, TREE_FILES, TREE_FOLDERS, WATCHES};
 
     fn scratch(tag: &str) -> Result<PathBuf, String> {
         let dir = std::env::temp_dir().join(format!("pbperf-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
         Ok(dir)
+    }
+
+    /// Writes the workload into `dir`: the watched trees under `tree` and
+    /// `data\settings.toml` that watches them (#671).
+    fn seed(dir: &Path) -> Result<(), String> {
+        let io = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
+        let tree = dir.join("tree");
+        for watch in 0..WATCHES {
+            for folder in 0..TREE_FOLDERS {
+                let folder = tree.join(format!("w{watch}")).join(format!("d{folder}"));
+                std::fs::create_dir_all(&folder).map_err(|error| io(&folder, error))?;
+                for file in 0..TREE_FILES {
+                    let file = folder.join(format!("f{file}.txt"));
+                    std::fs::write(&file, b"peekbuddy").map_err(|error| io(&file, error))?;
+                }
+            }
+        }
+        // The long form of the path, without `\\?\`: the temp folder can be a
+        // short 8.3 name, and the settings store a watch as written.
+        let canonical = std::fs::canonicalize(&tree).map_err(|error| io(&tree, error))?;
+        let shown = canonical.display().to_string();
+        let tree = PathBuf::from(shown.strip_prefix(r"\\?\").unwrap_or(&shown));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).map_err(|error| io(&data, error))?;
+        let settings = data.join("settings.toml");
+        std::fs::write(&settings, super::workload_settings(&tree))
+            .map_err(|error| io(&settings, error))
     }
 
     /// Runs `exe --perf-probe seconds` in a job with its own data directory
@@ -477,7 +567,7 @@ mod launch {
     pub fn probe(exe: &Path, seconds: u64, tag: &str) -> Result<Value, String> {
         let dir = scratch(tag)?;
         let out = dir.join("probe.json");
-        let result = launch(exe, seconds, &dir, &out, &mut |_| Ok(()));
+        let result = seed(&dir).and_then(|()| launch(exe, seconds, &dir, &out, &mut |_| Ok(())));
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
@@ -489,30 +579,32 @@ mod launch {
         let dir = scratch("idle")?;
         let out = dir.join("probe.json");
         let mut seen = None;
-        let result = launch(exe, seconds, &dir, &out, &mut |pid| {
-            let settle = Duration::from_secs((seconds / 4).min(3));
-            let tail = Duration::from_secs((seconds / 4).min(2));
-            let process = metrics::open_process(pid).map_err(|error| error.to_string())?;
-            let mut switches = ContextSwitches::new();
-            std::thread::sleep(settle);
-            let first = (
-                Instant::now(),
-                metrics::cpu_times(process.as_handle()).map_err(|error| error.to_string())?,
-                switches.sample(pid),
-            );
-            std::thread::sleep(Duration::from_secs(seconds).saturating_sub(settle + tail));
-            let last = (
-                Instant::now(),
-                metrics::cpu_times(process.as_handle()).map_err(|error| error.to_string())?,
-                switches.sample(pid),
-            );
-            seen = Some(External {
-                seconds: last.0.duration_since(first.0).as_secs_f64(),
-                cpu_ticks: (last.1.user + last.1.kernel)
-                    .saturating_sub(first.1.user + first.1.kernel),
-                switches: first.2.zip(last.2).map(|(a, b)| b.saturating_sub(a)),
-            });
-            Ok(())
+        let result = seed(&dir).and_then(|()| {
+            launch(exe, seconds, &dir, &out, &mut |pid| {
+                let settle = Duration::from_secs((seconds / 4).min(3));
+                let tail = Duration::from_secs((seconds / 4).min(2));
+                let process = metrics::open_process(pid).map_err(|error| error.to_string())?;
+                let mut switches = ContextSwitches::new();
+                std::thread::sleep(settle);
+                let first = (
+                    Instant::now(),
+                    metrics::cpu_times(process.as_handle()).map_err(|error| error.to_string())?,
+                    switches.sample(pid),
+                );
+                std::thread::sleep(Duration::from_secs(seconds).saturating_sub(settle + tail));
+                let last = (
+                    Instant::now(),
+                    metrics::cpu_times(process.as_handle()).map_err(|error| error.to_string())?,
+                    switches.sample(pid),
+                );
+                seen = Some(External {
+                    seconds: last.0.duration_since(first.0).as_secs_f64(),
+                    cpu_ticks: (last.1.user + last.1.kernel)
+                        .saturating_sub(first.1.user + first.1.kernel),
+                    switches: first.2.zip(last.2).map(|(a, b)| b.saturating_sub(a)),
+                });
+                Ok(())
+            })
         });
         let _ = std::fs::remove_dir_all(&dir);
         let document = result?;
@@ -687,12 +779,16 @@ fn measure_startup(
     detail: &mut Detail,
 ) -> Result<(), String> {
     let (head, base) = startup_runs(options, options.ab_base.as_deref())?;
+    for run in &head {
+        check_armed("startup", run.armed)?;
+    }
     let ready = stats(&head.iter().map(|run| run.ready_ms).collect::<Vec<_>>());
     let cpu = stats(&head.iter().map(|run| run.cpu_ms).collect::<Vec<_>>());
     let disk = stats(&head.iter().map(|run| run.disk_read_mb).collect::<Vec<_>>());
     let note = format!(
-        "median of {} warm runs; skeleton: ready = window up (#60, #45)",
-        head.len()
+        "median of {} warm runs of {}; ready = tray up and every watcher armed",
+        head.len(),
+        workload()
     );
     let mut ready_row = judge(
         budgets,
@@ -730,6 +826,7 @@ fn measure_startup(
         String::from("startup"),
         serde_json::json!({
             "runs": head.len(),
+            "watchersArmed": head.iter().map(|run| run.armed).collect::<Vec<_>>(),
             "readyMs": ready.map(|s| [s.min, s.median, s.max]),
             "cpuMs": cpu.map(|s| [s.min, s.median, s.max]),
             "diskReadMb": disk.map(|s| [s.min, s.median, s.max]),
@@ -753,7 +850,9 @@ fn measure_idle(
             switches: external.switches.map(as_f64),
         },
     )?;
-    let note = format!("{:.0} s idle, no roots yet (#45)", idle.seconds);
+    let watchers = armed(&probe);
+    check_armed("idle", watchers)?;
+    let note = format!("{:.0} s idle, {}", idle.seconds, workload());
     rows.push(judge(budgets, "engine.idle.cpu", idle.cpu_percent, &note));
     match idle.wakes_per_min {
         Some(wakes) => rows.push(judge(budgets, "engine.idle.wakes", wakes, &note)),
@@ -772,6 +871,7 @@ fn measure_idle(
         String::from("idle"),
         serde_json::json!({
             "seconds": idle.seconds,
+            "watchersArmed": watchers,
             "cpuPercent": idle.cpu_percent,
             "wakesPerMin": idle.wakes_per_min,
             "privateMb": idle.private_mb,
@@ -1178,6 +1278,7 @@ mod tests {
         json!({
             "milestones": [
                 {"name": "ProcessStart", "firstUs": 200, "lastUs": 200, "count": 1},
+                {"name": "WatcherArmed", "firstUs": 20_000, "lastUs": 24_000, "count": 10},
                 {"name": "EngineReady", "firstUs": 25_000, "lastUs": 25_000, "count": 1}
             ],
             "samples": {
@@ -1227,7 +1328,55 @@ mod tests {
         // (400000 + 400000) ticks of 100 ns = 80 ms.
         assert!((startup.cpu_ms - 80.0).abs() < 1e-9);
         assert!((startup.disk_read_mb - 0.5).abs() < 1e-9);
+        assert_eq!(startup.armed, 10);
         assert!(startup_from(&json!({})).is_err());
+    }
+
+    /// #671: a run that armed fewer watches than the workload is refused, so
+    /// a zero-watch engine can never pass for the budgeted one again.
+    #[test]
+    fn a_run_without_the_whole_workload_is_refused() {
+        assert!(super::check_armed("idle", super::WATCHES as u64).is_ok());
+        let refused = super::check_armed("idle", 0).unwrap_err();
+        assert!(refused.contains("armed 0 of 10"), "{refused}");
+        assert_eq!(super::armed(&json!({"milestones": []})), 0);
+    }
+
+    #[test]
+    fn the_workload_settings_hold_ten_watches_a_preset_and_a_rule() {
+        // A backslash and a quote must survive the TOML quoting.
+        let tree = r#"C:\perf "x"\tree"#;
+        let text = super::workload_settings(std::path::Path::new(tree));
+        let doc: toml::Table = toml::from_str(&text).unwrap();
+        let watches = doc["watch"].as_array().unwrap();
+        assert_eq!(watches.len(), super::WATCHES);
+        let path = watches[3]["path"].as_str().unwrap();
+        assert!(path.starts_with(tree) && path.ends_with("w3"), "{path}");
+        assert_eq!(watches[3]["id"].as_str(), Some("w3"));
+        assert_eq!(doc["rule"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["filters"]["presets"][0].as_str(), Some("build-dirs"));
+        assert_eq!(doc["general"]["first_run"].as_bool(), Some(false));
+    }
+
+    /// The workload column of every startup and idle row says what the
+    /// harness runs.
+    #[test]
+    fn the_budget_table_describes_the_workload_the_harness_runs() {
+        let budgets = crate::budgets::parse(include_str!("../../perf/budgets.toml")).unwrap();
+        let rows: Vec<_> = budgets
+            .budget
+            .iter()
+            .filter(|row| row.scenario == "startup" || row.scenario == "idle")
+            .collect();
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            assert!(
+                row.workload.starts_with(&super::workload()),
+                "{}: {}",
+                row.id,
+                row.workload
+            );
+        }
     }
 
     #[test]
