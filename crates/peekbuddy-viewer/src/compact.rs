@@ -19,6 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use peekbuddy_core::derive::{Config, DisplayItem, GroupKind, ViewMode, derive_all};
 use peekbuddy_core::event::{Event, Flags, NameKind, NameRef, RootIdx, StoredEvent, VolIdx};
 use peekbuddy_core::name::WideStr;
+use peekbuddy_core::settings::DEFAULT_COALESCE_MS;
 
 use crate::order::Order;
 use crate::rows::GridRow;
@@ -121,19 +122,23 @@ impl Folds {
         top: u64,
         expanded: &BTreeSet<i64>,
     ) -> Self {
-        Self::build_ordered(rows, top, expanded, Order::Descending)
+        Self::build_ordered(rows, top, expanded, Order::Descending, DEFAULT_COALESCE_MS)
     }
 
     /// Like [`Folds::build`] for a grid shown in `sorted`: `rows` are still
     /// given newest first, but `top` is the display index of the first row
     /// *shown* (the oldest one when ascending). The head of a group is still
     /// its newest member, which then sits below the folded ones.
+    ///
+    /// `window_ms` is `[view] coalesce_ms`: changes of one file closer
+    /// together than that fold into one group (#645).
     #[must_use]
     pub fn build_ordered<'a>(
         rows: impl DoubleEndedIterator<Item = &'a GridRow> + Clone,
         top: u64,
         expanded: &BTreeSet<i64>,
         sorted: Order,
+        window_ms: u32,
     ) -> Self {
         let mut roots = Vec::new();
         let events: Vec<(StoredEvent, &[u16])> = rows
@@ -141,8 +146,12 @@ impl Folds {
             .rev()
             .map(|row| (stored(row, &mut roots), row.raw.path.as_slice()))
             .collect();
+        // The setting is the window of a group, so the save window of the
+        // deriver (a burst lives for the larger of the two) is the same.
         let config = Config {
             mode: ViewMode::Compact,
+            save_window_ms: window_ms,
+            coalesce_window_ms: window_ms,
             ..Config::default()
         };
         let (items, _) = derive_all(
