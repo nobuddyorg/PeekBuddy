@@ -99,17 +99,30 @@ impl MemoryTree {
     }
 }
 
-/// A live log that is a list of paths (tests).
+/// A live log that is a list of rows (tests).
 #[derive(Debug, Default, Clone)]
 pub struct MemoryLive {
-    /// The paths created since the last walk, oldest first.
-    pub paths: Vec<Vec<u16>>,
+    /// The live rows since the last walk, oldest first.
+    pub rows: Vec<(Vec<u16>, super::LiveRow)>,
+}
+
+impl MemoryLive {
+    /// A log of paths that were all created, oldest first.
+    #[must_use]
+    pub fn created(paths: Vec<Vec<u16>>) -> Self {
+        Self {
+            rows: paths
+                .into_iter()
+                .map(|path| (path, super::LiveRow::Created))
+                .collect(),
+        }
+    }
 }
 
 impl super::LiveLog for MemoryLive {
-    fn created_since_last_walk(&self, _root: u16, each: &mut dyn FnMut(&[u16]) -> bool) {
-        for path in &self.paths {
-            if !each(path) {
+    fn since_last_walk(&self, _root: u16, each: &mut dyn FnMut(&[u16], super::LiveRow) -> bool) {
+        for (path, row) in &self.rows {
+            if !each(path, *row) {
                 break;
             }
         }
@@ -131,6 +144,7 @@ pub struct MemorySnapshot {
     next: i64,
     baselined: HashSet<u16>,
     saved: Option<(BTreeMap<i64, Stored>, i64, HashSet<u16>)>,
+    upserts: u64,
 }
 
 impl MemorySnapshot {
@@ -170,6 +184,13 @@ impl MemorySnapshot {
             out.insert(path, row.meta);
         }
         out
+    }
+
+    /// How many times an entry was written: a walk over an unchanged tree
+    /// writes none (#676).
+    #[must_use]
+    pub const fn upserts(&self) -> u64 {
+        self.upserts
     }
 
     /// The number of entries.
@@ -232,6 +253,7 @@ impl Snapshot for MemorySnapshot {
         meta: &Meta,
         existing: Option<i64>,
     ) -> Result<i64, Infallible> {
+        self.upserts += 1;
         let id = existing.unwrap_or_else(|| {
             let id = self.next;
             self.next += 1;

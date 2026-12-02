@@ -77,8 +77,14 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   asked for again from the newest id seen.
 - **Follow mode.** At the newest row new rows appear at the top. Scrolling away
   stops following; new rows are then only counted ("5 new events"), so the view
-  never moves under the pointer. Clicking the pill, or scrolling back to the
-  top, follows again.
+  never moves under the pointer. The pill sits inside the grid at the end new
+  rows arrive at: below the header, or at the bottom in oldest-first order.
+  Clicking it, or scrolling back to the newest row, follows again.
+- **Time spans.** "Last 5 minutes", "Last hour" and "Today" start where they
+  were applied, and the filter bar says where ("since 2026-10-26 14:05:12").
+  "Today" moves on by itself at local midnight. A From or To is read with the UTC offset of its own date, so a
+  date across a daylight-saving change matches the Time column.
+- **Esc** clears the search, unless it closes an open menu or popup.
 - **Rows.** Names are display-escaped (F17): a right-to-left override or a lone
   surrogate shows as `\u{202E}` or `\u{D800}`, and the row carries a `!`
   badge. The kind is a symbol plus a word, gap rows are tinted and say "Gap:",
@@ -94,7 +100,10 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   holds, at most 12,800, so a group at the edge of that window can be folded
   only as far as the window sees it. The scrollbar keeps counting raw rows, so
   the total says "about". Folded rows have no height; the arrow keys skip
-  them. The toggle is not saved between runs.
+  them. The toggle is saved in `[viewer] compact`.
+- **Order and widths.** A click on the Time header flips between newest first
+  and oldest first (saved in `[viewer] oldest_first`). Dragging a column edge
+  resizes it; the widths are saved in `[viewer.column_widths]`.
 - **Keys.** Arrows, Page Up/Down, Home and End move the selection; Shift
   extends it; the view follows the cursor. The column chooser (Columns menu)
   is saved in `[view] columns`.
@@ -104,7 +113,10 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
 Right-click a row (or select it and press the menu key) for its actions:
 
 - **Copy path**, **Copy row** (or **Copy N rows**): the rows as tab-separated
-  text with a header; `Ctrl+C` does the same. Tabs, line ends and control
+  text with a header; `Ctrl+C` does the same, and does nothing without a
+  selection. Only the rows the viewer holds can be copied: for a selection
+  larger than that the menu says **Copy N loaded of M rows** and the status line
+  says how many were copied; **Export** writes a whole range. Tabs, line ends and control
   characters in a name are written as `\t`, `\n`, `\u{..}`, so every row has
   exactly the columns of the header; backslashes are left alone, so a copied
   path still pastes as a path.
@@ -136,9 +148,6 @@ blocked) and **Cancel hash** stops it at the next block. A cloud placeholder
 so asking for a hash never downloads a file; the pane says so instead. The
 digest is shown in lowercase hex and **Copy hash** puts it on the clipboard;
 `Get-FileHash` prints the same digits in uppercase. Folders have no button.
-
-Not in this version: the compact view (derived groups, #41; the grid shows one
-row per stored record), ascending order, and saved column widths.
 
 ## Changes
 
@@ -205,8 +214,9 @@ note when a picked folder is itself a junction.
 ## Settings and the first-run screens
 
 The **Settings** tab has the retention caps (days, megabytes, rows; empty means
-no cap), the coalescing window of the compact view (50 to 500 ms; it only
-changes how rows are grouped, never what is stored), the view presets (all of
+no cap), the coalescing window of the compact view (50 to 500 ms, 150 by
+default: changes of one file closer together than that fold into one group; a
+save regroups the open view; it never changes what is stored), the view presets (all of
 them "hidden in view (recorded)"), the theme (applied at once after a save),
 the autostart switch (off unless ticked; the engine's answer says when Task
 Manager has switched the entry off), the data folder with **Open folder**, the

@@ -36,6 +36,7 @@ use crate::compact::{Fold, Folds};
 use crate::debounce::{DELAY, Debounce};
 use crate::filterspec::{
     Chip, Field, FilterSpec, PatternKind, Span, SpecError, format_local_time, parse_local_time,
+    today_start,
 };
 use crate::follow::Follow;
 use crate::order::Order;
@@ -323,8 +324,15 @@ pub struct LogView {
     visible: Range<u64>,
     /// Rows scanned so far by a filtered read, while one runs.
     scanned: u64,
-    scroll_to: Option<(u64, egui::Align)>,
+    pub(crate) scroll_to: Option<(u64, egui::Align)>,
     status: Status,
+    /// `[view] coalesce_ms`: the window of a compact group (#645).
+    coalesce_ms: u32,
+    /// Where the grid was drawn last, for the "new events" pill (#631).
+    grid_rect: Option<egui::Rect>,
+    /// What the last copy left out, for the selection size it was made
+    /// for (#636).
+    copy_note: Option<(u64, String)>,
     first_page: bool,
     /// The details pane is open.
     details: bool,
@@ -346,6 +354,8 @@ pub struct LogView {
     spec_error: Option<SpecError>,
     debounce: Debounce,
     offset: Arc<OffsetFn>,
+    /// The clock relative time spans are applied with; tests set their own.
+    clock: fn() -> u64,
     /// The watch roots to choose from.
     roots: Vec<String>,
     /// A new filter waits for its extent: the old island is shown but not
@@ -395,8 +405,19 @@ pub struct LogView {
 /// The status line, rebuilt only when what it says changes.
 #[derive(Default)]
 struct Status {
-    key: (u64, bool, u64, u64, u64),
+    key: (u64, bool, u64, u64, u64, bool),
     text: String,
+}
+
+/// Space between the "new events" pill and the edge of the grid it sits on.
+const PILL_GAP: f32 = 6.0;
+
+/// How many indexes of `range` lie in the held island `top..top + len`.
+fn held_in(range: &std::ops::RangeInclusive<u64>, top: u64, len: usize) -> u64 {
+    let end = top.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    let low = (*range.start()).max(top);
+    let high = range.end().saturating_add(1).min(end);
+    high.saturating_sub(low)
 }
 
 impl std::fmt::Debug for LogView {
@@ -460,6 +481,9 @@ impl LogView {
             scanned: 0,
             scroll_to: None,
             status: Status::default(),
+            grid_rect: None,
+            coalesce_ms: peekbuddy_core::settings::DEFAULT_COALESCE_MS,
+            copy_note: None,
             first_page: false,
             details: true,
             export_dirs: None,
@@ -473,6 +497,7 @@ impl LogView {
             spec_error,
             debounce: Debounce::new(DELAY),
             offset,
+            clock: filetime_now,
             roots,
             reloading: false,
             hidden: None,
@@ -530,6 +555,20 @@ impl LogView {
             .into_iter()
             .flatten()
             .filter_map(|index| self.timeline.row_at(index))
+    }
+
+    /// Uses `clock` instead of the system clock for relative time spans
+    /// (tests).
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
+    }
+
+    /// Takes `[view] coalesce_ms`; the compact view groups again with it.
+    pub fn set_coalesce_ms(&mut self, ms: u32) {
+        if self.coalesce_ms != ms {
+            self.coalesce_ms = ms;
+            self.folds_key = None;
+        }
     }
 
     /// The order the grid shows its rows in.
@@ -592,13 +631,13 @@ impl LogView {
     /// The From and To fields show the custom range of the spec, or are empty
     /// when the spec has none.
     fn sync_range_fields(&mut self) {
-        let offset = (self.offset)(filetime_now());
         let (from, to) = match self.spec.span {
             Span::Between { from, to } => (from, to),
             _ => (None, None),
         };
+        let zone = Arc::clone(&self.offset);
         let show = |ticks: Option<u64>| {
-            ticks.map_or_else(String::new, |ticks| format_local_time(ticks, offset))
+            ticks.map_or_else(String::new, |ticks| format_local_time(ticks, zone(ticks)))
         };
         self.range_from = show(from);
         self.range_to = show(to);
@@ -608,12 +647,12 @@ impl LogView {
     /// Reads the From and To fields into the spec. Returns whether the spec
     /// changed; a field that is not a time says so and leaves the spec alone.
     fn range_edited(&mut self) -> bool {
-        let offset = (self.offset)(filetime_now());
+        let zone = Arc::clone(&self.offset);
         let read = |text: &str, end: bool| -> Result<Option<u64>, String> {
             if text.trim().is_empty() {
                 Ok(None)
             } else {
-                parse_local_time(text, offset, end).map(Some)
+                parse_local_time(text, &*zone, end).map(Some)
             }
         };
         let (from, to) = match (read(&self.range_from, false), read(&self.range_to, true)) {
@@ -650,7 +689,7 @@ impl LogView {
     /// Applies the spec: compiles it, and on success reads the new view. An
     /// invalid spec keeps the previous results and says why.
     fn apply_spec(&mut self) {
-        let now = filetime_now();
+        let now = (self.clock)();
         match self.spec.to_filter(now, (self.offset)(now)) {
             Ok(filter) => {
                 self.spec_error = None;
@@ -861,6 +900,13 @@ impl LogView {
         }
         if self.debounce.due(Instant::now()) {
             self.apply_spec();
+        } else if self.spec.span == Span::Today {
+            // "Today" moves on at local midnight (#639).
+            let now = (self.clock)();
+            let start = today_start(now, (self.offset)(now));
+            if self.filter.time.from.is_some_and(|from| from != start) {
+                self.apply_spec();
+            }
         }
         // A view with no row yet asks for its first page without waiting for
         // the table to be laid out (a streaming view has zero rows to lay out).
@@ -999,6 +1045,27 @@ impl LogView {
         });
     }
 
+    /// Copies the selected rows that are held (#636). Nothing happens
+    /// without a selection; a selection larger than the held rows copies
+    /// those and the status line says how many, pointing to Export.
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let Some(range) = self.selection.range() else {
+            return;
+        };
+        let selected = range.end() - range.start() + 1;
+        let held = held_in(&range, self.timeline.top(), self.timeline.len());
+        ctx.copy_text(crate::rows::tsv(self.selected_rows()));
+        self.copy_note = (held < selected).then(|| {
+            (
+                selected,
+                format!(
+                    "copied {} of them, the loaded rows only; Export writes the whole range",
+                    group_digits(held)
+                ),
+            )
+        });
+    }
+
     /// The status text, rebuilt when it changes.
     fn status_text(&mut self) -> &str {
         let selected = self
@@ -1006,12 +1073,17 @@ impl LogView {
             .range()
             .map_or(0, |r| r.end() - r.start() + 1);
         let folded = self.folds.folded();
+        let note = self
+            .copy_note
+            .as_ref()
+            .filter(|(for_selected, _)| *for_selected == selected);
         let key = (
             self.timeline.total(),
             self.timeline.is_estimate() || self.compact,
             selected,
             self.scanned,
             folded,
+            note.is_some(),
         );
         if self.status.key != key || self.status.text.is_empty() {
             self.status.key = key;
@@ -1027,6 +1099,9 @@ impl LogView {
             if selected > 0 {
                 let _ = write!(text, ", {} selected", group_digits(selected));
             }
+            if let Some((_, note)) = note {
+                let _ = write!(text, ", {note}");
+            }
             self.status.text = text;
         }
         &self.status.text
@@ -1035,7 +1110,8 @@ impl LogView {
     /// Handles the keys of the grid: arrows, pages, Home and End, with Shift
     /// to extend the selection.
     fn keys(&mut self, ctx: &egui::Context) {
-        // Ctrl+F focuses the search box and Esc clears it, wherever the focus is.
+        // Ctrl+F focuses the search box and Esc clears it, wherever the focus
+        // is, unless the Esc closes a menu or popup that is open (#638).
         let (find, escape) = ctx.input(|input| {
             (
                 input.modifiers.command && input.key_pressed(egui::Key::F),
@@ -1045,7 +1121,7 @@ impl LogView {
         if find {
             self.focus_search = true;
         }
-        if escape && !self.spec.name.is_empty() {
+        if escape && !egui::Popup::is_any_open(ctx) && !self.spec.name.is_empty() {
             self.spec.name.clear();
             self.spec_changed();
         }
@@ -1058,7 +1134,7 @@ impl LogView {
                 .iter()
                 .any(|event| matches!(event, egui::Event::Copy))
         }) {
-            ctx.copy_text(crate::rows::tsv(self.selected_rows()));
+            self.copy_selection(ctx);
         }
         let page = self
             .visible
@@ -1189,7 +1265,7 @@ impl LogView {
     fn act(&mut self, ctx: &egui::Context, action: RowAction, events: &mut Vec<ViewEvent>) {
         match action {
             RowAction::CopyPath(path) => ctx.copy_text(path),
-            RowAction::CopyRows => ctx.copy_text(crate::rows::tsv(self.selected_rows())),
+            RowAction::CopyRows => self.copy_selection(ctx),
             RowAction::FilterFolder(folder) => {
                 self.spec.subtree = Some(folder);
                 self.spec_changed();
@@ -1249,6 +1325,15 @@ impl LogView {
             if span_menu(ui, &mut self.spec.span, &mut custom) {
                 self.sync_range_fields();
                 changed = true;
+            }
+            // A relative span starts where it was applied: say where (#639).
+            if let (Span::Last5Minutes | Span::LastHour | Span::Today, Some(from)) =
+                (self.spec.span, self.filter.time.from)
+            {
+                ui.label(format!(
+                    "since {}",
+                    crate::rows::format_time(from, (self.offset)(from))
+                ));
             }
             if custom {
                 self.more = true;
@@ -1499,6 +1584,7 @@ impl LogView {
                 self.timeline.display_top(),
                 &self.expanded,
                 self.timeline.order(),
+                self.coalesce_ms,
             )
         } else {
             Folds::default()
@@ -1582,6 +1668,7 @@ impl LogView {
             }
             .store(ui.ctx(), table_id);
         }
+        self.grid_rect = Some(ui.available_rect_before_wrap());
         let mut toggle = None;
         let mut flip_order = false;
         let mut grid = Grid {
@@ -1656,9 +1743,26 @@ impl LogView {
         let Some(text) = self.follow.pill() else {
             return;
         };
+        let Some(grid) = self.grid_rect else {
+            return;
+        };
+        // Inside the grid, at the end the new rows arrive at: below the
+        // header when the newest are on top, at the bottom in oldest-first
+        // order; never over the filter bar (#631).
+        let (pivot, at) = match self.order {
+            Order::Descending => (
+                egui::Align2::CENTER_TOP,
+                grid.center_top() + egui::vec2(0.0, HEADER_HEIGHT + PILL_GAP),
+            ),
+            Order::Ascending => (
+                egui::Align2::CENTER_BOTTOM,
+                grid.center_bottom() - egui::vec2(0.0, PILL_GAP),
+            ),
+        };
         let mut clicked = false;
         egui::Area::new(egui::Id::unique("new-events"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+            .pivot(pivot)
+            .fixed_pos(at)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 clicked = ui.button(text).clicked();
@@ -1893,12 +1997,15 @@ impl TableDelegate for Grid<'_> {
         if response.secondary_clicked() && !self.selection.contains(cell.row_nr) {
             self.selection.click(cell.row_nr, false);
         }
-        let many = self
-            .selection
-            .range()
+        let range = self.selection.range();
+        let many = range
+            .as_ref()
             .map_or(1, |range| range.end() - range.start() + 1);
         response.context_menu(|ui| {
-            if let Some(action) = row_menu(ui, row, many) {
+            let held = range.as_ref().map_or(1, |range| {
+                held_in(range, self.timeline.top(), self.timeline.len())
+            });
+            if let Some(action) = row_menu(ui, row, many, held) {
                 *self.action = Some(action);
             }
         });
@@ -1921,12 +2028,19 @@ impl TableDelegate for Grid<'_> {
 
 /// The context menu of a row. Every entry has a name; none opens, reads or
 /// runs the file: only its folder is shown.
-fn row_menu(ui: &mut egui::Ui, row: &GridRow, many: u64) -> Option<RowAction> {
+fn row_menu(ui: &mut egui::Ui, row: &GridRow, many: u64, held: u64) -> Option<RowAction> {
     let mut chosen = None;
     if ui.button("Copy path").clicked() {
         chosen = Some(RowAction::CopyPath(row.path.clone()));
     }
-    let label = if many > 1 {
+    // The label says what is copied: the held rows of the selection (#636).
+    let label = if held < many {
+        format!(
+            "Copy {} loaded of {} rows",
+            group_digits(held),
+            group_digits(many)
+        )
+    } else if many > 1 {
         format!("Copy {} rows", group_digits(many))
     } else {
         String::from("Copy row")

@@ -52,6 +52,7 @@ fn screen(log: &Arc<FakeLog>, look: Look) -> Harness<'static, Screen> {
             link: LinkState::Connected {
                 build: String::from("peekbuddy 0.0.0"),
             },
+            settings_problem: None,
         },
         tab: Tab::Log,
         view,
@@ -169,5 +170,22 @@ fn the_compact_grid_in_every_look() {
         let text = dump(&harness, "compact grid", look, region);
         assert!(text.contains("folded into groups"), "{text}");
         check("compact_grid", look, &text);
+    }
+}
+
+/// #631: scrolled away from the newest rows, the "Jump to the newest" pill
+/// sits inside the grid below its header, not over the filter bar.
+#[test]
+fn a_grid_scrolled_away_shows_its_pill_inside_the_grid_in_every_look() {
+    for look in Look::ALL {
+        let log = FakeLog::new(5_000);
+        let mut harness = screen(&log, look);
+        settle(&mut harness);
+        harness.state_mut().view.scroll_to = Some((2_500, egui::Align::TOP));
+        settle(&mut harness);
+        let region = Rect::from_min_size(pos2(0.0, 0.0), SIZE);
+        let text = dump(&harness, "scrolled away", look, region);
+        assert!(text.contains("Jump to the newest"), "{text}");
+        check("scrolled_away", look, &text);
     }
 }

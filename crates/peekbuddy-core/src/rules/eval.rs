@@ -174,6 +174,8 @@ impl Evaluator {
     /// for each rule that fires. Allocates nothing.
     pub fn on_event(&mut self, ev: &Event, name: WideStr<'_>, mut fire: impl FnMut(Fired)) {
         let Self { rules, scratch } = self;
+        // Every rule tests the same name: fold and convert it once (#673).
+        scratch.share_one_name();
         for (index, rule) in rules.iter_mut().enumerate() {
             if rule.matches(ev, name, scratch)
                 && let Some(fired) = rule.count(ev.ts, index)

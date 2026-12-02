@@ -270,24 +270,10 @@ impl FilterSpec {
                 from: Some(now.saturating_sub(3_600 * SECOND)),
                 to: None,
             },
-            Span::Today => {
-                let shift = u64::from(offset.unsigned_abs()) * SECOND;
-                let local = if offset >= 0 {
-                    now.saturating_add(shift)
-                } else {
-                    now.saturating_sub(shift)
-                };
-                let midnight = local - local % DAY;
-                let from = if offset >= 0 {
-                    midnight.saturating_sub(shift)
-                } else {
-                    midnight.saturating_add(shift)
-                };
-                TimeRange {
-                    from: Some(from),
-                    to: None,
-                }
-            }
+            Span::Today => TimeRange {
+                from: Some(today_start(now, offset)),
+                to: None,
+            },
             Span::Between { from, to } => {
                 if let (Some(from), Some(to)) = (from, to)
                     && from > to
@@ -601,7 +587,7 @@ impl<'a> Parser<'a> {
 /// # Errors
 ///
 /// What is wrong with the text, in words for the field.
-pub fn parse_local_time(text: &str, offset: i32, end: bool) -> Result<u64, String> {
+pub fn parse_local_time(text: &str, offset: &dyn Fn(u64) -> i32, end: bool) -> Result<u64, String> {
     const HELP: &str = "use 2026-10-26, 2026-10-26 14:30 or 2026-10-26 14:30:15";
     let text = text.trim();
     let (date, clock) = match text.split_once([' ', 'T']) {
@@ -618,18 +604,39 @@ pub fn parse_local_time(text: &str, offset: i32, end: bool) -> Result<u64, Strin
         Some(_) => return Err(HELP.to_owned()),
     };
     let utc = parse_iso_utc(&format!("{date}T{clock}.0000000Z")).ok_or_else(|| HELP.to_owned())?;
-    let shift = u64::from(offset.unsigned_abs()) * SECOND;
     let local = if end {
         utc.saturating_add(unit - 1)
     } else {
         utc
     };
-    // Local time is UTC plus the offset.
-    Ok(if offset >= 0 {
+    // Local time is UTC plus the offset of that instant, which can differ
+    // from today's across a daylight-saving change (#639): take the offset
+    // at the local time read as UTC, then once more at the instant found.
+    let guess = minus_offset(local, offset(local));
+    Ok(minus_offset(local, offset(guess)))
+}
+
+/// The instant whose local time is `local` under `offset` seconds.
+const fn minus_offset(local: u64, offset: i32) -> u64 {
+    let shift = offset.unsigned_abs() as u64 * SECOND;
+    if offset >= 0 {
         local.saturating_sub(shift)
     } else {
         local.saturating_add(shift)
-    })
+    }
+}
+
+/// The start of the local day of `now` under `offset` seconds: where
+/// "Today" begins (#639).
+#[must_use]
+pub const fn today_start(now: u64, offset: i32) -> u64 {
+    let shift = offset.unsigned_abs() as u64 * SECOND;
+    let local = if offset >= 0 {
+        now.saturating_add(shift)
+    } else {
+        now.saturating_sub(shift)
+    };
+    minus_offset(local - local % DAY, offset)
 }
 
 /// A time as `parse_local_time` reads it: `2026-10-26 14:30:15`, local.

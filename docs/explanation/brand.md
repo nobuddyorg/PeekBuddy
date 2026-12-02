@@ -26,8 +26,8 @@ part; the viewer builds the same two-section `LayoutJob`.
 
 ## Where it appears
 
-The viewer's top bar draws the wordmark. The welcome screen and the About view
-(#70) will too.
+The viewer's top bar, the first welcome screen and the About section of the
+Settings tab draw the wordmark.
 
 ## Where it cannot
 
@@ -42,9 +42,9 @@ font at a larger size. The family display font (Archivo, SIL OFL) is not
 embedded: a subset of the glyphs of `PeekBuddy` was not measured, and the
 binary budget is already over its target with the renderer (#252).
 
-## Not done yet
+## Icons
 
-The logo (`peek.svg`, the folder with eyes, from nobuddy.org) and the exe and
-tray icons generated from it need that file, which lives in another
-repository; they are a follow-up. Until then the exe has no icon of its own and
-the viewer window uses the default.
+The logo is `assets/icon/peek.svg`, the folder with eyes from nobuddy.org.
+The exe icon (`assets/icon/peekbuddy.ico`, embedded by `build.rs`) and the
+64 px window and taskbar icon of the viewer (`assets/icon/window-64.rgba`)
+are rendered from it; `assets/icon/README.md` has the details.

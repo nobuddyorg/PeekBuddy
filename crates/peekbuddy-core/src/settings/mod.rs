@@ -124,6 +124,10 @@ pub struct Store {
 /// Range of `view.coalesce_ms`.
 pub const COALESCE_MS: std::ops::RangeInclusive<u32> = 50..=500;
 
+/// The default of `view.coalesce_ms`: the window in which the compact view
+/// groups rapid events of one file (#645). Stated once, here.
+pub const DEFAULT_COALESCE_MS: u32 = 150;
+
 /// `[view]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,7 +141,7 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
-            coalesce_ms: 150,
+            coalesce_ms: DEFAULT_COALESCE_MS,
             columns: ["time", "kind", "path"].map(String::from).to_vec(),
         }
     }

@@ -172,6 +172,16 @@ pub fn register_provider() -> Provider {
 #[cfg(windows)]
 pub use run::run;
 
+/// What the message box of an engine that cannot start says (#623).
+#[must_use]
+pub fn start_failure_text(error: &std::io::Error) -> String {
+    format!(
+        "PeekBuddy could not start: {error}\n\nNothing is being recorded. The details are in \
+         engine.log, in the logs folder of PeekBuddy's data folder \
+         (%LOCALAPPDATA%\\nobuddy\\PeekBuddy\\logs, or data\\logs next to a portable copy)."
+    )
+}
+
 /// Runs the engine role until it is asked to exit.
 ///
 /// # Errors
@@ -222,10 +232,29 @@ mod run {
 
     /// Runs the engine role until it is asked to exit.
     ///
+    /// An engine that cannot start says why (#623): the reason goes to
+    /// `engine.log` once the log is up, and an engine with a tray (not
+    /// headless) shows it in a message box, since nothing else of it appears.
+    ///
     /// # Errors
     ///
     /// Returns the error that stopped the engine from starting.
     pub fn run(
+        options: &Options,
+        milestones: &Arc<MilestoneTable>,
+        provider: Provider,
+    ) -> std::io::Result<Exit> {
+        let ran = run_engine(options, milestones, provider);
+        if let Err(error) = &ran {
+            crate::instrument::log(&format!("engine: could not start: {error}"));
+            if !options.headless {
+                peekbuddy_win::chrome::error_box("PeekBuddy", &crate::start_failure_text(error));
+            }
+        }
+        ran
+    }
+
+    fn run_engine(
         options: &Options,
         milestones: &Arc<MilestoneTable>,
         provider: Provider,
@@ -243,7 +272,7 @@ mod run {
 
         let (data, abnormal_termination) = open_data(options)?;
         init_instrumentation(&data, milestones);
-        let mut loaded_settings = crate::settings::load_or_create(&data);
+        let mut loaded_settings = crate::settings::load_and_log(&data);
         if loaded_settings
             .settings
             .watches
@@ -324,12 +353,12 @@ mod run {
         }
         drop(store);
         let _capture = capture;
-        let start = crate::sample::take(&mut switches.borrow_mut());
+        let start = probe_start(options.probe.is_some(), &switches);
         if let Some(probe) = &options.probe {
             arm_probe(&hidden, probe.seconds)?;
         }
         let _ = hidden.run_message_loop();
-        if let Some(probe) = &options.probe {
+        if let (Some(probe), Some(start)) = (&options.probe, start) {
             let end = closing
                 .borrow_mut()
                 .take()
@@ -365,6 +394,12 @@ mod run {
                 .lock()
                 .map_or_else(|_| Vec::new(), |log| log.to_vec()),
         }
+    }
+
+    /// The probe's opening sample. It reads every process of the machine
+    /// into a buffer that is kept, so only a probe run takes it (#676).
+    fn probe_start(probe: bool, switches: &RefCell<ContextSwitches>) -> Option<Sample> {
+        probe.then(|| crate::sample::take(&mut switches.borrow_mut()))
     }
 
     /// The hidden window and the dispatch of its events: tray, shutdown and
@@ -594,10 +629,7 @@ mod run {
         let pause = crate::pause_ctl::PauseCtl::new(
             loaded.settings.clone(),
             data.settings.clone(),
-            !matches!(
-                loaded.state,
-                crate::settings::State::TooNew { .. } | crate::settings::State::Invalid { .. }
-            ),
+            loaded.state.refusal(),
             Box::new(pause_rows),
             crate::pause_ctl::now_ticks,
         );
@@ -874,6 +906,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
                 health,
                 rate: 0.0,
                 watches,
+                problem: loaded.state.problem(),
             },
         );
         // Not fatal when it fails: the engine keeps capturing and the icon is
@@ -882,7 +915,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
             mark(milestones, Milestone::TrayShown);
             if loaded.settings.general.first_run && !loaded.state.is_problem() {
                 controller.first_run_balloon();
-                let _ = crate::settings::mark_first_run_done(data, loaded);
+                let _ = pause.mark_first_run_done();
             }
         }
         *cell.borrow_mut() = Some(controller);

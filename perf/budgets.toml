@@ -688,6 +688,51 @@ how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.filter.eval_6_long_names"
+metric = "six filter verdicts over the default presets plus a regex rule, names of 40 to 60 units"
+unit = "ns"
+bound = "max"
+limit = 4000
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#673: owner PC 7.72 us before the ASCII fold and conversion, 1.96 us after"
+workload = "criterion bench filter/eval_6_long_names"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.rules.eval_6_long_events_50_rules"
+metric = "six events with names of 40 to 60 units through 50 rules"
+unit = "ns"
+bound = "max"
+limit = 60000
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#673: owner PC 224.7 us when every rule folded and converted the name, 28.8 us with one fold per event"
+workload = "criterion bench rules/eval_6_long_events_50_rules"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.name.fold_50_units"
+metric = "folding a name of 50 units to upper case"
+unit = "ns"
+bound = "max"
+limit = 200
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#673: owner PC 657 ns through the table, 46 ns with the ASCII path"
+workload = "criterion bench name/fold_50_units"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.filter.mark_6_names"
 metric = "six filter verdicts with the hidden flag set, as the capture sink runs them"
 unit = "ns"
@@ -714,6 +759,20 @@ scenario = "bench-ab"
 status = "calibrated"
 source = "#26, #81"
 workload = "criterion bench rules/eval_6_events_50_rules"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.reconcile.walk_unchanged_2000"
+metric = "a reconcile walk over 2,000 unchanged entries against a snapshot on disk"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#676"
+workload = "criterion bench reconcile/walk_unchanged_2000"
 how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{DirSource, Item, ListError, Listing, LiveLog, Meta, RowOut, Snapshot};
+use super::{DirSource, Item, ListError, Listing, LiveLog, LiveRow, Meta, RowOut, Snapshot};
 use crate::event::{Event, Flags, GapReason, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
 
 /// The separator of the relative paths in rows and listings.
@@ -242,15 +242,26 @@ where
                     i += 1;
                     j += 1;
                     let name = listing.name(&n);
-                    let path = join(&frame.path, name);
                     if n.meta.is_dir() == o.meta.is_dir() {
                         count(&mut walk.summary, &n);
-                        if n.meta.differs_from(&o.meta) {
-                            walk.row(Kind::ReconciledModified, &path, &n.meta);
+                        let changed = n.meta.differs_from(&o.meta);
+                        // The same metadata under the same spelling: the
+                        // snapshot row is right as it is (#676).
+                        let id = if n.meta == o.meta && name == known.name(&o) {
+                            o.id
+                        } else {
+                            snapshot.upsert(root, frame.id, name, &n.meta, Some(o.id))?
+                        };
+                        // A path only for a row or a folder to go into.
+                        if changed || (n.meta.is_dir() && !n.meta.is_reparse()) {
+                            let path = join(&frame.path, name);
+                            if changed {
+                                walk.row(Kind::ReconciledModified, &path, &n.meta);
+                            }
+                            descend(&mut stack, &n, id, path);
                         }
-                        let id = snapshot.upsert(root, frame.id, name, &n.meta, Some(o.id))?;
-                        descend(&mut stack, &n, id, path);
                     } else {
+                        let path = join(&frame.path, name);
                         // A file became a directory or the reverse.
                         snapshot.remove(root, o.id)?;
                         deleted.push(Pending {
@@ -309,24 +320,37 @@ where
         if let Some(live) = cfg.live {
             // The rows of the live stream must be durable to be read back.
             walk.out.flush();
-            let cancelled = &mut walk.summary.cancelled;
-            let mut gone: Vec<Vec<u16>> = Vec::new();
-            live.created_since_last_walk(root, &mut |path| {
-                if cfg.cancel.load(Ordering::Acquire) {
-                    *cancelled = true;
-                    return false;
-                }
-                if !source.exists(path) {
-                    gone.push(path.to_vec());
-                }
-                true
-            });
             // A path that is gone and that the walk did not already report as
             // deleted: created live, then deleted during the gap. A second
             // row for one that was reported is harmless (the derived view
-            // folds it).
-            for path in &gone {
-                walk.row(Kind::ReconciledDeleted, path, &Meta::default());
+            // folds it). Memory and probes stay bounded (#675): a path seen
+            // a moment ago is not probed again, a gone path waits in a short
+            // queue in case the live stream reports its delete, and the rows
+            // are written as the queue moves on.
+            let mut gone = GoneQueue::default();
+            let mut cancelled = false;
+            live.since_last_walk(root, &mut |path, row| {
+                if cfg.cancel.load(Ordering::Acquire) {
+                    cancelled = true;
+                    return false;
+                }
+                match row {
+                    LiveRow::Gone => gone.ended(path),
+                    LiveRow::Created => {
+                        if gone.seen(path) && !source.exists(path) {
+                            gone.push(path, |path| {
+                                walk.row(Kind::ReconciledDeleted, path, &Meta::default());
+                            });
+                        }
+                    }
+                }
+                true
+            });
+            walk.summary.cancelled |= cancelled;
+            if !walk.summary.cancelled {
+                gone.drain(|path| {
+                    walk.row(Kind::ReconciledDeleted, path, &Meta::default());
+                });
             }
             if walk.summary.cancelled {
                 snapshot.rollback();
@@ -438,6 +462,70 @@ where
         snapshot.remove(root, entry.id)?;
     }
     Ok(())
+}
+
+/// Paths of the live log a walk holds at once (#675).
+const GONE_QUEUE: usize = 1_024;
+
+/// The paths of the live log that are gone, waiting a little in case the
+/// live stream reports their delete, and the hashes of the paths probed a
+/// moment ago, so a path created a thousand times is probed once.
+#[derive(Default)]
+struct GoneQueue {
+    waiting: std::collections::VecDeque<Vec<u16>>,
+    probed: std::collections::VecDeque<u64>,
+}
+
+fn path_hash(path: &[u16]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &unit in path {
+        for byte in unit.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+impl GoneQueue {
+    /// Whether `path` is new to the recent probes (and notes it).
+    fn seen(&mut self, path: &[u16]) -> bool {
+        let hash = path_hash(path);
+        if self.probed.contains(&hash) || self.waiting.iter().any(|waiting| waiting == path) {
+            return false;
+        }
+        if self.probed.len() == GONE_QUEUE {
+            self.probed.pop_front();
+        }
+        self.probed.push_back(hash);
+        true
+    }
+
+    /// The live stream reported the end of `path`: no row for it, and a
+    /// later create of it is probed again.
+    fn ended(&mut self, path: &[u16]) {
+        self.waiting.retain(|waiting| waiting != path);
+        let hash = path_hash(path);
+        self.probed.retain(|probed| *probed != hash);
+    }
+
+    /// Queues a gone path; the oldest one leaves through `report` when the
+    /// queue is full.
+    fn push(&mut self, path: &[u16], mut report: impl FnMut(&[u16])) {
+        if self.waiting.len() == GONE_QUEUE
+            && let Some(oldest) = self.waiting.pop_front()
+        {
+            report(&oldest);
+        }
+        self.waiting.push_back(path.to_vec());
+    }
+
+    /// Reports every path still waiting.
+    fn drain(&mut self, mut report: impl FnMut(&[u16])) {
+        while let Some(path) = self.waiting.pop_front() {
+            report(&path);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::hint::black_box;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
 use peekbuddy_core::filter::{CompileOptions, FilterSet, Pattern, Rule, Scratch, presets};
-use peekbuddy_core::name::{CaseMode, WideStr};
+use peekbuddy_core::name::{CaseMode, WideStr, fold_upper_into};
 use peekbuddy_core::notify::{Class, layout, parse};
 use peekbuddy_core::perf::{CounterSnapshot, Milestone, MilestoneTable, Role};
 use peekbuddy_core::reparse::{Change, SOURCE_CLIENT_REPLICATION_MANAGEMENT, attr, classify, tag};
@@ -213,9 +213,22 @@ fn filter(c: &mut Criterion) {
     .iter()
     .map(|n| n.encode_utf16().collect())
     .collect();
+    let long = long_names();
     let event = filter_event(false);
     let mut scratch = Scratch::new();
     let mut group = c.benchmark_group("filter");
+    group.bench_function("eval_6_long_names", |b| {
+        b.iter(|| {
+            let mut hidden = 0u32;
+            for name in &long {
+                hidden += u32::from(
+                    !set.eval(black_box(&event), WideStr::new(name), &mut scratch)
+                        .visible,
+                );
+            }
+            hidden
+        });
+    });
     group.throughput(Throughput::Elements(
         u64::try_from(names.len()).unwrap_or(1),
     ));
@@ -467,7 +480,118 @@ fn rules(c: &mut Criterion) {
             fired
         });
     });
+    // Relative paths as watches deliver them, 40 to 60 units (#673).
+    let long = long_names();
+    group.bench_function("eval_6_long_events_50_rules", |b| {
+        b.iter(|| {
+            let mut fired = 0_u32;
+            for name in &long {
+                event.ts += 400_000;
+                evaluator.on_event(black_box(&event), WideStr::new(name), |_| fired += 1);
+            }
+            fired
+        });
+    });
     group.finish();
+}
+
+/// Six relative paths of 40 to 60 units, as a watch delivers them (#673).
+fn long_names() -> Vec<Vec<u16>> {
+    [
+        "src\\peekbuddy-core\\src\\rules\\eval.rs",
+        "node_modules\\.cache\\babel-loader\\a1b2c3d4e5f6.json",
+        "Documents\\Projects\\Quarterly Report\\draft-v3.docx",
+        "target\\debug\\incremental\\peekbuddy-1x2y3z\\s-abc.lock",
+        "AppData\\Local\\Temp\\chrome_drag1234_567890\\image.png",
+        "photos\\2026\\11 November\\holiday\\IMG_20261101_120000.jpg",
+    ]
+    .iter()
+    .map(|n| n.encode_utf16().collect())
+    .collect()
+}
+
+/// Folding a name of 50 units to upper case (#673).
+fn name(c: &mut Criterion) {
+    let units: Vec<u16> = "photos\\2026\\11 November\\holiday\\IMG_20261101_1.jpg"
+        .encode_utf16()
+        .collect();
+    let mut out = vec![0_u16; units.len()];
+    let mut group = c.benchmark_group("name");
+    group.bench_function("fold_50_units", |b| {
+        b.iter(|| fold_upper_into(black_box(&units), &mut out));
+    });
+    group.finish();
+}
+
+/// A reconcile walk over 2,000 unchanged entries against a snapshot on disk
+/// (#676): what every engine start and every gap pays per entry.
+fn reconcile(c: &mut Criterion) {
+    use std::sync::atomic::AtomicBool;
+
+    use peekbuddy_core::reconcile::Meta;
+    use peekbuddy_core::reconcile::memory::{MemoryTree, Rows};
+    use peekbuddy_core::reconcile::walk::{Config, run};
+    use peekbuddy_store::snapshot::SnapshotDb;
+
+    let dir = std::env::temp_dir().join(format!("pb-bench-walk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut snapshot) = SnapshotDb::open(&dir.join("snapshot.db")) else {
+        return;
+    };
+    let mut tree = MemoryTree::new();
+    for folder in 0..20_u128 {
+        let name: Vec<u16> = format!("d{folder}").encode_utf16().collect();
+        tree.set(
+            &name,
+            Meta {
+                file_id: folder + 1,
+                attributes: 0x10,
+                ..Meta::default()
+            },
+        );
+        for file in 0..99_u128 {
+            let path: Vec<u16> = format!("d{folder}\\f{file}.txt").encode_utf16().collect();
+            tree.set(
+                &path,
+                Meta {
+                    file_id: 1_000 + folder * 100 + file,
+                    attributes: 0x20,
+                    size: 10,
+                    write_time: 5,
+                    change_time: 6,
+                    ..Meta::default()
+                },
+            );
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let cfg = Config {
+        root: RootIdx(1),
+        vol: VolIdx(0),
+        reason: None,
+        cancel: &cancel,
+        clock: || (1, 1),
+        live: None,
+    };
+    // The baseline: the measured walks find everything unchanged.
+    if run(&cfg, &mut tree, &mut snapshot, &mut Rows::new()).is_err() {
+        return;
+    }
+    let mut group = c.benchmark_group("reconcile");
+    group.throughput(Throughput::Elements(2_000));
+    group.sample_size(20);
+    group.bench_function("walk_unchanged_2000", |b| {
+        b.iter(|| {
+            let mut rows = Rows::new();
+            run(&cfg, &mut tree, &mut snapshot, &mut rows).map(|summary| summary.scanned)
+        });
+    });
+    group.finish();
+    drop(snapshot);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 criterion_group!(
@@ -477,7 +601,9 @@ criterion_group!(
     notify_parse,
     filter,
     rules,
+    name,
     reparse,
+    reconcile,
     store
 );
 criterion_main!(benches);

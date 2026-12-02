@@ -109,6 +109,7 @@ jobs:
       - run: cargo xtask check-unsafe
       - run: cargo xtask check-contracts
       - run: cargo xtask check-deps
+      - run: cargo xtask check-docs
       - name: Benches compile (#26)
         # Only the bench targets are built here, so the dev-dependencies of
         # the other crates look unused to `cargo::unused_dependencies`; the
