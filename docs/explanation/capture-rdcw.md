@@ -39,7 +39,8 @@ event time) and keeps its position in the batch.
 | --- | --- |
 | `TRUE` with 0 bytes | `Overflow(BufferOverflow)` row, reconcile |
 | `ERROR_NOTIFY_ENUM_DIR` | `Overflow(NotifyEnumDir)` row, reconcile |
-| The sink refuses an event (ring full) | the record is counted, `Overflow(RingFull)` row, reconcile |
+| The sink refuses an event | the record is counted, `Overflow(RingFull)` row, reconcile |
+| The store lost batches (disk full, spill failed) | `Overflow(RingFull)` row on every watch once it commits again, reconcile (#622) |
 | A buffer fails to parse | records before the fault are kept, `Overflow(ParserError)` row, reconcile |
 | Any other error (root deleted, volume gone) | `WatchStateChanged(Lost)` through the lifecycle sink |
 
@@ -49,8 +50,13 @@ so a gap row always precedes later events. The counters satisfy
 `gap_rows == gaps_owed_total` once the ring has room, and the number of
 overflows equals the number of overflow gap rows.
 
-The back-pressure rule: the IOCP thread never blocks on the ring. It drops,
-counts, and schedules a reconcile.
+The back-pressure rule (#630): the engine's sink does not refuse events. When
+the ring and the overflow list in front of the spill file are both full, the
+push waits for the spiller to make room. While it waits the capture thread
+reads no notification buffer, so the kernel's buffer of a busy root overflows,
+and that overflow is a gap with a reconcile like any other: nothing is lost
+undetected. The cost is that the thread serves no other root and no control
+message (add, remove, stop) for as long as the spill disk is behind.
 
 ## Info classes
 

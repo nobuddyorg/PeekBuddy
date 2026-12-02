@@ -101,7 +101,7 @@ fn a_firing_becomes_a_toast_and_a_command_with_the_event_filled_in() {
         [
             Action::Toast {
                 title: String::from("Logs"),
-                body: String::from("2 matches"),
+                body: String::from("created: b c\\\"d.log\n2 matches"),
             },
             Action::Run {
                 rule: String::from("Logs"),
@@ -276,7 +276,13 @@ fn the_toast_after_a_quiet_spell_says_how_many_came_meanwhile() {
             Action::Run { .. } => None,
         })
         .collect();
-    assert_eq!(bodies, ["1 match", "1 match (2 more while quiet)"]);
+    assert_eq!(
+        bodies,
+        [
+            "created: a\n1 match",
+            "created: a\n1 match (2 more while quiet)"
+        ]
+    );
 }
 
 #[test]
@@ -299,4 +305,35 @@ fn the_seventh_toast_is_allowed_exactly_a_minute_after_the_first() {
     assert_eq!(tap.capped(), 2, "six out of seven again, not zero");
     drop(tap);
     worker.join();
+}
+
+/// #626: the body says what happened to which file; a long path keeps its
+/// file name and loses its middle.
+#[test]
+fn the_body_names_the_change_and_the_file() {
+    let recorder = Recorder::default();
+    let (mut tap, worker) = start(
+        &[rule(None, true)],
+        &[],
+        &roots(),
+        Box::new(recorder.clone()),
+    )
+    .unwrap();
+    let long = format!("{}report.docx", "deep\\".repeat(30));
+    // The rule wants two matches.
+    feed(&mut tap, 1, &long);
+    feed(&mut tap, 2, &long);
+    drop(tap);
+    worker.join();
+    let got = recorder.0.lock().unwrap().clone();
+    let body = got
+        .iter()
+        .find_map(|action| match action {
+            Action::Toast { body, .. } => Some(body.clone()),
+            Action::Run { .. } => None,
+        })
+        .unwrap();
+    assert!(body.starts_with("created: deep\\"), "{body}");
+    assert!(body.contains('\u{2026}'), "{body}");
+    assert!(body.contains("report.docx\n2 matches"), "{body}");
 }

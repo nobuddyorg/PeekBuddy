@@ -34,6 +34,12 @@ pub fn sync_shortcut(enabled: bool) {
     let Some(link) = shortcut_path() else {
         return;
     };
+    // With notifications off and no shortcut there is nothing to do: one
+    // attribute query, not COM and a ShellLink on the main thread at every
+    // start (#672).
+    if !shortcut_needs_com(enabled, link.symlink_metadata().is_ok()) {
+        return;
+    }
     let ours = peekbuddy_win::aumid::shortcut_id(&link)
         .ok()
         .flatten()
@@ -47,6 +53,13 @@ pub fn sync_shortcut(enabled: bool) {
     } else if !enabled && ours {
         let _ = std::fs::remove_file(&link);
     }
+}
+
+/// Whether the shortcut has to be looked at through COM: to create it when
+/// notifications are on, or to see whether an existing one is ours.
+#[must_use]
+pub const fn shortcut_needs_com(enabled: bool, exists: bool) -> bool {
+    enabled || exists
 }
 
 /// The engine's hidden window, which owns the tray icon; the capture starts
@@ -195,5 +208,16 @@ impl WinNotifier {
         if let Ok(mut running) = self.running.lock() {
             running.remove(rule);
         }
+    }
+}
+
+#[cfg(test)]
+mod com_tests {
+    /// #672: the defaults (notifications off, no shortcut) need no COM.
+    #[test]
+    fn the_defaults_need_no_com() {
+        assert!(!super::shortcut_needs_com(false, false));
+        assert!(super::shortcut_needs_com(false, true));
+        assert!(super::shortcut_needs_com(true, false));
     }
 }

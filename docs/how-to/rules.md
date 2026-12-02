@@ -35,7 +35,12 @@ cooldown_s = 60             # quiet time after the rule fired
 A rule fires when `threshold` matching changes fall within `window_s`
 seconds. After it fires it stays quiet for `cooldown_s`; the matches that
 come meanwhile are only counted, and the next notification says "N more
-matches". A rule never changes or hides the events it looks at, and a slow
+matches". The notification says what happened to which file ("modified:
+config\app.toml", a long path with its middle left out) and how many matches
+it stands for; clicking the tray balloon opens PeekBuddy. Rules see the live
+stream of changes: the rows a reconcile walk finds after a gap
+(`reconciled_*` kinds) do not go through them, and a rule that names such a
+kind is refused (#626). A rule never changes or hides the events it looks at, and a slow
 notifier never slows capture: when the queue to it is full the notification is
 dropped and counted as suppressed.
 
