@@ -207,6 +207,9 @@ pub enum ViewEvent {
         /// Select the item instead of opening its folder.
         select: bool,
     },
+    /// A filter was saved or removed: the saved filters by name, for
+    /// `[viewer.saved_filters]` (#647).
+    SavedFiltersChanged(BTreeMap<String, String>),
 }
 
 /// What a row's context menu asked for.
@@ -342,6 +345,10 @@ pub struct LogView {
     details: bool,
     /// Where exports read from and go to: the segments and the exports folder.
     export_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// The saved filters by name, as text (#647).
+    saved_filters: BTreeMap<String, String>,
+    /// The name being typed for "Save current as...".
+    saving: Option<String>,
     /// The export that runs or has just ended.
     export: Option<crate::exporter::Export>,
     /// How a file is hashed on demand (#85); `None` where nothing can read
@@ -499,6 +506,8 @@ impl LogView {
             first_page: false,
             details: true,
             export_dirs: None,
+            saved_filters: BTreeMap::new(),
+            saving: None,
             export: None,
             hasher: None,
             hashing: None,
@@ -885,6 +894,11 @@ impl LogView {
     #[must_use]
     pub const fn details_open(&self) -> bool {
         self.details
+    }
+
+    /// The saved filters, from `[viewer.saved_filters]` (#647).
+    pub fn set_saved_filters(&mut self, saved: BTreeMap<String, String>) {
+        self.saved_filters = saved;
     }
 
     /// The text form of the filter, for `[viewer] filter`.
@@ -1429,21 +1443,11 @@ impl LogView {
         }
         ui.horizontal_wrapped(|ui| {
             events.extend(self.columns_menu(ui));
+            changed |= self.saved_menu(ui, events);
             self.export_ui(ui, events);
             let status = self.status_text().to_owned();
             ui.label(status);
-            if let Some(hidden) = self.hidden.filter(|hidden| *hidden > 0) {
-                let verb = if self.spec.show_hidden {
-                    "Hide"
-                } else {
-                    "Show"
-                };
-                ui.label(format!("{} hidden by the view.", group_digits(hidden)));
-                if ui.button(verb).clicked() {
-                    self.spec.show_hidden = !self.spec.show_hidden;
-                    changed = true;
-                }
-            }
+            changed |= self.hidden_counter(ui);
             if self.timeline.busy() && self.scanned > 0 {
                 let of = self.timeline.extent().map_or(String::new(), |extent| {
                     format!(" of {}", group_digits(extent.span()))
@@ -1456,6 +1460,108 @@ impl LogView {
         });
         if changed {
             self.spec_changed();
+        }
+    }
+
+    /// "N hidden by the view" with Show or Hide. Returns whether the spec
+    /// changed.
+    fn hidden_counter(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(hidden) = self.hidden.filter(|hidden| *hidden > 0) else {
+            return false;
+        };
+        let verb = if self.spec.show_hidden {
+            "Hide"
+        } else {
+            "Show"
+        };
+        ui.label(format!("{} hidden by the view.", group_digits(hidden)));
+        if ui.button(verb).clicked() {
+            self.spec.show_hidden = !self.spec.show_hidden;
+            return true;
+        }
+        false
+    }
+
+    /// The saved filters (#647): one applies with a click, "Save current
+    /// as..." asks for a name, "Remove" lets go of one. A saved line the
+    /// viewer cannot read is listed as such and kept. Returns whether the
+    /// spec changed.
+    fn saved_menu(&mut self, ui: &mut egui::Ui, events: &mut Vec<ViewEvent>) -> bool {
+        let mut picked = None;
+        let mut remove = None;
+        let mut save = false;
+        ui.menu_button("Saved filters", |ui| {
+            for (name, text) in &self.saved_filters {
+                match FilterSpec::parse(text) {
+                    Ok(spec) => {
+                        if ui.button(name).clicked() {
+                            picked = Some(spec);
+                            ui.close();
+                        }
+                    }
+                    Err(error) => {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(format!("{name} (cannot be read)")),
+                        )
+                        .on_disabled_hover_text(error.to_string());
+                    }
+                }
+            }
+            if !self.saved_filters.is_empty() {
+                ui.separator();
+            }
+            if ui.button("Save current as...").clicked() {
+                save = true;
+                ui.close();
+            }
+            if !self.saved_filters.is_empty() {
+                ui.menu_button("Remove", |ui| {
+                    for name in self.saved_filters.keys() {
+                        if ui.button(format!("Remove {name}")).clicked() {
+                            remove = Some(name.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        if save {
+            self.saving = Some(String::new());
+        }
+        if let Some(name) = remove {
+            self.saved_filters.remove(&name);
+            events.push(ViewEvent::SavedFiltersChanged(self.saved_filters.clone()));
+        }
+        self.saving_row(ui, events);
+        let Some(spec) = picked else {
+            return false;
+        };
+        self.spec = spec;
+        self.sync_range_fields();
+        true
+    }
+
+    /// The name of the filter being saved, with Save and Cancel.
+    fn saving_row(&mut self, ui: &mut egui::Ui, events: &mut Vec<ViewEvent>) {
+        let Some(name) = &mut self.saving else {
+            return;
+        };
+        let label = ui.label("Name of the saved filter");
+        let field = ui
+            .add(egui::TextEdit::singleline(name).desired_width(160.0))
+            .labelled_by(label.id);
+        let named = name.trim().to_owned();
+        let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let clicked = ui
+            .add_enabled(!named.is_empty(), egui::Button::new("Save filter"))
+            .clicked();
+        if (clicked || entered) && !named.is_empty() {
+            self.saved_filters.insert(named, self.spec.to_text());
+            events.push(ViewEvent::SavedFiltersChanged(self.saved_filters.clone()));
+            self.saving = None;
+        } else if ui.button("Cancel").clicked() {
+            self.saving = None;
         }
     }
 

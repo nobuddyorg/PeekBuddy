@@ -25,6 +25,7 @@ Button "More" 915.5,78.3 46.8x20.0
 Button "Compact" 970.3,78.3 67.9x20.0
 Button "Details" 16.0,101.3 55.8x20.0
 Button "Columns" 16.0,124.3 66.4x20.0
+Button "Saved filters" 90.4,124.3 87.1x20.0
 Splitter "Resize panel" 798.0,147.3 6.0x331.7
 Button "> 4" 241.0,196.3 17.6x20.0
 Button "> 4" 241.0,218.3 17.6x20.0
@@ -97,7 +98,9 @@ rect 16.0,101.3 55.8x20.0 fill #005c80
 text 24.0,104.0 39.8x14.7 #c0deff "Details"
 rect 16.0,124.3 66.4x20.0 fill #323232
 text 24.0,127.0 50.4x14.7 #d7d7d7 "Columns"
-text 16.0,124.3 298.9x20.0 #8c8c8c "about 60 events, 44 folded into groups"
+rect 90.4,124.3 87.1x20.0 fill #323232
+text 98.4,127.0 71.1x14.7 #d7d7d7 "Saved filters"
+text 16.0,124.3 394.0x20.0 #8c8c8c "about 60 events, 44 folded into groups"
 rect 802.0,147.3 282.0x331.7 fill #1b1b1b
 text 810.0,149.3 266.0x14.7 #8c8c8c "Select a row to see everything stored about it."
 linesegment 801.0,146.8 1.0x332.7

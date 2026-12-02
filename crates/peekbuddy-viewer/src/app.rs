@@ -101,6 +101,7 @@ fn log_view(
     )?;
     view.set_details(!settings.viewer.details_hidden);
     view.set_compact(settings.viewer.compact);
+    view.set_saved_filters(settings.viewer.saved_filters.clone());
     view.set_order(if settings.viewer.oldest_first {
         Order::Ascending
     } else {
@@ -898,6 +899,11 @@ impl ViewerApp {
                 });
             }
             ViewEvent::Open { path, select } => open_in_explorer(path, select),
+            ViewEvent::SavedFiltersChanged(saved) => {
+                self.update_settings("the saved filters", |settings| {
+                    settings.viewer.saved_filters = saved;
+                });
+            }
         }
     }
 
