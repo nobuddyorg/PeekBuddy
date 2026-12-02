@@ -257,6 +257,7 @@ fn record(scenario: &Scenario, out: &Path) {
             buffer_bytes: 1024 * 1024,
             exclude: Vec::new(),
             reject: Vec::new(),
+            dir_names_only: false,
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));

@@ -478,6 +478,13 @@ impl RowSink for PauseSignals {
     }
 }
 
+/// Whether lost batches are to be reported now: some were lost since the
+/// last report, and the store commits again, so the gap row is not lost too.
+#[must_use]
+pub const fn gap_due(lost: u64, reported: u64, failing: bool) -> bool {
+    lost > reported && !failing
+}
+
 /// Events into the writer queue: filters first (a rule that hides in views
 /// sets `Flags::EXCLUDED` on the row, #614), then a batch that goes out at
 /// the end of each completion.
@@ -489,6 +496,11 @@ pub struct StoreSink {
     counters: Arc<Counters>,
     /// The rules of the settings (#81), on the events that are recorded.
     rules: Option<peekbuddy_core::rules::notify::Tap>,
+    /// Where a loss of batches becomes a gap, once the capture host runs
+    /// (#622).
+    gaps: Option<Arc<OnceLock<Signaller>>>,
+    /// The lost batches already reported as a gap.
+    lost_seen: u64,
 }
 
 impl StoreSink {
@@ -507,7 +519,37 @@ impl StoreSink {
             scratch: Scratch::new(),
             counters,
             rules: None,
+            gaps: None,
+            lost_seen: 0,
         }
+    }
+
+    /// Reports batches the pipeline lost (a full disk the spill file could
+    /// not take) as a gap of every watch once the store commits again, so
+    /// the reconcile finds what they held (#622).
+    #[must_use]
+    pub fn with_gaps(mut self, signals: Arc<OnceLock<Signaller>>) -> Self {
+        self.lost_seen = self.producer.lost_batches();
+        self.gaps = Some(signals);
+        self
+    }
+
+    /// Raises the gap for batches lost since the last look, once the store
+    /// can commit again: a gap row written while it cannot would be lost too.
+    fn report_losses(&mut self) {
+        let lost = self.producer.lost_batches();
+        if !gap_due(lost, self.lost_seen, self.producer.is_failing()) {
+            return;
+        }
+        let Some(signaller) = self.gaps.as_ref().and_then(|signals| signals.get()) else {
+            return;
+        };
+        crate::instrument::log(&format!(
+            "store: {} batches were lost; every watch gets a gap and a reconcile",
+            lost - self.lost_seen
+        ));
+        self.lost_seen = lost;
+        signaller.signal_all(Signal::Gap(GapReason::RingFull));
     }
 
     /// Evaluates the rules of the settings on every recorded event.
@@ -556,7 +598,14 @@ impl EventSink for StoreSink {
                 .batch
                 .take()
                 .unwrap_or_else(|| self.producer.new_batch());
-            let _ = batch.push(*event, name);
+            if batch.push(*event, name).is_err() {
+                // A name longer than a standard batch holds (16 Ki units):
+                // a batch of its own, so the event is not dropped (#622).
+                let mut own = Batch::with_capacity(1, name.len() + 1);
+                if own.push(*event, name).is_ok() {
+                    let _ = self.producer.push(own);
+                }
+            }
         }
         self.batch = Some(batch);
         true
@@ -566,6 +615,7 @@ impl EventSink for StoreSink {
         if self.batch.as_ref().is_some_and(|batch| !batch.is_empty()) {
             self.send();
         }
+        self.report_losses();
     }
 }
 
@@ -581,11 +631,17 @@ impl EventSink for ParentSink {
         let Some((root, wanted)) = waiting.get(&event.root.0) else {
             return true;
         };
-        let folded: Vec<u16> = name.iter().map(|&u| fold_upper(u)).collect();
+        // Compared unit by unit, folded on the fly: no allocation per event
+        // (#674).
+        let is_prefix = name.len() <= wanted.len()
+            && name
+                .iter()
+                .zip(wanted.iter())
+                .all(|(&unit, &want)| fold_upper(unit) == want);
         if event.root.0 & GUARD_BIT != 0 {
             // A guard watches the parent of a live root: its own name going
             // away is the root being renamed or deleted.
-            if folded == *wanted {
+            if is_prefix && name.len() == wanted.len() {
                 match event.kind {
                     Kind::RenamedFrom => self
                         .target
@@ -604,8 +660,8 @@ impl EventSink for ParentSink {
             return true;
         }
         // The event names the root, or a directory on the way to it.
-        let on_the_way = wanted.starts_with(&folded)
-            && (wanted.len() == folded.len() || wanted.get(folded.len()) == Some(&SEPARATOR));
+        let on_the_way =
+            is_prefix && (wanted.len() == name.len() || wanted.get(name.len()) == Some(&SEPARATOR));
         if on_the_way {
             self.target.inner.post(Job::Recheck(*root));
         }
@@ -857,6 +913,7 @@ fn rdcw_spec(inner: &Inner, spec: &WatchSpec) -> RdcwRoot {
         buffer_bytes: spec.buffer_bytes,
         exclude: inner.exclude.clone(),
         reject: Vec::new(),
+        dir_names_only: false,
     }
 }
 
@@ -1098,6 +1155,7 @@ fn watch_parent(inner: &Arc<Inner>, spec: &WatchSpec) {
             buffer_bytes: PARENT_BUFFER,
             exclude: Vec::new(),
             reject: Vec::new(),
+            dir_names_only: true,
         });
         drop(parents);
         if added.is_ok() {
@@ -1140,6 +1198,7 @@ fn guard_root(inner: &Arc<Inner>, spec: &WatchSpec) {
         buffer_bytes: PARENT_BUFFER,
         exclude: Vec::new(),
         reject: Vec::new(),
+        dir_names_only: true,
     });
 }
 
@@ -1188,7 +1247,15 @@ impl LifecycleSink for ParentLife {
                 .post(Job::Rewatch(RootIdx(root.0 & !WAIT_BIT)));
         }
     }
-    fn reconcile(&mut self, _: RootIdx, _: GapReason) {}
+    fn reconcile(&mut self, root: RootIdx, _: GapReason) {
+        // A waiter that overflowed may have missed the root coming back: it
+        // sees directory names only (#674), so look instead of waiting.
+        if root.0 & WAIT_BIT != 0 {
+            self.target
+                .inner
+                .post(Job::Recheck(RootIdx(root.0 & !WAIT_BIT)));
+        }
+    }
 }
 
 /// A volume notice as the signal for the root it came for.
@@ -1247,5 +1314,21 @@ pub fn watch_system(host: &Host) {
         });
     })) {
         host.keep(Box::new(watch));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gap_due;
+
+    /// #622: losses are reported once, and only when the store commits
+    /// again, so the gap row is not lost with them.
+    #[test]
+    fn lost_batches_become_a_gap_once_the_store_commits_again() {
+        assert!(!gap_due(0, 0, false), "nothing lost");
+        assert!(!gap_due(3, 0, true), "still failing: wait");
+        assert!(gap_due(3, 0, false), "recovered: report");
+        assert!(!gap_due(3, 3, false), "reported already");
+        assert!(gap_due(5, 3, false), "more lost since");
     }
 }

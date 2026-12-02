@@ -654,6 +654,7 @@ mod run {
                 filters.clone(),
                 Arc::clone(counters),
             )
+            .with_gaps(Arc::clone(bind))
             // Rules and their notification shortcut are set up at start for
             // the watches of the settings; an engine without watches has no
             // events to act on, and the shell work of the shortcut costs an

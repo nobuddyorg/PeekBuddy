@@ -81,8 +81,11 @@ file record by record and removes it.
   `Stats::wal_blocked` is set. It clears with the first checkpoint that
   catches up after the reader has let go.
 - If the spill cannot be written either (disk full), the batch is dropped and
-  counted in `lost_batches`. The engine must record a gap row and ask for a
-  reconcile: a loss is allowed only when it is detected (F2).
+  counted in `lost_batches`. Once the writer commits again, the capture sink
+  sees the count grow and raises a `RingFull` gap on every watch: one
+  `Overflow(RingFull)` row each and a reconcile, so a loss is allowed only
+  when it is detected (F2, #622). An event whose name is longer than a
+  standard batch holds (16 Ki units) gets a batch of its own.
 
 ## Day segments and retention (#54)
 

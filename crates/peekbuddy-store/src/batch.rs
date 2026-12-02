@@ -202,4 +202,15 @@ pub(crate) mod tests {
         batch.clear();
         assert!(batch.is_empty());
     }
+
+    /// #622: a name longer than a standard batch holds fits a batch sized
+    /// for it, which is how the capture sink keeps such an event.
+    #[test]
+    fn a_batch_sized_for_one_long_name_holds_it() {
+        let name = vec![u16::from(b'a'); 20_000];
+        let mut standard = Batch::standard();
+        assert!(standard.push(event(1, 0), &name).is_err());
+        let mut own = Batch::with_capacity(1, name.len() + 1);
+        assert!(own.push(event(1, 0), &name).is_ok());
+    }
 }
