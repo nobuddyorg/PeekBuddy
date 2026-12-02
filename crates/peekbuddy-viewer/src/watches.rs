@@ -228,13 +228,14 @@ pub struct WatchPanel {
     pub watches: Vec<WatchInfo>,
     /// The path being typed.
     input: String,
-    /// The path of the add the engine has not answered yet.
-    last_add: Option<String>,
-    /// The outcome of the last command: whether it worked, and what the
-    /// engine said.
-    status: Option<(bool, String)>,
-    /// The open question.
-    ask: Option<Ask>,
+    /// The paths of the adds the engine has not answered yet, in the order
+    /// they were sent: several folders can be picked at once (#646).
+    adds: std::collections::VecDeque<String>,
+    /// The outcomes of the last commands: whether each worked, and what
+    /// the engine said; one line per folder of a pick.
+    status: Vec<(bool, String)>,
+    /// The open questions, the first one shown.
+    asks: std::collections::VecDeque<Ask>,
     /// The engine is restarting.
     pub restarting: bool,
     /// The rules of the settings, for the Remove question (#617).
@@ -310,27 +311,34 @@ impl WatchPanel {
 
     /// Shows the engine's answer to the last add or remove.
     pub fn on_result(&mut self, ok: bool, message: &str) {
-        if let (false, Some(text), Some(path)) =
-            (ok, message.strip_prefix("confirm: "), self.last_add.take())
-        {
-            self.ask = Some(Ask::Confirm {
+        // The answers come in the order the adds went out.
+        let path = self.adds.pop_front();
+        if let (false, Some(text), Some(path)) = (ok, message.strip_prefix("confirm: "), path) {
+            self.asks.push_back(Ask::Confirm {
                 path,
                 text: text.to_owned(),
             });
-            self.status = None;
             return;
         }
         if ok && message.starts_with("added") {
             self.input.clear();
         }
-        self.last_add = None;
-        self.status = Some((ok, message.to_owned()));
+        self.status.push((ok, message.to_owned()));
+    }
+
+    /// Notes an add before it is sent: a new one after the last answer
+    /// starts a new list of outcomes.
+    fn sending(&mut self, path: &str) {
+        if self.adds.is_empty() {
+            self.status.clear();
+        }
+        self.adds.push_back(path.to_owned());
     }
 
     /// Adds a path the folder picker returned; the engine decides.
     #[must_use]
     pub fn picked(&mut self, path: String) -> WatchAction {
-        self.last_add = Some(path.clone());
+        self.sending(&path);
         WatchAction::Add {
             path,
             confirmed: false,
@@ -349,7 +357,7 @@ impl WatchPanel {
     }
 
     fn result_line(&self, ui: &mut egui::Ui) {
-        if let Some((ok, text)) = &self.status {
+        for (ok, text) in &self.status {
             ui.horizontal_wrapped(|ui| {
                 let color = if *ok {
                     ui.visuals().text_color()
@@ -402,10 +410,10 @@ impl WatchPanel {
             let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             let can_add = !self.input.trim().is_empty();
             if (ui.add_enabled(can_add, egui::Button::new("Add")).clicked() || (enter && can_add))
-                && self.ask.is_none()
+                && self.asks.is_empty()
             {
                 let path = self.input.trim().to_owned();
-                self.last_add = Some(path.clone());
+                self.sending(&path);
                 actions.push(WatchAction::Add {
                     path,
                     confirmed: false,
@@ -463,7 +471,7 @@ impl WatchPanel {
                                 )
                             });
                             if remove.clicked() {
-                                self.ask = Some(Ask::Remove {
+                                self.asks.push_back(Ask::Remove {
                                     id: watch.id.clone(),
                                     path: shown_path.clone(),
                                     rules: Affected::of(&self.rules, &watch.id).describe(),
@@ -512,7 +520,7 @@ impl WatchPanel {
     }
 
     fn question(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WatchAction>) {
-        let Some(ask) = self.ask.clone() else {
+        let Some(ask) = self.asks.front().cloned() else {
             return;
         };
         let mut close = false;
@@ -549,7 +557,7 @@ impl WatchPanel {
                     if ui.button(yes).clicked() {
                         match &ask {
                             Ask::Confirm { path, .. } => {
-                                self.last_add = Some(path.clone());
+                                self.sending(path);
                                 actions.push(WatchAction::Add {
                                     path: path.clone(),
                                     confirmed: true,
@@ -567,7 +575,7 @@ impl WatchPanel {
                 });
             });
         if close || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.ask = None;
+            self.asks.pop_front();
         }
     }
 }

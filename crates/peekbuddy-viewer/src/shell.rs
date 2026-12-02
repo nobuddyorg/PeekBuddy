@@ -27,6 +27,9 @@ pub struct Shell {
     /// The first problem of a `settings.toml` that does not load, with its
     /// position (#619); `None` when the file is fine or missing.
     pub settings_problem: Option<String>,
+    /// A short answer for every tab, after the engine state: what a marker
+    /// made with Ctrl+M became, wherever the user is (#646).
+    pub notice: Option<(bool, String)>,
 }
 
 impl Default for Shell {
@@ -34,6 +37,7 @@ impl Default for Shell {
         Self {
             link: LinkState::Connecting,
             settings_problem: None,
+            notice: None,
         }
     }
 }
@@ -160,6 +164,14 @@ impl Shell {
             ui.horizontal(|ui| {
                 paint_mark(ui, status_mark(&self.link), 14.0);
                 ui.label(status_text(&self.link));
+                if let Some((ok, text)) = &self.notice {
+                    ui.separator();
+                    if *ok {
+                        ui.label(text);
+                    } else {
+                        ui.colored_label(ui.visuals().error_fg_color, text);
+                    }
+                }
             });
         });
         if let Some(text) = banner_text(&self.link) {
@@ -212,7 +224,7 @@ mod tests {
             (
                 Shell {
                     link,
-                    settings_problem: None,
+                    ..Shell::default()
                 },
                 None,
             ),
@@ -227,6 +239,16 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label_contains("not running").is_none());
         harness.get_by_label("Engine running");
+        harness.get_by_label("content");
+    }
+
+    /// #646: the answer to Ctrl+M is in the status line, on every tab.
+    #[test]
+    fn a_notice_is_in_the_status_line() {
+        let mut harness = harness(LinkState::Gone);
+        harness.state_mut().0.notice = Some((false, String::from("Mark now: no engine")));
+        harness.run();
+        harness.get_by_label("Mark now: no engine");
         harness.get_by_label("content");
     }
 
@@ -298,6 +320,7 @@ mod tests {
                     settings_problem: Some(String::from(
                         "3:1: unknown key `autostrat`, did you mean `autostart`?",
                     )),
+                    notice: None,
                 },
                 None,
             ),

@@ -191,11 +191,13 @@ pub fn lowered_caps(before: Caps, after: Caps) -> Vec<String> {
     out
 }
 
-/// Bytes as megabytes with one decimal, for the disk usage line.
+/// Bytes as megabytes with one decimal, for the disk usage line. A
+/// megabyte is 1024 x 1024 bytes, as in the cap next to it and in the grid
+/// (#646).
 #[must_use]
 pub fn megabytes(bytes: u64) -> String {
     // Integer arithmetic: tenths of a megabyte, rounded down.
-    let tenths = bytes / 100_000;
+    let tenths = u128::from(bytes) * 10 / (1024 * 1024);
     format!("{}.{} MB", tenths / 10, tenths % 10)
 }
 

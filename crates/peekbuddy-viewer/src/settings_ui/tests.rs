@@ -203,7 +203,7 @@ fn the_screen_says_where_the_data_is_what_it_uses_and_what_the_build_is() {
     let mut harness = harness(&Settings::default());
     harness.state_mut().0.set_usage(1_234_567_890);
     harness.run();
-    harness.get_by_label_contains("The log uses 1234.5 MB on disk now.");
+    harness.get_by_label_contains("The log uses 1177.3 MB on disk now.");
     harness.get_by_label(r"C:\Users\me\AppData\Local\nobuddy\PeekBuddy");
     harness.get_by_label_contains("Commit abc1234 - x64 - renderer not started yet");
     harness.get_by_label("1.2.3");
@@ -254,11 +254,12 @@ fn diagnostics_are_previewed_before_anything_can_be_copied() {
 }
 
 #[test]
-fn megabytes_are_decimal_with_one_digit() {
+fn megabytes_are_binary_with_one_digit() {
+    // The unit of `[store] max_total_mb` and of the grid (#646).
     assert_eq!(megabytes(0), "0.0 MB");
-    assert_eq!(megabytes(99_999), "0.0 MB");
-    assert_eq!(megabytes(1_500_000), "1.5 MB");
-    assert_eq!(megabytes(2_048_000_000), "2048.0 MB");
+    assert_eq!(megabytes(104_857), "0.0 MB");
+    assert_eq!(megabytes(1_572_864), "1.5 MB");
+    assert_eq!(megabytes(2_048 * 1_024 * 1_024), "2048.0 MB");
 }
 
 #[test]

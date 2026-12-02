@@ -342,6 +342,8 @@ pub struct LogView {
     details: bool,
     /// Where exports read from and go to: the segments and the exports folder.
     export_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Why the last export could not start (#646).
+    export_failed: Option<String>,
     /// The export that runs or has just ended.
     export: Option<crate::exporter::Export>,
     /// How a file is hashed on demand (#85); `None` where nothing can read
@@ -499,6 +501,7 @@ impl LogView {
             first_page: false,
             details: true,
             export_dirs: None,
+            export_failed: None,
             export: None,
             hasher: None,
             hashing: None,
@@ -695,8 +698,15 @@ impl LogView {
 
     /// Shows the raw rows of one path: its file name, below its folder.
     pub fn show_path(&mut self, dir: &str, name: &str) {
-        name.clone_into(&mut self.spec.name);
-        self.spec.subtree = (!dir.is_empty()).then(|| dir.to_owned());
+        // Only the file: kinds, a span or a pattern left from before would
+        // show fewer rows than the link counted (#646).
+        self.spec = FilterSpec {
+            name: name.to_owned(),
+            subtree: (!dir.is_empty()).then(|| dir.to_owned()),
+            ..FilterSpec::default()
+        };
+        self.sync_range_fields();
+        self.text = self.spec.to_text();
         self.apply_spec();
     }
 
@@ -771,14 +781,19 @@ impl LogView {
             options: crate::exporter::default_options(),
         };
         // A folder that cannot be made is shown as a failed export.
-        self.export = crate::exporter::Export::start(
+        match crate::exporter::Export::start(
             segments,
             target,
             job,
             Arc::clone(&self.offset),
             Arc::clone(&self.wake),
-        )
-        .ok();
+        ) {
+            Ok(export) => {
+                self.export = Some(export);
+                self.export_failed = None;
+            }
+            Err(error) => self.export_failed = Some(error.to_string()),
+        }
     }
 
     /// The export menu, or the state of the export.
@@ -786,6 +801,16 @@ impl LogView {
         use crate::exporter::State;
         use peekbuddy_core::export::Format;
 
+        if let (None, Some(error)) = (&self.export, &self.export_failed) {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("Export failed: {error}"),
+            );
+            if ui.button("Dismiss").clicked() {
+                self.export_failed = None;
+            }
+            return;
+        }
         let Some(export) = &self.export else {
             if self.export_dirs.is_some() {
                 let mut chosen = None;
@@ -1263,9 +1288,18 @@ impl LogView {
 
         match &self.phase {
             Phase::Failed(error) => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(format!("The log could not be read: {error}"));
+                let text = format!("The log could not be read: {error}");
+                let mut retry = false;
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() / 3.0);
+                    ui.label(text);
+                    retry = ui.button("Retry").clicked();
                 });
+                if retry {
+                    // The same filter, read again from the start (#646).
+                    self.phase = Phase::Loading;
+                    self.set_filter(self.filter.clone());
+                }
                 return events;
             }
             Phase::Loading => {
@@ -1362,7 +1396,7 @@ impl LogView {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.spec.name)
                     .id(egui::Id::unique("search"))
-                    .hint_text("name contains...")
+                    .hint_text("name contains... (Ctrl+F)")
                     .desired_width(200.0),
             );
             let search = search.labelled_by(label.id);

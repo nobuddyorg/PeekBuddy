@@ -89,6 +89,16 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   "Today" moves on by itself at local midnight. A From or To is read with the UTC offset of its own date, so a
   date across a daylight-saving change matches the Time column.
 - **Esc** clears the search, unless it closes an open menu or popup.
+- **Keys.** Ctrl+F puts the cursor in the search box (its hint says so),
+  Ctrl+M makes a marker from every tab, and its answer stands in the status
+  line at the bottom wherever you are. **Ctrl +** and **Ctrl -** zoom the whole
+  window, **Ctrl 0** goes back to 100 %; the zoom is not remembered between
+  runs (#646).
+- **A failed read** says why and offers **Retry**, which reads the same view
+  again; an export that cannot start says why in the bar (#646).
+- **Units.** Sizes count in 1024s everywhere: the grid's KB and MB, the disk
+  use in Settings and the `[store] max_total_mb` cap. Counts are grouped by
+  thousands in the Log, Changes and Stats (#646).
 - **Rows.** Names are display-escaped (F17): a right-to-left override or a lone
   surrogate shows as `\u{202E}` or `\u{D800}`, and the row carries a `!`
   badge. The kind is a symbol plus a word, gap rows are tinted and say "Gap:",

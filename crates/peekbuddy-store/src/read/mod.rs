@@ -1241,6 +1241,15 @@ fn find_node(conn: &Connection, path: &[u16]) -> rusqlite::Result<Option<i64>> {
     Ok((parent != TOP_LEVEL).then_some(parent))
 }
 
+/// A path or name as text: exact when it is valid UTF-16, else with each
+/// lone surrogate as `\u{D800}` as the grid shows it (F17, #646), not as
+/// U+FFFD.
+#[must_use]
+pub fn path_text(units: &[u16]) -> String {
+    String::from_utf16(units)
+        .unwrap_or_else(|_| peekbuddy_core::name::escape_for_display(WideStr::new(units)))
+}
+
 /// `dir` followed by `name`, in one allocation.
 fn joined(dir: &[u16], name: &[u16]) -> Vec<u16> {
     let mut path = Vec::with_capacity(dir.len() + name.len());
@@ -1565,6 +1574,15 @@ mod path_cache_tests {
             assert_eq!(kind_of(i64::from(tag) * 256 + i64::from(arg)), kind);
         }
         assert_eq!(kind_of(i64::from(u8::MAX) * 256 + 255), Kind::Other);
+    }
+
+    /// #646: a path is exact when it is valid UTF-16; a lone surrogate is
+    /// written as the grid shows it, not as U+FFFD.
+    #[test]
+    fn a_path_text_keeps_valid_names_and_escapes_lone_surrogates() {
+        let units: Vec<u16> = "C:\\w\\a\u{202E}b".encode_utf16().collect();
+        assert_eq!(path_text(&units), "C:\\w\\a\u{202E}b");
+        assert_eq!(path_text(&[0x61, 0xD800, 0x62]), "a\\u{D800}b");
     }
 
     #[test]
