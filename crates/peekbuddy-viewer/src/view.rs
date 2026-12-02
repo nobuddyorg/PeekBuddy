@@ -1946,16 +1946,18 @@ impl TableDelegate for Grid<'_> {
         match col {
             Col::Time => {
                 ui.add(egui::Label::new(&row.time).truncate())
-                    .on_hover_text(&row.time_utc);
+                    .on_hover_ui(|ui| {
+                        ui.label(row.time_utc());
+                    });
             }
             Col::Kind => match self.folds.of(row.id) {
                 Fold::Plain | Fold::Folded => {
-                    ui.add(egui::Label::new(&row.kind).truncate());
+                    ui.add(egui::Label::new(row.kind).truncate());
                 }
                 Fold::Inside => {
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
-                        ui.add(egui::Label::new(&row.kind).truncate());
+                        ui.add(egui::Label::new(row.kind).truncate());
                     });
                 }
                 Fold::Head {
@@ -1973,7 +1975,7 @@ impl TableDelegate for Grid<'_> {
                         if badge.clicked() {
                             *self.toggle = Some(row.id);
                         }
-                        ui.add(egui::Label::new(&row.kind).truncate());
+                        ui.add(egui::Label::new(row.kind).truncate());
                     });
                 }
             },

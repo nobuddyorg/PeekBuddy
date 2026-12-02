@@ -68,15 +68,14 @@ pub struct GridRow {
     pub id: i64,
     /// Local time, `YYYY-MM-DD HH:MM:SS.mmm`.
     pub time: String,
-    /// The same instant in UTC with 100 ns precision (the tooltip).
-    pub time_utc: String,
     /// One ASCII character in front of the label, so the kind is told by
     /// shape and word, never by colour.
     pub glyph: &'static str,
     /// The kind in words.
     pub label: &'static str,
-    /// The glyph and the words together, ready to draw.
-    pub kind: String,
+    /// The glyph and the words together, ready to draw: one shared string
+    /// per kind, not one per row (#662).
+    pub kind: &'static str,
     /// The line class.
     pub class: RowClass,
     /// The path, display-escaped.
@@ -93,7 +92,8 @@ pub struct GridRow {
     pub escaped: bool,
     /// The row is a directory.
     pub is_dir: bool,
-    /// The stored row, for the details pane and for copying.
+    /// The stored row, for the details pane and for copying. Its `name` is
+    /// left empty: it is the end of `path` and nothing here reads it (#662).
     pub raw: Row,
 }
 
@@ -166,6 +166,20 @@ pub fn describe(kind: Kind) -> (&'static str, &'static str, RowClass) {
     }
 }
 
+/// The glyph and the label of a kind as one string, made once per pair and
+/// kept for the life of the process: there are a few dozen of them.
+fn kind_text(glyph: &'static str, label: &'static str) -> &'static str {
+    type Table = std::collections::HashMap<(&'static str, &'static str), &'static str>;
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<Table>> = std::sync::OnceLock::new();
+    let mut table = TABLE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    table
+        .entry((glyph, label))
+        .or_insert_with(|| Box::leak(format!("{glyph} {label}").into_boxed_str()))
+}
+
 /// The source in words.
 #[must_use]
 pub const fn source_text(source: Source) -> &'static str {
@@ -202,11 +216,14 @@ pub fn format_size(bytes: u64) -> String {
 /// `YYYY-MM-DD HH:MM:SS.mmm` for an instant shifted by `offset` seconds.
 #[must_use]
 pub fn format_time(ts: u64, offset: i32) -> String {
-    // `iso_local` is `YYYY-MM-DDTHH:MM:SS.fffffff+HH:MM`.
-    let iso = iso_local(ts, offset);
-    let date = iso.get(..10).unwrap_or_default();
-    let clock = iso.get(11..23).unwrap_or_default();
-    format!("{date} {clock}")
+    // `iso_local` is `YYYY-MM-DDTHH:MM:SS.fffffff+HH:MM`: cut it in place,
+    // without a second string (#662).
+    let mut iso = iso_local(ts, offset);
+    if iso.is_char_boundary(10) && iso.is_char_boundary(11) && iso.len() >= 23 {
+        iso.replace_range(10..11, " ");
+        iso.truncate(23);
+    }
+    iso
 }
 
 /// The watch root of a row, display-escaped.
@@ -228,18 +245,18 @@ fn last_component(path: &str) -> usize {
 impl GridRow {
     /// The grid's view of a stored row.
     #[must_use]
-    pub fn new(raw: Row, offset: &OffsetFn) -> Self {
+    pub fn new(mut raw: Row, offset: &OffsetFn) -> Self {
         let (glyph, label, class) = describe(raw.kind);
+        raw.name = Vec::new();
         let (path, escaped) = show(&raw.path);
         let (old_path, old_escaped) = show(&raw.old_path);
         let name_start = last_component(&path);
         Self {
             id: raw.id,
             time: format_time(raw.ts, offset(raw.ts)),
-            time_utc: iso_utc(raw.ts),
             glyph,
             label,
-            kind: format!("{glyph} {label}"),
+            kind: kind_text(glyph, label),
             class,
             name_start,
             size: raw.size.map_or_else(String::new, format_size),
@@ -252,6 +269,13 @@ impl GridRow {
         }
     }
 
+    /// The instant in UTC with 100 ns precision (the tooltip and the details
+    /// pane), made when it is asked for (#662).
+    #[must_use]
+    pub fn time_utc(&self) -> String {
+        iso_utc(self.raw.ts)
+    }
+
     /// Appends this row as one tab-separated line (no line end).
     pub fn write_tsv(&self, out: &mut String) {
         use std::fmt::Write as _;
@@ -260,7 +284,7 @@ impl GridRow {
 
         let cells = [
             self.id.to_string(),
-            self.time_utc.clone(),
+            self.time_utc(),
             self.time.clone(),
             self.label.to_owned(),
             self.source.to_owned(),
@@ -333,7 +357,7 @@ mod tests {
     fn a_row_is_ready_to_draw() {
         let grid = GridRow::new(row(Kind::Created, &units(r"C:\work\report.txt")), &|_| 7200);
         assert_eq!(grid.time, "2026-10-26 14:00:00.000");
-        assert_eq!(grid.time_utc, "2026-10-26T12:00:00.0000000Z");
+        assert_eq!(grid.time_utc(), "2026-10-26T12:00:00.0000000Z");
         assert_eq!((grid.glyph, grid.label), ("+", "Created"));
         assert_eq!(grid.kind, "+ Created");
         assert_eq!(grid.class, RowClass::Normal);

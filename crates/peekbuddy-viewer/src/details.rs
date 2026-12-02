@@ -62,7 +62,7 @@ pub fn fields(row: &GridRow) -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = vec![
         ("Id", row.id.to_string()),
         ("Time (local)", row.time.clone()),
-        ("Time (UTC)", row.time_utc.clone()),
+        ("Time (UTC)", row.time_utc()),
         ("Time (FILETIME)", raw.ts.to_string()),
         ("Kind", row.label.to_owned()),
         ("Source", row.source.to_owned()),

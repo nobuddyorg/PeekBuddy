@@ -69,3 +69,7 @@ workspace = true
 [[test]]
 name = "alloc_viewer"
 harness = false
+
+[[test]]
+name = "alloc_rows"
+harness = false
