@@ -31,6 +31,8 @@ pub fn start(role: &Role) -> tracing::span::EnteredSpan {
         Role::Viewer => tracing::info_span!("viewer").entered(),
         Role::Diagnostics => tracing::info_span!("diagnostics").entered(),
         Role::Ping => tracing::info_span!("ping").entered(),
+        Role::Control(_) => tracing::info_span!("control").entered(),
+        Role::Export(_) => tracing::info_span!("export").entered(),
         Role::Help | Role::Version => tracing::info_span!("help").entered(),
     }
 }
