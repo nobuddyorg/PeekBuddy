@@ -189,13 +189,13 @@ pub struct Stats {
 
 type PathKey = (u16, Vec<u16>);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct PathInfo {
     key: PathKey,
     display: Vec<u16>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Open {
     root: RootIdx,
     first_id: u64,
@@ -204,7 +204,7 @@ struct Open {
     paths: Vec<PathInfo>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Entry {
     Open(usize),
     Closed(DisplayItem),
@@ -259,8 +259,10 @@ fn role(kind: Kind) -> Role {
 /// The streaming deriver. Feed it events in id order with [`Deriver::push`],
 /// collect items with [`Deriver::take`], and call [`Deriver::finish`] at the
 /// end of the stream (or [`Deriver::advance`] when time passes without
-/// events, for example on a viewer frame).
-#[derive(Debug)]
+/// events, for example on a viewer frame). A clone finishes without ending
+/// the stream of the original: the viewer's compact view closes the bursts
+/// that are still open that way and goes on feeding the original (#659).
+#[derive(Debug, Clone)]
 pub struct Deriver {
     cfg: Config,
     window: u64,

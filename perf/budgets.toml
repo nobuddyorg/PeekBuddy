@@ -507,13 +507,28 @@ id = "alloc.viewer_compact_per_frame"
 metric = "heap allocations per viewer frame while scrolling the compact view over bursts"
 unit = "count"
 bound = "max"
-limit = 15000
+limit = 6500
 class = "deterministic"
 gate = "pr-strict"
 scenario = "alloc"
 status = "provisional"
-source = "#655; first measurement 14,059 per frame on Windows (the same before #655): every page that moves the held rows makes the folds again, about one allocation per held row. #659 is to bring it down to the raw view's"
+source = "#655, #659; 14,059 per frame before #659, 5,320 with the live folds (Windows): pages at the old end still make the folds again"
 workload = "10M-row log in bursts of 500 changes to one file, compact view, scripted wheel, UI pass only, test binary alloc_viewer"
+how = "counting global allocator (#23)"
+arch = ["x86_64", "aarch64"]
+
+[[budget]]
+id = "alloc.viewer_compact_tail_per_frame"
+metric = "heap allocations of a viewer frame in which a tail batch lands in the compact view"
+unit = "count"
+bound = "max"
+limit = 2000
+class = "deterministic"
+gate = "pr-strict"
+scenario = "alloc"
+status = "provisional"
+source = "#659; 11,831 per frame when the folds are derived again, 1,615 with the live folds (Windows, 10,175 rows held)"
+workload = "100k-row log in bursts of 500, compact view following the newest rows, 25 new rows per frame, UI pass only, test binary alloc_viewer"
 how = "counting global allocator (#23)"
 arch = ["x86_64", "aarch64"]
 
@@ -1145,6 +1160,34 @@ scenario = "bench-ab"
 status = "calibrated"
 source = "#347, F9"
 workload = "criterion bench viewer/scroll_frame_p95: 10M-row fake log, three wheel lines per frame, UI pass only"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.viewer.folds_build_12800"
+metric = "the folds of a full island derived from nothing"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#659"
+workload = "criterion bench viewer/folds_build_12800: 12,800 grid rows in bursts of 50 changes to one file, compact view"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.viewer.folds_feed_200_on_12800"
+metric = "a tail batch of 200 rows taken into the live folds of a full island"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#659"
+workload = "criterion bench viewer/folds_feed_200_on_12800: 12,600 rows fed, 200 newer ones arrive, bursts of 50, compact view"
 how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 
