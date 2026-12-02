@@ -253,6 +253,48 @@ impl Folds {
     pub fn folded(&self) -> u64 {
         self.hidden.last().copied().map_or(0, u64::from)
     }
+
+    /// The virtual index of the row that is shown at `shown` (#655): the
+    /// table is given the shown rows only, and its row numbers are mapped
+    /// back at its border. Before the held rows the two are the same; after
+    /// them every folded row lies before.
+    #[must_use]
+    pub fn shown_to_raw(&self, shown: u64) -> u64 {
+        let Some(within) = shown.checked_sub(self.top) else {
+            return shown;
+        };
+        let held = u64::try_from(self.hidden.len().saturating_sub(1)).unwrap_or(u64::MAX);
+        let folded = self.folded();
+        if within >= held.saturating_sub(folded) {
+            return shown.saturating_add(folded);
+        }
+        // `j - hidden[j]` counts the rows shown among the first `j`: the row
+        // wanted is the last of the first `j` once that reaches `within + 1`.
+        let wanted = within.saturating_add(1);
+        let shown_in = |j: usize| {
+            let hidden = self.hidden.get(j).copied().map_or(0, u64::from);
+            u64::try_from(j).unwrap_or(u64::MAX).saturating_sub(hidden)
+        };
+        let (mut low, mut high) = (1_usize, self.hidden.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if shown_in(mid) < wanted {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        self.top
+            .saturating_add(u64::try_from(low).unwrap_or(u64::MAX))
+            .saturating_sub(1)
+    }
+
+    /// The index in the table of the row at virtual index `raw`: how many
+    /// rows before it are shown. A folded row maps to the next shown one.
+    #[must_use]
+    pub fn raw_to_shown(&self, raw: u64) -> u64 {
+        self.shown_before(raw)
+    }
 }
 
 #[cfg(test)]
