@@ -152,8 +152,8 @@ pub fn reconcile_catalog(
     dir: &Path,
     catalog: &Catalog,
 ) -> Result<(Vec<SegmentRow>, Vec<Skipped>), Box<dyn std::error::Error>> {
-    let scan = crate::catalog::scan(dir)?;
     let known = catalog.list()?;
+    let scan = crate::catalog::scan_known(dir, &known)?;
     for row in &known {
         if !dir.join(&row.file).exists() {
             catalog.remove(&row.file)?;

@@ -19,12 +19,15 @@
 //! | `query/page_keyset_default_10m` | 10M | `bench.query.page_keyset_default_10m` |
 //! | `query/page_newest_default_1m` | 1M | `bench.query.page_newest_default_1m` |
 //! | `query/filtered_first_default_1m` | 1M | `bench.query.filtered_first_default_1m` |
+//! | `query/fts_lookup_root_1m` | 1M | `bench.query.fts_lookup_root_1m` |
+//! | `query/broad_name_rare_kind_1m` | 1M | `bench.query.broad_name_rare_kind_1m` |
 
 use std::sync::Arc;
 
 use criterion::{Criterion, Throughput};
+use peekbuddy_core::event::Kind;
 use peekbuddy_core::export::{Format, Options};
-use peekbuddy_core::filter::{FilterSet, Pattern, Rule};
+use peekbuddy_core::filter::{FilterSet, KindSet, Pattern, Rule};
 use peekbuddy_core::query::{CancelFlag, Direction, Filter, PageRequest};
 use peekbuddy_store::export::{Job, Progress, export_file};
 use peekbuddy_store::read::Reader;
@@ -32,7 +35,7 @@ use peekbuddy_store::read::Reader;
 #[path = "support/store.rs"]
 mod fixture;
 
-use fixture::{store, units};
+use fixture::{ROOT, store, units};
 
 /// The id a page from the middle of the log starts at.
 fn middle(reader: &Reader, cancel: &CancelFlag, rows: u64) -> Option<i64> {
@@ -164,6 +167,34 @@ fn main() {
         group.throughput(Throughput::Elements(200));
         group.bench_function("page_newest_default_1m", |b| {
             b.iter(|| reader.page(&newest, &cancel));
+        });
+        // A watch and a word one row in a thousand has (#666): the rows come
+        // from the name index with the root checked per row, not from a
+        // walk of the whole root through `event_root`.
+        let rooted = page_request(
+            None,
+            Filter {
+                root: Some(units(ROOT)),
+                name: Some(String::from("rareword")),
+                ..Filter::default()
+            },
+        );
+        group.throughput(Throughput::Elements(1));
+        group.bench_function("fts_lookup_root_1m", |b| {
+            b.iter(|| reader.page(&rooted, &cancel));
+        });
+        // A name every file has and a kind no row has (#667): one call ends
+        // at the scan budget with a resume instead of probing every event.
+        let broad = page_request(
+            None,
+            Filter {
+                name: Some(String::from("file")),
+                kinds: Some(KindSet::of(&[Kind::SecurityChanged])),
+                ..Filter::default()
+            },
+        );
+        group.bench_function("broad_name_rare_kind_1m", |b| {
+            b.iter(|| reader.page(&broad, &cancel));
         });
         let regex = FilterSet::compile(&[Rule::include(Pattern::Regex(String::from(
             r"file\d*50007-rareword\.dat$",

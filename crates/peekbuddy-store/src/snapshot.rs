@@ -104,6 +104,10 @@ fn to_row(meta: &Meta) -> (Vec<u8>, i64, i64, i64, i64, i64) {
     )
 }
 
+/// `journal_size_limit` of `snapshot.db`: what its WAL is cut back to after a
+/// checkpoint (#669).
+pub const WAL_LIMIT: i64 = 4 * 1024 * 1024;
+
 impl SnapshotDb {
     /// Opens (creating) the database at `path`.
     ///
@@ -125,12 +129,13 @@ impl SnapshotDb {
 
     fn from_connection(conn: Connection) -> Result<Self, OpenError> {
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             "PRAGMA synchronous = FULL;\n\
              PRAGMA temp_store = MEMORY;\n\
              PRAGMA busy_timeout = 5000;\n\
-             PRAGMA cache_size = -2048;",
-        )?;
+             PRAGMA cache_size = -2048;\n\
+             PRAGMA journal_size_limit = {WAL_LIMIT};"
+        ))?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version > VERSION {
             return Err(OpenError::TooNew(version));
@@ -275,7 +280,15 @@ impl Snapshot for SnapshotDb {
     }
 
     fn commit(&mut self) -> rusqlite::Result<()> {
-        self.conn.execute_batch("COMMIT")
+        self.conn.execute_batch("COMMIT")?;
+        // A walk is one transaction: a baseline leaves a WAL as large as the
+        // database, which SQLite keeps until it is truncated (#669). The
+        // checkpoint runs once per walk, after its commit; one that cannot
+        // run now (a reader) is left to the next.
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(())
     }
 
     fn rollback(&mut self) {
