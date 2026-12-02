@@ -34,6 +34,13 @@
 //! that came since (#656). A tail scan sends no progress and gives way to
 //! any job that waits, so a new filter is never queued behind it.
 //!
+//! The view says what it needs of the tail ([`TailMode`], #664). Rows are
+//! formatted and the UI woken only while the Log tab is shown and follows
+//! the newest rows. Scrolled away, the worker reads the ids only and sends
+//! their count at most every [`COUNT_EVERY`]; while another tab is shown it
+//! keeps the count to itself and wakes nobody. The count goes out as soon
+//! as the view asks for rows or counts again.
+//!
 //! # The hidden count
 //!
 //! Counting the rows a filter hides reads every segment, so it never stands
@@ -50,7 +57,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use peekbuddy_core::query::{CancelFlag, Direction, Filter, PAGE_SIZE, PageRequest};
+use peekbuddy_core::query::{CancelFlag, Direction, Filter, PAGE_SIZE, PageRequest, Row};
 
 use crate::rows::{GridRow, OffsetFn};
 use crate::source::{HiddenCount, PageSource, Stop};
@@ -60,6 +67,22 @@ use crate::timeline::{Extent, Fetch, Fetched};
 pub const FAST: Duration = Duration::from_millis(250);
 /// How often it polls when nothing happens.
 pub const SLOW: Duration = Duration::from_secs(1);
+/// How often a tail that only counts tells the UI (#664).
+pub const COUNT_EVERY: Duration = Duration::from_secs(1);
+
+/// What the view needs of the tail (#664).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TailMode {
+    /// The Log tab follows the newest rows: rows, and a wake for each batch.
+    #[default]
+    Rows,
+    /// The Log tab is shown away from the newest rows: their count, at most
+    /// every [`COUNT_EVERY`].
+    Count,
+    /// Another tab is shown: the count is kept until the mode changes, and
+    /// nobody is woken.
+    Hidden,
+}
 /// The most often progress of a scan is reported.
 pub const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
@@ -103,6 +126,8 @@ pub enum Job {
     },
     /// Stop following.
     StopTail,
+    /// What the view needs of the tail from now on.
+    TailMode(TailMode),
 }
 
 /// What the worker found.
@@ -145,6 +170,17 @@ pub enum Reply {
         /// The rows, newest first.
         fetched: Fetched<GridRow>,
     },
+    /// Rows the tail counted without formatting them (#664).
+    TailCount {
+        /// The generation of the watch.
+        generation: u64,
+        /// How many.
+        count: u64,
+        /// The oldest of their ids.
+        first: i64,
+        /// The newest of their ids.
+        newest: i64,
+    },
 }
 
 /// The UI's end of the worker.
@@ -181,6 +217,9 @@ impl Worker {
                     wake,
                     outbox,
                     tail: None,
+                    mode: TailMode::Rows,
+                    counted: None,
+                    counted_at: None,
                     interval: FAST,
                     waiting: taken,
                     hidden: None,
@@ -228,6 +267,15 @@ struct Watch {
     cursor: Option<i64>,
 }
 
+/// Rows the tail counted and has not told the UI yet.
+#[derive(Debug, Clone, Copy)]
+struct Counted {
+    generation: u64,
+    count: u64,
+    first: i64,
+    newest: i64,
+}
+
 /// A hidden count that has not finished.
 struct HiddenJob {
     generation: u64,
@@ -242,6 +290,11 @@ struct Runner {
     wake: Arc<dyn Fn() + Send + Sync>,
     outbox: Sender<Reply>,
     tail: Option<Watch>,
+    mode: TailMode,
+    /// Rows counted and not told yet.
+    counted: Option<Counted>,
+    /// When a count was last told.
+    counted_at: Option<Instant>,
     interval: Duration,
     waiting: Arc<AtomicUsize>,
     hidden: Option<HiddenJob>,
@@ -293,7 +346,8 @@ impl Runner {
                 if cancel.is_cancelled() {
                     return;
                 }
-                if let Some(result) = self.page(generation, fetch, &filter, &cancel, false) {
+                let make = |row: Row| GridRow::new(row, &*self.offset);
+                if let Some(result) = self.page(generation, fetch, &filter, &cancel, false, &make) {
                     self.reply(Reply::Page {
                         generation,
                         fetch,
@@ -324,6 +378,8 @@ impl Runner {
                 filter,
                 cursor,
             } => {
+                // The new watch counts again from its own cursor.
+                self.counted = None;
                 self.interval = FAST;
                 self.tail = Some(Watch {
                     generation,
@@ -331,7 +387,16 @@ impl Runner {
                     cursor,
                 });
             }
-            Job::StopTail => self.tail = None,
+            Job::StopTail => {
+                self.tail = None;
+                self.counted = None;
+            }
+            Job::TailMode(mode) => {
+                self.mode = mode;
+                if mode != TailMode::Hidden {
+                    self.tell_count();
+                }
+            }
         }
     }
 
@@ -367,20 +432,21 @@ impl Runner {
     /// Reads one page, in steps, over one session. `None` when the job was
     /// cancelled, or for a `tail` poll, when another job waits: the poll is
     /// asked again later, and a tail poll sends no progress.
-    fn page(
+    fn page<T>(
         &self,
         generation: u64,
         fetch: Fetch,
         filter: &Filter,
         cancel: &CancelFlag,
         tail: bool,
-    ) -> Option<Result<Fetched<GridRow>, String>> {
+        make: &dyn Fn(Row) -> T,
+    ) -> Option<Result<Fetched<T>, String>> {
         let (mut cursor, direction) = match fetch {
             Fetch::Older { cursor } => (Some(cursor), Direction::Older),
             Fetch::Newer { cursor } => (Some(cursor), Direction::Newer),
             Fetch::Seek { cursor, .. } => (cursor, Direction::Older),
         };
-        let mut rows: Vec<GridRow> = Vec::new();
+        let mut rows: Vec<T> = Vec::new();
         let mut scanned = 0_u64;
         let mut reported = Instant::now();
         let mut session = self.source.session();
@@ -409,16 +475,13 @@ impl Runner {
                 return None;
             }
             scanned = scanned.saturating_add(page.scanned);
-            let block = page
-                .rows
-                .into_iter()
-                .map(|row| GridRow::new(row, &*self.offset));
+            let block = page.rows.into_iter().map(make);
             match direction {
                 // Older blocks follow what is held.
                 Direction::Older => rows.extend(block),
                 // Newer blocks come in front of it.
                 Direction::Newer => {
-                    let mut joined: Vec<GridRow> = block.collect();
+                    let mut joined: Vec<T> = block.collect();
                     joined.append(&mut rows);
                     rows = joined;
                 }
@@ -449,7 +512,62 @@ impl Runner {
     }
 
     fn poll_tail(&mut self) {
-        let Some(watch) = &self.tail else { return };
+        if self.mode == TailMode::Rows {
+            // Rows counted before come first, so the view knows of them.
+            self.tell_count();
+            let offset = Arc::clone(&self.offset);
+            let make = move |row: Row| GridRow::new(row, &*offset);
+            if let Some((generation, fetched)) = self.tail_fetch(&make, |row| row.id) {
+                self.reply(Reply::Tail {
+                    generation,
+                    fetched,
+                });
+            }
+            return;
+        }
+        if let Some((generation, fetched)) = self.tail_fetch(&|row: Row| row.id, |id| *id) {
+            let (Some(&newest), Some(&first)) = (fetched.rows.first(), fetched.rows.last()) else {
+                return;
+            };
+            let count = u64::try_from(fetched.rows.len()).unwrap_or(u64::MAX);
+            let counted = self.counted.get_or_insert(Counted {
+                generation,
+                count: 0,
+                first,
+                newest,
+            });
+            counted.count = counted.count.saturating_add(count);
+            counted.first = counted.first.min(first);
+            counted.newest = counted.newest.max(newest);
+        }
+        let due = self.counted_at.is_none_or(|at| at.elapsed() >= COUNT_EVERY);
+        if self.mode == TailMode::Count && due {
+            self.tell_count();
+        }
+    }
+
+    /// Sends the rows counted so far, if any.
+    fn tell_count(&mut self) {
+        if let Some(counted) = self.counted.take() {
+            self.counted_at = Some(Instant::now());
+            self.reply(Reply::TailCount {
+                generation: counted.generation,
+                count: counted.count,
+                first: counted.first,
+                newest: counted.newest,
+            });
+        }
+    }
+
+    /// One poll of the tail: the rows newer than the cursor, made with
+    /// `make`, newest first; `None` when there are none (or a job waits).
+    /// `id` gives a made row's id.
+    fn tail_fetch<T>(
+        &mut self,
+        make: &dyn Fn(Row) -> T,
+        id: impl Fn(&T) -> i64,
+    ) -> Option<(u64, Fetched<T>)> {
+        let watch = self.tail.as_ref()?;
         let (generation, cursor) = (watch.generation, watch.cursor);
         let filter = watch.filter.clone();
         // Nothing stops a tail scan from outside: it gives way to any job
@@ -470,14 +588,14 @@ impl Runner {
             },
             |cursor| Fetch::Newer { cursor },
         );
-        let fetched = match self.page(generation, fetch, &filter, &cancel, true) {
+        let fetched = match self.page(generation, fetch, &filter, &cancel, true, make) {
             Some(Ok(fetched)) => fetched,
             // A job waits: asked again after it.
-            None => return,
+            None => return None,
             // A read that failed is tried again at the slow pace.
             Some(Err(_)) => {
                 self.interval = SLOW;
-                return;
+                return None;
             }
         };
         // The poll covered everything up to the head: a seek starts there,
@@ -490,9 +608,9 @@ impl Runner {
             // From a floor: a zero interval doubled is still zero, and a
             // worker that polls without a pause pegs a core (#653).
             self.interval = (self.interval.max(FAST) * 2).min(SLOW);
-            return;
+            return None;
         }
-        let newest = fetched.rows.first().map(|row| row.id);
+        let newest = fetched.rows.first().map(&id);
         // Only a batch of newer rows that did not fit is drained at once.
         // `more` of the first poll (no cursor yet, the newest page) means
         // older rows exist, which the tail never fetches.
@@ -501,10 +619,7 @@ impl Runner {
             watch.cursor = newest.max(watch.cursor);
         }
         self.interval = if catching_up { Duration::ZERO } else { FAST };
-        self.reply(Reply::Tail {
-            generation,
-            fetched,
-        });
+        Some((generation, fetched))
     }
 }
 
@@ -519,7 +634,7 @@ mod tests {
     use peekbuddy_core::filter::KindSet;
     use peekbuddy_core::query::{CancelFlag, Filter, PAGE_SIZE};
 
-    use super::{Job, Reply, Worker};
+    use super::{Job, Reply, TailMode, Worker};
     use crate::source::fake::FakeLog;
     use crate::timeline::Fetch;
 
@@ -835,6 +950,81 @@ mod tests {
         log.grow(1);
         std::thread::sleep(Duration::from_millis(700));
         assert!(worker.poll().is_none(), "a stopped tail does not poll");
+        worker.shutdown();
+    }
+
+    /// #664: scrolled away, the tail sends a count, not rows.
+    #[test]
+    fn a_counting_tail_sends_how_many_and_formats_no_row() {
+        let log = FakeLog::new(100);
+        let (worker, wakes) = start(&log);
+        worker.send(Job::TailMode(TailMode::Count));
+        worker.send(Job::WatchTail {
+            generation: 3,
+            filter: Filter::default(),
+            cursor: Some(100),
+        });
+        log.grow(5);
+        match next(&worker) {
+            Reply::TailCount {
+                generation: 3,
+                count: 5,
+                first: 101,
+                newest: 105,
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        // Within a second, more rows are only added up.
+        log.grow(2);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(worker.poll().is_none(), "at most one count a second");
+        match next(&worker) {
+            Reply::TailCount {
+                count: 2,
+                first: 106,
+                newest: 107,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        worker.shutdown();
+    }
+
+    /// #664: while another tab is shown nobody is woken; the count goes out
+    /// when rows are wanted again, before the rows that come after it.
+    #[test]
+    fn a_hidden_tail_wakes_nobody_and_tells_the_count_later() {
+        let log = FakeLog::new(100);
+        let (worker, wakes) = start(&log);
+        worker.send(Job::TailMode(TailMode::Hidden));
+        worker.send(Job::WatchTail {
+            generation: 3,
+            filter: Filter::default(),
+            cursor: Some(100),
+        });
+        log.grow(5);
+        std::thread::sleep(Duration::from_millis(800));
+        log.grow(3);
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(worker.poll().is_none());
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            0,
+            "no repaint for a hidden tab"
+        );
+        worker.send(Job::TailMode(TailMode::Rows));
+        match next(&worker) {
+            Reply::TailCount {
+                count: 8,
+                first: 101,
+                newest: 108,
+                ..
+            } => {}
+            other => panic!("{other:?}"),
+        }
+        log.grow(1);
+        assert_eq!(ids(next(&worker)), vec![109]);
         worker.shutdown();
     }
 

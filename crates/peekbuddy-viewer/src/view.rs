@@ -44,7 +44,7 @@ use crate::rows::{GridRow, OffsetFn, RowClass};
 use crate::selection::{Selection, Step};
 use crate::source::PageSource;
 use crate::timeline::{Extent, Fetch, Tail, Timeline};
-use crate::worker::{Job, Reply, Worker};
+use crate::worker::{Job, Reply, TailMode, Worker};
 
 /// Height of a row in points. Fixed, so the scroll maths is O(1).
 pub const ROW_HEIGHT: f32 = 22.0;
@@ -317,6 +317,10 @@ pub struct LogView {
     cancel: CancelFlag,
     timeline: Timeline<GridRow>,
     follow: Follow,
+    /// The Log tab is shown (#664).
+    shown: bool,
+    /// What the worker was last told the tail is for.
+    tail_mode: TailMode,
     selection: Selection,
     columns: Vec<Col>,
     phase: Phase,
@@ -479,6 +483,8 @@ impl LogView {
             cancel: CancelFlag::new(),
             timeline: Timeline::new(None, true, true),
             follow: Follow::default(),
+            shown: true,
+            tail_mode: TailMode::default(),
             selection: Selection::default(),
             columns: columns_from(columns),
             phase: Phase::Loading,
@@ -906,6 +912,18 @@ impl LogView {
         while let Some(reply) = self.worker.poll() {
             self.take(reply);
         }
+        // Rows only for a shown view at the newest rows (#664).
+        let mode = if !self.shown {
+            TailMode::Hidden
+        } else if self.follow.is_following() {
+            TailMode::Rows
+        } else {
+            TailMode::Count
+        };
+        if mode != self.tail_mode {
+            self.tail_mode = mode;
+            self.worker.send(Job::TailMode(mode));
+        }
         if self.debounce.due(Instant::now()) {
             self.apply_spec();
         } else if self.spec.span == Span::Today {
@@ -983,12 +1001,28 @@ impl LogView {
                 Tail::Hole => self.watching = false,
                 Tail::Nothing => {}
             },
+            Reply::TailCount {
+                generation,
+                count,
+                first,
+                newest,
+            } if generation == self.generation => {
+                match self.timeline.ingest_count(count, first, newest) {
+                    // Counted while another tab was shown: a view that
+                    // follows goes to the newest rows (#664).
+                    Tail::Counted(_) if self.follow.is_following() => self.resume(),
+                    Tail::Counted(count) => self.follow.arrived(count),
+                    Tail::Hole => self.watching = false,
+                    Tail::Merged(_) | Tail::Nothing => {}
+                }
+            }
             // Replies of an older generation.
             Reply::Extent { .. }
             | Reply::Page { .. }
             | Reply::Hidden { .. }
             | Reply::Progress { .. }
-            | Reply::Tail { .. } => {}
+            | Reply::Tail { .. }
+            | Reply::TailCount { .. } => {}
         }
         if !self.watching && self.first_page {
             self.watch_tail();
@@ -1860,6 +1894,12 @@ impl LogView {
         if clicked {
             self.resume();
         }
+    }
+
+    /// Whether the Log tab is shown. While it is not, the tail only counts
+    /// and wakes nobody (#664).
+    pub const fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
     }
 
     /// Back to the newest rows, following again.
