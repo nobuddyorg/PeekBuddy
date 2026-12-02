@@ -231,8 +231,6 @@ fn an_idle_viewer_on_a_long_log_uses_almost_no_cpu() {
     assert!(status.success(), "{status:?} {report}");
     let report = parse(&report);
     let cpu = report["idle_cpu_ms"].as_u64().unwrap();
-    // The number goes into the test log, for the trend.
-    eprintln!("viewer.idle_cpu: {cpu} ms");
     // 10 s of a busy core would be 10 000 ms.
     assert!(cpu <= 1_000, "{cpu} ms of CPU in 10 s idle: {report}");
 }
