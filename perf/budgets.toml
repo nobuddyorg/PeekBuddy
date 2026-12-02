@@ -503,6 +503,21 @@ how = "counting global allocator (#23)"
 arch = ["x86_64", "aarch64"]
 
 [[budget]]
+id = "alloc.viewer_compact_per_frame"
+metric = "heap allocations per viewer frame while scrolling the compact view over bursts"
+unit = "count"
+bound = "max"
+limit = 15000
+class = "deterministic"
+gate = "pr-strict"
+scenario = "alloc"
+status = "provisional"
+source = "#655; first measurement 14,059 per frame on Windows (the same before #655): every page that moves the held rows makes the folds again, about one allocation per held row. #659 is to bring it down to the raw view's"
+workload = "10M-row log in bursts of 500 changes to one file, compact view, scripted wheel, UI pass only, test binary alloc_viewer"
+how = "counting global allocator (#23)"
+arch = ["x86_64", "aarch64"]
+
+[[budget]]
 id = "alloc.viewer_per_frame"
 metric = "heap allocations per viewer frame while scrolling"
 unit = "count"
@@ -990,6 +1005,20 @@ scenario = "bench-ab"
 status = "calibrated"
 source = "#347, F9"
 workload = "criterion bench viewer/scroll_frame_p95: 10M-row fake log, three wheel lines per frame, UI pass only"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.viewer.compact_scroll_frame_p95"
+metric = "95th percentile of the frame time of the compact log grid under a scripted scroll"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#655"
+workload = "criterion bench viewer/compact_scroll_frame_p95: 10M-row fake log in bursts of 500 changes to one file, compact view, three wheel lines per frame, UI pass only"
 how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 
