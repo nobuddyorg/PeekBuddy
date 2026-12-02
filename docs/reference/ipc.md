@@ -53,8 +53,12 @@ stream cannot be resynchronised.
 | 9 | `Resync` | engine to viewer | `u64 from_id`: live-tail frames were dropped, re-query from this row |
 | 10 | `Command` | viewer to engine | `u8 kind` then fields: 0 pause all, 1 resume all, 2 set watch paused (string id, `u8`), 3 add watch (string path), 4 remove watch (string id), 5 apply settings (string TOML), 6 mark now (string name), 7 rename marker (`u64` event id, string name) |
 | 11 | `CommandResult` | engine to viewer | `u8 ok`, string message |
+| 12 | `ListWatches` | viewer to engine | none |
+| 13 | `WatchList` | engine to viewer | `u32 count`, then per watch: string id, string path, `u8 recursive`, `u8 state` (index into the F19 states, `WatchState::ALL`), `u8 armed`, `u64 missed_while_paused` |
 
-Types 12 and up are reserved: the live tail (committed rows, at most 30
+Types 7 to 9 are defined and encoded, but the engine does not send them: the
+viewer reads counters and states from the store and from `WatchList`.
+Types 14 and up are reserved: the live tail (committed rows, at most 30
 batches/s and 2000 rows per batch, #52 and #65) and the segment retirement
 handshake (#54). Until the engine pushes the tail, the viewer follows the log
 by itself with keyset polls of the segments (see [the viewer](viewer.md)), and
@@ -64,8 +68,9 @@ A viewer starts with `Hello`. The engine answers `Hello` when the versions
 match and `VersionMismatch` otherwise (an old engine still running after an
 update): the viewer then asks the user to restart PeekBuddy.
 
-What works today: `Hello`, `ShowViewer`, `Shutdown`, `Selftest`,
-`EngineStopping`, and `Command::ApplySettings`, which validates the text with
+The engine answers `Hello`, `ShowViewer`, `Shutdown`, `Selftest`,
+`ListWatches` and every `Command`, and sends `EngineStopping`.
+`Command::ApplySettings` validates the text with
 the settings validator, writes it atomically when it is valid and returns the
 problems (with line and column) when it is not; the result also says what
 autostart looks like after the save. The text replaces everything except the
@@ -95,8 +100,7 @@ running engine cannot take (its folder cannot be opened) reports
 `armed: false` and the state `Arming` until the viewer restarts the engine
 (`Shutdown`, then a new start).
 The file is written with the settings serializer, so comments in it are not
-kept. Counters, watch state and resync are defined and encoded but not sent
-yet: they need the writer (#52).
+kept.
 
 ## Back-pressure (design, applies when the live tail exists)
 

@@ -40,8 +40,8 @@ impl Notice {
                  folders watched. Consider watching the folders you care about instead.",
             ),
             Self::Network => String::from(
-                "This is a network folder: PeekBuddy uses a small change buffer (64 KiB) \
-                 and checks its health about once a minute.",
+                "This is a network folder. Network folders are not supported: PeekBuddy \
+                 cannot promise to see every change there.",
             ),
             Self::CoveredBy { id } => {
                 format!("This folder is already watched as part of the watch `{id}`.")

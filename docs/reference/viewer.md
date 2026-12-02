@@ -94,7 +94,10 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   holds, at most 12,800, so a group at the edge of that window can be folded
   only as far as the window sees it. The scrollbar keeps counting raw rows, so
   the total says "about". Folded rows have no height; the arrow keys skip
-  them. The toggle is not saved between runs.
+  them. The toggle is saved in `[viewer] compact`.
+- **Order and widths.** A click on the Time header flips between newest first
+  and oldest first (saved in `[viewer] oldest_first`). Dragging a column edge
+  resizes it; the widths are saved in `[viewer.column_widths]`.
 - **Keys.** Arrows, Page Up/Down, Home and End move the selection; Shift
   extends it; the view follows the cursor. The column chooser (Columns menu)
   is saved in `[view] columns`.
@@ -136,9 +139,6 @@ blocked) and **Cancel hash** stops it at the next block. A cloud placeholder
 so asking for a hash never downloads a file; the pane says so instead. The
 digest is shown in lowercase hex and **Copy hash** puts it on the clipboard;
 `Get-FileHash` prints the same digits in uppercase. Folders have no button.
-
-Not in this version: the compact view (derived groups, #41; the grid shows one
-row per stored record), ascending order, and saved column widths.
 
 ## Changes
 

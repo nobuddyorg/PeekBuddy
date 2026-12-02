@@ -44,9 +44,9 @@ carry the time the scan detected the difference, not the time the change
 happened, because that time is not known any more. The column tooltip says so.
 
 When the scan finishes, a closing row ends the gap and the watch is **Live**
-again. In the viewer, selecting a gap row offers **Show reconcile results**,
-which narrows the log to the reconcile rows between that gap and the end of
-its scan.
+again. In the viewer, the reconcile rows sit between the gap row and its
+closing row, and the **Source** column (and the details pane) says
+`RECONCILE`.
 
 The same scan runs when a lost folder comes back (**Restored**), when a
 drive returns after being locked or removed, and after the computer resumes
