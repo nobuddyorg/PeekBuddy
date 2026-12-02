@@ -91,7 +91,11 @@ consequences, one of them handled:
   whether each is still there (`DirSource::exists`, attributes only, a reparse
   point is not followed) and writes `ReconciledDeleted` for those that are
   gone. A path the comparison already reported as deleted can get a second
-  row; the derived view folds it. Cost: proportional to the live rows since
-  the last walk, once per gap, and nothing on the hot path. If retention has
+  row; the derived view folds it. The same pass reads the live deletes and
+  renames away, so a path the live stream already reported as gone gets no
+  row; a path seen a moment ago is not probed again; and at most 1,024 gone
+  paths wait in memory before their rows are written (#675). Cost:
+  proportional to the live rows since the last walk, once per gap, and
+  nothing on the hot path. If retention has
   already deleted the segments of that window, those paths are reported as
   before (never fewer rows than without it).

@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS root_path (
     path BLOB NOT NULL
 ) STRICT;";
 
+/// The tables and indexes [`DDL`] creates.
+const SCHEMA_OBJECTS: i64 = 4;
+
 /// Why the snapshot could not be opened.
 #[derive(Debug)]
 pub enum OpenError {
@@ -135,8 +138,21 @@ impl SnapshotDb {
         if version > VERSION {
             return Err(OpenError::TooNew(version));
         }
-        conn.execute_batch(DDL)?;
-        conn.execute_batch(&format!("PRAGMA user_version = {VERSION};"))?;
+        // Reopening a file that has the schema writes nothing and syncs
+        // nothing (#676). The objects are looked up, not inferred from the
+        // version: `root_path` came without a new version (#564).
+        let present: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN \
+             ('entry', 'entry_key', 'root_state', 'root_path')",
+            [],
+            |row| row.get(0),
+        )?;
+        if present < SCHEMA_OBJECTS {
+            conn.execute_batch(DDL)?;
+        }
+        if version != VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {VERSION};"))?;
+        }
         Ok(Self { conn })
     }
 

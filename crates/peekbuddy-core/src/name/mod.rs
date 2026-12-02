@@ -114,6 +114,18 @@ pub struct Lossy<'b> {
 /// [`max_utf8_len`] is always enough.
 #[must_use]
 pub fn to_lossy_utf8<'b>(name: WideStr<'_>, buf: &'b mut [u8]) -> Option<Lossy<'b>> {
+    // An ASCII name is its own UTF-8, a unit a byte (#673).
+    if name.0.iter().all(|&unit| unit < 0x80) {
+        let out = buf.get_mut(..name.0.len())?;
+        for (byte, &unit) in out.iter_mut().zip(name.0) {
+            *byte = u8::try_from(unit).unwrap_or(b'?');
+        }
+        let text = core::str::from_utf8(out).ok()?;
+        return Some(Lossy {
+            text,
+            is_exact: true,
+        });
+    }
     let mut len = 0;
     let mut is_exact = true;
     for r in char::decode_utf16(name.0.iter().copied()) {

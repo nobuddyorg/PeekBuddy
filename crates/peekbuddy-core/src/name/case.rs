@@ -21,6 +21,20 @@ pub enum CaseMode {
 /// The upper-case form of one UTF-16 unit.
 #[must_use]
 pub fn fold_upper(unit: u16) -> u16 {
+    // Most names are ASCII, where the table folds `a..=z` only: a tenth of
+    // the cost of the search below (#673).
+    if unit < 0x80 {
+        return if (u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
+            unit - 0x20
+        } else {
+            unit
+        };
+    }
+    fold_table(unit)
+}
+
+/// [`fold_upper`] through the table, for every unit.
+fn fold_table(unit: u16) -> u16 {
     // Last run whose start is <= unit.
     let idx = UPCASE.partition_point(|&(start, ..)| start <= unit);
     let Some(&(start, end, stride, delta)) = idx.checked_sub(1).and_then(|i| UPCASE.get(i)) else {
@@ -167,6 +181,14 @@ mod tests {
             let expect = folded(&a) == folded(&b);
             prop_assert_eq!(eq_ignore_case_ordinal(WideStr::new(&a), WideStr::new(&b), CaseMode::Insensitive), expect);
             prop_assert!(eq_ignore_case_ordinal(WideStr::new(&a), WideStr::new(&a), CaseMode::Insensitive));
+        }
+    }
+
+    /// #673: the ASCII path answers what the table answers.
+    #[test]
+    fn the_ascii_path_agrees_with_the_table() {
+        for unit in 0..0x80_u16 {
+            assert_eq!(fold_upper(unit), fold_table(unit), "{unit:#x}");
         }
     }
 }
