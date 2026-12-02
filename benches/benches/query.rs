@@ -16,6 +16,9 @@
 //! | `query/regex_post_filter_1m` | 1M | `bench.query.regex_post_filter_1m` |
 //! | `query/filtered_first_1m` | 1M | `bench.query.filtered_first_1m` (<= 100 ms) |
 //! | `query/changes_since_1m` | 1M | `bench.query.changes_since_1m` (<= 2 s) |
+//! | `query/page_keyset_default_10m` | 10M | `bench.query.page_keyset_default_10m` |
+//! | `query/page_newest_default_1m` | 1M | `bench.query.page_newest_default_1m` |
+//! | `query/filtered_first_default_1m` | 1M | `bench.query.filtered_first_default_1m` |
 
 use std::sync::Arc;
 
@@ -122,6 +125,12 @@ fn main() {
         group.bench_function("page_keyset_10m", |b| {
             b.iter(|| reader.page(&request, &cancel));
         });
+        // The same page in the viewer's default view, which hides cloud
+        // churn and so walks windows of ids (#654).
+        let default_view = page_request(at, Filter::default_view());
+        group.bench_function("page_keyset_default_10m", |b| {
+            b.iter(|| reader.page(&default_view, &cancel));
+        });
         // A word that one row in a thousand has: the first page of hits, found
         // through the trigram index and ordered by id without a sort.
         let fts = page_request(
@@ -149,6 +158,13 @@ fn main() {
     }
 
     if rows <= 2_000_000 {
+        // The newest page of the default view: what the viewer asks first
+        // and on every tail poll (#654).
+        let newest = page_request(None, Filter::default_view());
+        group.throughput(Throughput::Elements(200));
+        group.bench_function("page_newest_default_1m", |b| {
+            b.iter(|| reader.page(&newest, &cancel));
+        });
         let regex = FilterSet::compile(&[Rule::include(Pattern::Regex(String::from(
             r"file\d*50007-rareword\.dat$",
         )))]);
@@ -189,7 +205,30 @@ fn main() {
                 pattern: Some(Arc::new(glob)),
                 ..Filter::default()
             };
+            let glob_default = Filter {
+                hide: Filter::default_view().hide,
+                ..glob.clone()
+            };
             group.throughput(Throughput::Elements(1));
+            group.bench_function("filtered_first_default_1m", |b| {
+                b.iter(|| {
+                    let mut cursor = None;
+                    loop {
+                        let Ok(page) =
+                            reader.page(&page_request(cursor, glob_default.clone()), &cancel)
+                        else {
+                            return 0;
+                        };
+                        if !page.rows.is_empty() {
+                            return page.rows.len();
+                        }
+                        match page.resume {
+                            Some(next) => cursor = Some(next),
+                            None => return 0,
+                        }
+                    }
+                });
+            });
             group.bench_function("filtered_first_1m", |b| {
                 b.iter(|| {
                     let mut cursor = None;
