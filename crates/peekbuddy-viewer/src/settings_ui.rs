@@ -138,6 +138,57 @@ pub struct SettingsScreen {
     choices: Vec<PresetChoice>,
     diagnostics: Option<String>,
     collecting: bool,
+    /// The caps of the saved settings, to tell a lowered cap (#635).
+    saved_caps: Caps,
+    /// A save that lowers a cap, waiting for the user's yes: the edit and
+    /// one line per lowered cap.
+    confirm: Option<(SettingsEdit, Vec<String>)>,
+}
+
+/// The retention caps: days, megabytes, rows.
+type Caps = (Option<u32>, Option<u64>, Option<u64>);
+
+/// One line per cap that is newly set or lower than before, saying what goes
+/// (#635); empty when nothing would be deleted that was kept before.
+#[must_use]
+pub fn lowered_caps(before: Caps, after: Caps) -> Vec<String> {
+    /// The new cap when it keeps less than the old one did.
+    fn lower<T: PartialOrd + Copy>(before: Option<T>, after: Option<T>) -> Option<T> {
+        match (before, after) {
+            (None, Some(now)) => Some(now),
+            (Some(was), Some(now)) if now < was => Some(now),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(now) = lower(before.0, after.0) {
+        let was = before
+            .0
+            .map_or_else(|| String::from("no cap"), |v| format!("{v} days"));
+        out.push(format!(
+            "Days: {was} to {now} days. Segments whose newest change is older than {now} days \
+             are deleted."
+        ));
+    }
+    if let Some(now) = lower(before.1, after.1) {
+        let was = before
+            .1
+            .map_or_else(|| String::from("no cap"), |v| format!("{v} MB"));
+        out.push(format!(
+            "Size: {was} to {now} MB. The oldest segments are deleted until the log is below \
+             {now} MB."
+        ));
+    }
+    if let Some(now) = lower(before.2, after.2) {
+        let was = before
+            .2
+            .map_or_else(|| String::from("no cap"), |v| format!("{v} rows"));
+        out.push(format!(
+            "Rows: {was} to {now} rows. The oldest segments are deleted until at most {now} rows \
+             are left."
+        ));
+    }
+    out
 }
 
 /// Bytes as megabytes with one decimal, for the disk usage line.
@@ -196,6 +247,12 @@ impl SettingsScreen {
             presets: settings.filters.presets.iter().cloned().collect(),
             rules: settings.rules.iter().map(RuleForm::from_rule).collect(),
         };
+        self.saved_caps = (
+            settings.store.max_age_days,
+            settings.store.max_total_mb,
+            settings.store.max_rows,
+        );
+        self.confirm = None;
         self.errors.clear();
         self.local.clear();
         self.local_rule.clear();
@@ -331,7 +388,17 @@ impl SettingsScreen {
                 self.general(ui);
                 if ui.button("Save").clicked() {
                     if let Some(edit) = self.edit() {
-                        actions.push(SettingsAction::Apply(edit));
+                        // A cap that deletes history is asked about first
+                        // (#635); raising or clearing one is not.
+                        let lines = lowered_caps(
+                            self.saved_caps,
+                            (edit.max_age_days, edit.max_total_mb, edit.max_rows),
+                        );
+                        if lines.is_empty() {
+                            actions.push(SettingsAction::Apply(edit));
+                        } else {
+                            self.confirm = Some((edit, lines));
+                        }
                     } else {
                         self.status = Some((false, String::from("Nothing was changed.")));
                     }
@@ -342,7 +409,52 @@ impl SettingsScreen {
                 self.about_section(ui, &mut actions);
             });
         self.preview(ui);
+        self.confirm_caps(ui, &mut actions);
         actions
+    }
+
+    /// The question before a save that deletes history (#635): what each
+    /// lowered cap deletes and how much the log uses now. Cancel keeps the
+    /// form as it is.
+    fn confirm_caps(&mut self, ui: &egui::Ui, actions: &mut Vec<SettingsAction>) {
+        let Some((edit, lines)) = &self.confirm else {
+            return;
+        };
+        let mut answer = None;
+        egui::Window::new("Delete history?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(460.0);
+                ui.label("Saving deletes history that is kept now:");
+                for line in lines {
+                    ui.label(format!("- {line}"));
+                }
+                if let Some(bytes) = self.usage {
+                    ui.label(format!("The log uses {} on disk now.", megabytes(bytes)));
+                }
+                ui.label("Deleted history cannot be brought back.");
+                ui.horizontal(|ui| {
+                    if ui.button("Delete and save").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            answer = answer.or(Some(false));
+        }
+        match answer {
+            Some(true) => {
+                actions.push(SettingsAction::Apply(edit.clone()));
+                self.confirm = None;
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
     }
 
     fn retention(&mut self, ui: &mut egui::Ui) {
@@ -382,8 +494,8 @@ impl SettingsScreen {
             ui.colored_label(ui.visuals().warn_fg_color, NO_CAP);
         }
         ui.label(
-            "Lowering a cap deletes the oldest segments above it at the next retention pass. \
-             Deleted history cannot be brought back.",
+            "Lowering a cap deletes the oldest segments above it at the next retention pass; \
+             Save asks first. Deleted history cannot be brought back.",
         );
     }
 
@@ -621,4 +733,5 @@ enum Field {
 }
 
 #[cfg(test)]
+#[expect(clippy::panic, reason = "a test panics on an unexpected action")]
 mod tests;
