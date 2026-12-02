@@ -363,6 +363,9 @@ pub struct LogView {
     reloading: bool,
     /// How many rows the view hides, when counted.
     hidden: Option<u64>,
+    /// The hidden count is to be asked for once the first page is on its
+    /// way: it reads the whole log and must not go first (#658).
+    hidden_due: bool,
     /// The advanced row of the bar is open.
     more: bool,
     /// The text form being edited, and what is wrong with it.
@@ -498,6 +501,7 @@ impl LogView {
             roots,
             reloading: false,
             hidden: None,
+            hidden_due: false,
             more: false,
             text_error: None,
             range_from: String::new(),
@@ -606,6 +610,7 @@ impl LogView {
         self.watching = false;
         self.scanned = 0;
         self.hidden = None;
+        self.hidden_due = false;
         self.selection.clear();
         self.follow = Follow::default();
         self.reloading = true;
@@ -856,6 +861,12 @@ impl LogView {
         self.widths = Widths::new(saved);
     }
 
+    /// The watch roots the Watch filter offers: the engine's list, which
+    /// changes when a folder is added or removed (#643).
+    pub fn set_roots(&mut self, roots: Vec<String>) {
+        self.roots = roots;
+    }
+
     /// Whether the details pane is open.
     #[must_use]
     pub const fn details_open(&self) -> bool {
@@ -904,6 +915,14 @@ impl LogView {
             for fetch in self.timeline.plan(&self.visible) {
                 self.send_page(fetch);
             }
+        }
+        if self.hidden_due {
+            self.hidden_due = false;
+            self.worker.send(Job::Hidden {
+                generation: self.generation,
+                filter: self.filter.clone(),
+                cancel: self.cancel.clone(),
+            });
         }
     }
 
@@ -1008,11 +1027,8 @@ impl LogView {
             self.timeline.empty_log();
             self.first_page = true;
         } else if self.filter.hide != Flags::NONE {
-            self.worker.send(Job::Hidden {
-                generation: self.generation,
-                filter: self.filter.clone(),
-                cancel: self.cancel.clone(),
-            });
+            // Sent by `logic` after the first page.
+            self.hidden_due = true;
         }
         self.watch_tail();
     }

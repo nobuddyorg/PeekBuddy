@@ -6,7 +6,7 @@ pub mod etw;
 mod clock;
 
 #[cfg(windows)]
-pub use clock::since_process_create_us;
+pub use clock::{process_cpu_us, since_process_create_us};
 
 use peekbuddy_core::perf::{Milestone, MilestoneTable, Role};
 

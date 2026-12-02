@@ -80,7 +80,7 @@ rect 16.0,101.0 55.8x20.0 fill #90d1ff
 text 24.0,103.5 39.8x15.0 #00537d "Details"
 rect 16.0,124.0 66.4x20.0 fill #e6e6e6
 text 24.0,126.5 50.4x15.0 #3c3c3c "Columns"
-text 16.0,124.0 232.9x20.0 #505050 "about 20 events, 1 selected"
+text 16.0,124.0 195.8x20.0 #505050 "20 events, 1 selected"
 rect 802.0,147.0 282.0x332.0 fill #f8f8f8
 rect 810.0,149.0 257.1x431.0
 text 810.0,151.5 10.8x15.0 #000000 "Id"

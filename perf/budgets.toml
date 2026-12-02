@@ -275,6 +275,21 @@ how = "crates/peekbuddy/tests/store.rs (test-panic build), wall clock of the sen
 arch = ["x86_64", "aarch64"]
 
 [[budget]]
+id = "viewer.idle_cpu"
+metric = "CPU time of the viewer left alone for 10 s on a log of more than a page of rows"
+unit = "ms"
+bound = "max"
+limit = 1000
+class = "timing"
+gate = "nightly-trend"
+scenario = "test"
+status = "calibrated"
+source = "#653: the tail worker polled without a pause, a full core (about 10 000 ms in 10 s) until the next event"
+workload = "1000 synthetic events, no engine, --viewer-probe 10"
+how = "crates/peekbuddy/tests/viewer.rs (test-panic build), GetProcessTimes over the probe's idle window (idle_cpu_ms)"
+arch = ["x86_64", "aarch64"]
+
+[[budget]]
 id = "viewer.frame.p95"
 metric = "frame time while scrolling, 95th percentile"
 unit = "ms"
@@ -849,6 +864,48 @@ status = "calibrated"
 source = "#267, #55"
 workload = "1M-row store, glob filter that one row in a thousand matches"
 how = "criterion bench query/filtered_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.regex_post_filter_1m_pages"
+metric = "the whole log through a regex post-filter over one open Pages"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#663"
+workload = "1M-row store, a regex that ten rows match"
+how = "criterion bench query/regex_post_filter_1m_pages in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.hidden_count_1m"
+metric = "the hidden-row count of the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#658"
+workload = "1M-row store, default view"
+how = "criterion bench query/hidden_count_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.hidden_count_10m"
+metric = "the hidden-row count of the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#658"
+workload = "10M-row store, default view"
+how = "criterion bench query/hidden_count_10m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
 arch = ["x86_64"]
 
 [[budget]]

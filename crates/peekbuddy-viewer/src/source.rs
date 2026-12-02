@@ -7,11 +7,48 @@
 //! "no query runs on the UI thread" rule is checked.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use peekbuddy_core::query::{CancelFlag, Filter, Page, PageRequest};
-use peekbuddy_store::read::Reader;
+pub use peekbuddy_store::read::HiddenCount;
+use peekbuddy_store::read::{Pages, Reader};
 
 use crate::timeline::Extent;
+
+/// Asked by a count that can stop: `true` stops it (#658).
+pub type Stop = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The pages of one job, read over connections that are held for the job
+/// and closed when it is dropped (#663, ADR 0020: nothing is held between
+/// jobs).
+pub trait PageSession {
+    /// Answers one request, as [`PageSource::page`].
+    ///
+    /// # Errors
+    ///
+    /// The reason, in words for the status line.
+    fn page(&mut self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String>;
+}
+
+/// A session that asks the source once per page.
+struct EachAlone<'s, S: ?Sized>(&'s S);
+
+impl<S: PageSource + ?Sized> PageSession for EachAlone<'_, S> {
+    fn page(&mut self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String> {
+        self.0.page(request, cancel)
+    }
+}
+
+/// The store's session: one [`Pages`] for the whole job.
+struct StoreSession<'r>(Pages<'r>);
+
+impl PageSession for StoreSession<'_> {
+    fn page(&mut self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String> {
+        self.0
+            .page(request, cancel)
+            .map_err(|error| error.to_string())
+    }
+}
 
 /// What the worker reads.
 pub trait PageSource: Send + Sync + 'static {
@@ -22,6 +59,15 @@ pub trait PageSource: Send + Sync + 'static {
     /// The reason, in words for the status line.
     fn page(&self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String>;
 
+    /// A session for the pages of one job. The default asks [`page`] for
+    /// each; the store keeps its catalog and segment open until the session
+    /// is dropped, instead of opening them for every step of a scan (#663).
+    ///
+    /// [`page`]: PageSource::page
+    fn session(&self) -> Box<dyn PageSession + '_> {
+        Box::new(EachAlone(self))
+    }
+
     /// The newest and the oldest event id (never by counting rows): sealed
     /// segments from the catalog, the open one from its file. `None` for a
     /// log that has no row.
@@ -31,13 +77,30 @@ pub trait PageSource: Send + Sync + 'static {
     /// The reason, in words.
     fn extent(&self) -> Result<Option<Extent>, String>;
 
-    /// How many rows the filter hides (`filter.hide`) that pass the rest of
-    /// it. `None` when cancelled.
+    /// The newest event id, for the live tail of a filtered view (#656).
     ///
     /// # Errors
     ///
     /// The reason, in words.
-    fn hidden(&self, filter: &Filter, cancel: &CancelFlag) -> Result<Option<u64>, String>;
+    fn newest_id(&self) -> Result<Option<i64>, String> {
+        self.extent()
+            .map(|extent| extent.map(|extent| extent.newest))
+    }
+
+    /// Counts the rows the filter hides (`filter.hide`) that pass the rest
+    /// of it, going on from `progress`. Returns `false` when `stop` said so
+    /// before the count was complete: the next call goes on from there
+    /// (#658).
+    ///
+    /// # Errors
+    ///
+    /// The reason, in words.
+    fn hidden(
+        &self,
+        filter: &Filter,
+        progress: &mut HiddenCount,
+        stop: Stop,
+    ) -> Result<bool, String>;
 }
 
 /// The segments of a data directory.
@@ -77,6 +140,14 @@ impl PageSource for StoreSource {
             .map_err(|error| error.to_string())
     }
 
+    fn session(&self) -> Box<dyn PageSession + '_> {
+        if self.exists() {
+            Box::new(StoreSession(self.reader.pages()))
+        } else {
+            Box::new(EachAlone(self))
+        }
+    }
+
     fn extent(&self) -> Result<Option<Extent>, String> {
         if !self.exists() {
             return Ok(None);
@@ -85,12 +156,17 @@ impl PageSource for StoreSource {
         Ok(extent.map(|(oldest, newest)| Extent { newest, oldest }))
     }
 
-    fn hidden(&self, filter: &Filter, cancel: &CancelFlag) -> Result<Option<u64>, String> {
+    fn hidden(
+        &self,
+        filter: &Filter,
+        progress: &mut HiddenCount,
+        stop: Stop,
+    ) -> Result<bool, String> {
         if !self.exists() {
-            return Ok(Some(0));
+            return Ok(true);
         }
         self.reader
-            .hidden(filter, cancel)
+            .hidden_until(filter, progress, move || stop())
             .map_err(|error| error.to_string())
     }
 }
@@ -105,11 +181,12 @@ pub mod fake {
 
     use std::sync::{Arc, Mutex, PoisonError};
     use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
 
     use peekbuddy_core::event::{Kind, Source};
     use peekbuddy_core::query::{CancelFlag, Direction, Filter, Page, PageRequest, Row};
 
-    use super::PageSource;
+    use super::{HiddenCount, PageSource, Stop};
     use crate::timeline::Extent;
 
     /// A log with the ids `first..=last`.
@@ -130,6 +207,16 @@ pub mod fake {
         calls: usize,
         extents: usize,
         hidden: u64,
+        /// How long a count takes, asking its stop every millisecond.
+        hidden_takes: Duration,
+        /// `page` and `hidden`, in the order they were asked.
+        order: Vec<&'static str>,
+        /// Which ids pass the filter; every id when unset.
+        matching: Option<fn(i64) -> bool>,
+        /// The ids each page call walked.
+        scans: Vec<u64>,
+        /// How long each page call takes.
+        page_takes: Duration,
         /// Rows per file: `1` gives every row its own path.
         burst: i64,
         /// Changes every row after it was made (names, attributes).
@@ -149,6 +236,11 @@ pub mod fake {
                     calls: 0,
                     extents: 0,
                     hidden: 0,
+                    hidden_takes: Duration::ZERO,
+                    order: Vec::new(),
+                    matching: None,
+                    scans: Vec::new(),
+                    page_takes: Duration::ZERO,
                     burst: 1,
                     shape: None,
                 }),
@@ -184,6 +276,32 @@ pub mod fake {
         /// What the log says the filter hides.
         pub fn set_hidden(&self, hidden: u64) {
             self.with(|s| s.hidden = hidden);
+        }
+
+        /// Makes every count take `takes`, like a count over a large log.
+        pub fn slow_hidden(&self, takes: Duration) {
+            self.with(|s| s.hidden_takes = takes);
+        }
+
+        /// `"page"` and `"hidden"`, in the order they were asked.
+        pub fn order(&self) -> Vec<&'static str> {
+            self.with(|s| s.order.clone())
+        }
+
+        /// Lets only the ids `keep` accepts pass, whatever the filter: a
+        /// filter that matches rarely or never.
+        pub fn match_only(&self, keep: fn(i64) -> bool) {
+            self.with(|s| s.matching = Some(keep));
+        }
+
+        /// The ids each page call walked, in call order.
+        pub fn scans(&self) -> Vec<u64> {
+            self.with(|s| s.scans.clone())
+        }
+
+        /// Makes every page call take `takes`, like a slow scan step.
+        pub fn slow_pages(&self, takes: Duration) {
+            self.with(|s| s.page_takes = takes);
         }
 
         /// The threads that asked for pages.
@@ -240,9 +358,14 @@ pub mod fake {
 
     impl PageSource for FakeLog {
         fn page(&self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String> {
+            let takes = self.with(|s| s.page_takes);
+            if !takes.is_zero() {
+                std::thread::sleep(takes);
+            }
             self.with(|s| {
                 s.threads.push(std::thread::current().id());
                 s.calls += 1;
+                s.order.push("page");
                 if cancel.is_cancelled() {
                     return Ok(Page {
                         generation: request.generation,
@@ -250,15 +373,22 @@ pub mod fake {
                         ..Page::default()
                     });
                 }
-                let limit = request.limit.min(s.step.unwrap_or(usize::MAX));
+                // A step ends after `step` ids, matching or not, like a
+                // scan at its time budget.
+                let step = s.step.unwrap_or(usize::MAX);
+                let keep = s.matching.unwrap_or(|_| true);
                 let mut rows = Vec::new();
+                let mut walked = 0_usize;
                 let mut resume = None;
                 let more;
                 match request.direction {
                     Direction::Older => {
                         let mut id = request.cursor.map_or(s.last, |c| (c - 1).min(s.last));
-                        while id >= s.first && rows.len() < limit {
-                            rows.push(Self::made(s, id));
+                        while id >= s.first && rows.len() < request.limit && walked < step {
+                            if keep(id) {
+                                rows.push(Self::made(s, id));
+                            }
+                            walked += 1;
                             id -= 1;
                         }
                         more = id >= s.first;
@@ -268,8 +398,11 @@ pub mod fake {
                     }
                     Direction::Newer => {
                         let mut id = request.cursor.map_or(s.first, |c| c + 1).max(s.first);
-                        while id <= s.last && rows.len() < limit {
-                            rows.push(Self::made(s, id));
+                        while id <= s.last && rows.len() < request.limit && walked < step {
+                            if keep(id) {
+                                rows.push(Self::made(s, id));
+                            }
+                            walked += 1;
                             id += 1;
                         }
                         more = id <= s.last;
@@ -279,15 +412,22 @@ pub mod fake {
                         rows.reverse();
                     }
                 }
+                let scanned = u64::try_from(walked).unwrap_or(0);
+                s.scans.push(scanned);
                 Ok(Page {
                     generation: request.generation,
-                    scanned: u64::try_from(rows.len()).unwrap_or(0),
+                    scanned,
                     rows,
                     more,
                     resume,
                     ..Page::default()
                 })
             })
+        }
+
+        fn newest_id(&self) -> Result<Option<i64>, String> {
+            // Not counted in `extents`: the tests count the view's reads.
+            self.with(|s| Ok((s.last >= s.first).then_some(s.last)))
         }
 
         fn extent(&self) -> Result<Option<Extent>, String> {
@@ -300,8 +440,28 @@ pub mod fake {
             })
         }
 
-        fn hidden(&self, _: &Filter, _: &CancelFlag) -> Result<Option<u64>, String> {
-            self.with(|s| Ok(Some(s.hidden)))
+        fn hidden(
+            &self,
+            _: &Filter,
+            progress: &mut HiddenCount,
+            stop: Stop,
+        ) -> Result<bool, String> {
+            let (hidden, takes) = self.with(|s| {
+                s.order.push("hidden");
+                (s.hidden, s.hidden_takes)
+            });
+            let until = Instant::now() + takes;
+            loop {
+                if stop() {
+                    return Ok(false);
+                }
+                if Instant::now() >= until {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            progress.add("fake", hidden);
+            Ok(true)
         }
     }
 }
@@ -331,12 +491,26 @@ mod tests {
             .unwrap();
         assert!(page.rows.is_empty() && !page.more);
         assert_eq!(page.generation, 4);
-        assert_eq!(
+        let mut progress = super::HiddenCount::default();
+        assert!(
             source
-                .hidden(&Filter::default_view(), &CancelFlag::new())
-                .unwrap(),
-            Some(0)
+                .hidden(
+                    &Filter::default_view(),
+                    &mut progress,
+                    std::sync::Arc::new(|| false)
+                )
+                .unwrap()
         );
+        assert_eq!(progress.total(), 0);
+        let mut session = source.session();
+        let page = session
+            .page(
+                &PageRequest::newest(5, Filter::default()),
+                &CancelFlag::new(),
+            )
+            .unwrap();
+        assert_eq!(page.rows, []);
+        drop(session);
         // Reading did not create anything.
         assert!(!dir.exists());
     }

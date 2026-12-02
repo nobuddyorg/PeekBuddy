@@ -391,6 +391,14 @@ fn every_control_of_the_rule_editor_has_a_name() {
     crate::a11y::assert_every_control_is_named(&harness);
 }
 
+/// #644: the wrapped labels read as one sentence, without a run of spaces.
+#[test]
+fn the_notification_labels_have_no_runs_of_spaces() {
+    let harness = harness(&Settings::default());
+    harness.get_by_label_contains("Windows needs to show toasts");
+    harness.get_by_label_contains("for example three deleted files");
+}
+
 /// #615: an install without any cap is told so; one cap is enough to drop
 /// the note.
 #[test]

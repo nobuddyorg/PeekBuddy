@@ -553,10 +553,14 @@ impl SettingsScreen {
             "Show notifications as Windows toasts (otherwise a tray balloon)",
         );
         ui.label(
-            "This adds a PeekBuddy shortcut to your Start menu, which Windows needs to show              toasts for a program that is not installed. Switching it off removes the              shortcut. It takes effect the next time PeekBuddy's engine starts.",
+            "This adds a PeekBuddy shortcut to your Start menu, which Windows needs to show \
+             toasts for a program that is not installed. Switching it off removes the \
+             shortcut. It takes effect the next time PeekBuddy's engine starts.",
         );
         ui.label(
-            "A rule tells you when a pattern shows up in the changes, for example three              deleted files in a folder within ten seconds. It shows a notification on this              PC and can start a program you choose. Nothing is sent anywhere.",
+            "A rule tells you when a pattern shows up in the changes, for example three \
+             deleted files in a folder within ten seconds. It shows a notification on this \
+             PC and can start a program you choose. Nothing is sent anywhere.",
         );
         let mut remove = None;
         for index in 0..self.form.rules.len() {

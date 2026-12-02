@@ -14,7 +14,7 @@ use peekbuddy_core::query::{
     CancelFlag, Direction, Filter, PAGE_SIZE, Page, PageRequest, TimeRange,
 };
 use peekbuddy_store::batch::Batch;
-use peekbuddy_store::read::{Reader, explain, explain_segment_ids, explain_selective};
+use peekbuddy_store::read::{HiddenCount, Reader, explain, explain_segment_ids, explain_selective};
 use peekbuddy_store::retention::{Caps, NoViewer};
 use peekbuddy_store::segment::{DayFn, DayKey, Rotation};
 use peekbuddy_store::writer::{RootInfo, SegmentsConfig, VolInfo, Writer};
@@ -334,6 +334,31 @@ fn cloud_churn_is_hidden_in_the_default_view_and_counted() {
     let stop = CancelFlag::default();
     stop.cancel();
     assert_eq!(reader.hidden(&Filter::default_view(), &stop).unwrap(), None);
+    // #658: a count that stops goes on where it stopped, and a segment
+    // counted before is not counted twice.
+    let mut progress = HiddenCount::default();
+    assert!(
+        !reader
+            .hidden_until(&Filter::default_view(), &mut progress, || true)
+            .unwrap()
+    );
+    assert_eq!(progress.total(), 0);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&asked);
+    let after_one = move || calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1;
+    assert!(
+        !reader
+            .hidden_until(&Filter::default_view(), &mut progress, after_one)
+            .unwrap()
+    );
+    let partial = progress.total();
+    assert!(partial <= 8, "{partial}");
+    assert!(
+        reader
+            .hidden_until(&Filter::default_view(), &mut progress, || false)
+            .unwrap()
+    );
+    assert_eq!(progress.total(), 8);
 }
 
 #[test]

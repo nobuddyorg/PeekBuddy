@@ -146,6 +146,15 @@ fn log(dir: &Path) -> Writer {
 type State = (ChangesPanel, Vec<ChangesAction>);
 
 fn harness(dir: &Path) -> Harness<'static, State> {
+    Harness::new_ui_state(
+        |ui, (panel, taken): &mut State| {
+            taken.extend(panel.show(ui));
+        },
+        (panel(dir), Vec::new()),
+    )
+}
+
+fn panel(dir: &Path) -> ChangesPanel {
     let mut panel = ChangesPanel::new(
         dir.to_path_buf(),
         Arc::new(|| {}),
@@ -160,12 +169,7 @@ fn harness(dir: &Path) -> Harness<'static, State> {
         ),
     );
     panel.set_max_age_days(Some(30));
-    Harness::new_ui_state(
-        |ui, (panel, taken): &mut State| {
-            taken.extend(panel.show(ui));
-        },
-        (panel, Vec::new()),
-    )
+    panel
 }
 
 fn wait_for(harness: &mut Harness<'static, State>, what: &str, done: impl Fn(&mut State) -> bool) {
@@ -213,6 +217,8 @@ fn since_says_what_it_is_measured_from() {
     );
     assert_eq!(Since::Minutes(60).describe(), "in the last hour");
     assert_eq!(Since::Minutes(15).describe(), "in the last 15 minutes");
+    // #644: the 24-hour button says hours, not 1440 minutes.
+    assert_eq!(Since::Minutes(1_440).describe(), "in the last 24 hours");
 }
 
 #[test]
@@ -435,4 +441,49 @@ fn a_newer_request_replaces_an_older_one_whatever_order_they_finish_in() {
         harness.state().0.result().map(|(s, _)| s),
         Some(Since::Minutes(1_440))
     );
+}
+
+/// #642: a long rename line is cut, and its raw-events link stays on screen.
+#[test]
+fn a_long_rename_keeps_its_link_on_screen() {
+    let dir = Dir::new("long-rename");
+    let mut writer = writer(dir.path());
+    let deep = "deep-folder-name".repeat(8);
+    let from = format!("{deep}-old-report.docx");
+    let to = format!("{deep}-new-report.docx");
+    writer
+        .write(&[batch(&[(200, Kind::Marker, "m", 0)])], &[])
+        .unwrap();
+    writer
+        .write(
+            &[batch(&[
+                (340, Kind::RenamedFrom, from.as_str(), 4),
+                (341, Kind::RenamedTo, to.as_str(), 4),
+            ])],
+            &[],
+        )
+        .unwrap();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(640.0, 400.0))
+        .build_ui_state(
+            |ui, (panel, taken): &mut State| {
+                taken.extend(panel.show(ui));
+            },
+            (panel(dir.path()), Vec::new()),
+        );
+    harness.run();
+    wait_for(&mut harness, "the marker list", |(panel, _)| {
+        !panel.lock().markers.is_empty()
+    });
+    harness.get_by_label("What changed since marker m").click();
+    harness.run_steps(3);
+    wait_for(&mut harness, "the result", |(panel, _)| {
+        panel.result().is_some()
+    });
+    let link = format!(r"Show the 2 raw rows of C:\Watched\{to}");
+    let rect = harness.get_by_label(link.as_str()).rect();
+    assert!(rect.max.x <= 640.0, "{rect:?}");
+    let shown = format!(r"C:\Watched\{from}  ->  C:\Watched\{to}");
+    let path = harness.get_by_label(shown.as_str()).rect();
+    assert!(!rect.intersects(path), "{rect:?} over {path:?}");
 }

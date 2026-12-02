@@ -76,6 +76,9 @@ impl Since {
         match self {
             Self::Marker(_, name) => format!("since marker \u{201c}{name}\u{201d}"),
             Self::Minutes(60) => String::from("in the last hour"),
+            Self::Minutes(minutes) if minutes % 60 == 0 => {
+                format!("in the last {} hours", minutes / 60)
+            }
             Self::Minutes(minutes) => format!("in the last {minutes} minutes"),
         }
     }
@@ -723,26 +726,38 @@ impl ChangesPanel {
                     ui.horizontal(|ui| {
                         ui.monospace(line.glyph);
                         ui.label(line.label);
-                        let shown = match &line.from {
-                            Some(from) => format!("{from}  ->  {}", line.path),
-                            None => line.path.clone(),
-                        };
-                        ui.label(shown);
-                        if line.modified {
-                            ui.label("(also changed)");
-                        }
-                        let raw = ui.link(format!("raw events: {}", line.raw_events));
-                        raw.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Link,
-                                true,
-                                format!("Show the {} raw rows of {}", line.raw_events, line.path),
-                            )
+                        // The link first, from the right; the path gets what
+                        // is left and is cut, never the link (#642).
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let raw = ui.link(format!("raw events: {}", line.raw_events));
+                            raw.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Link,
+                                    true,
+                                    format!(
+                                        "Show the {} raw rows of {}",
+                                        line.raw_events, line.path
+                                    ),
+                                )
+                            });
+                            if raw.clicked() {
+                                let (dir, name) = split_path(&line.path);
+                                actions.push(ChangesAction::ShowRows { dir, name });
+                            }
+                            if line.modified {
+                                ui.label("(also changed)");
+                            }
+                            let shown = match &line.from {
+                                Some(from) => format!("{from}  ->  {}", line.path),
+                                None => line.path.clone(),
+                            };
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    crate::watches::path_label(ui, &shown);
+                                },
+                            );
                         });
-                        if raw.clicked() {
-                            let (dir, name) = split_path(&line.path);
-                            actions.push(ChangesAction::ShowRows { dir, name });
-                        }
                     });
                 }
             });
