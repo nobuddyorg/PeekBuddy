@@ -174,6 +174,12 @@ fn list_watches(ctx: &Shared) -> Vec<WatchInfo> {
 /// What a save says while the saved rules differ from the running ones.
 pub const RULES_AT_RESTART: &str = "the rules take effect when PeekBuddy starts again";
 
+/// What a save says when the filters changed (#625).
+pub const FILTERS_AT_RESTART: &str = "the filters take effect when PeekBuddy starts again";
+
+/// What a save says when the retention caps changed (#625).
+pub const CAPS_NOW: &str = "the retention caps apply now";
+
 fn apply_settings(ctx: &Shared, text: &str) -> Message {
     let validation = Context {
         data_dir: ctx.data_dir.clone(),
@@ -181,11 +187,18 @@ fn apply_settings(ctx: &Shared, text: &str) -> Message {
     };
     match settings::load(text, &validation) {
         Loaded::Ok { settings, .. } => match ctx.pause.apply_settings(&settings) {
-            Ok(rules_wait) => {
+            Ok(applied) => {
+                // What applies now and what waits for a restart (#625).
                 let mut message = String::from("saved");
-                if rules_wait {
-                    message.push_str("; ");
-                    message.push_str(RULES_AT_RESTART);
+                for (changed, what) in [
+                    (applied.caps_now, CAPS_NOW),
+                    (applied.rules_at_restart, RULES_AT_RESTART),
+                    (applied.filters_at_restart, FILTERS_AT_RESTART),
+                ] {
+                    if changed {
+                        message.push_str("; ");
+                        message.push_str(what);
+                    }
                 }
                 if let Some(ctl) = &ctx.autostart {
                     message.push_str("; ");
