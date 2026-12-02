@@ -36,7 +36,7 @@ A rule fires when `threshold` matching changes fall within `window_s`
 seconds. After it fires it stays quiet for `cooldown_s`; the matches that
 come meanwhile are only counted, and the next notification says "N more
 matches". The notification says what happened to which file ("modified:
-configpp.toml", a long path with its middle left out) and how many matches
+config\app.toml", a long path with its middle left out) and how many matches
 it stands for; clicking the tray balloon opens PeekBuddy. Rules see the live
 stream of changes: the rows a reconcile walk finds after a gap
 (`reconciled_*` kinds) do not go through them, and a rule that names such a
