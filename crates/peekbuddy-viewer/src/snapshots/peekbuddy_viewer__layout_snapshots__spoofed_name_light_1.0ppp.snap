@@ -26,6 +26,11 @@ Button "Compact" 970.3,78.0 67.9x20.0
 Button "Details" 16.0,101.0 55.8x20.0
 Button "Columns" 16.0,124.0 66.4x20.0
 Splitter "Resize panel" 798.0,147.0 6.0x332.0
+Row "2026-10-26 12:00:00.020, ~ Modified, C:\\w\\invoice\\u{202E}fdp..." 16.0,173.0 225.0x22.0
+Button "Time" 16.0,152.5 28.6x15.0
+Splitter "Resize the Time column" 238.0,144.0 6.0x338.0
+Splitter "Resize the Kind column" 450.5,144.0 6.0x338.0
+Splitter "Resize the Path column" 798.0,144.0 6.0x338.0
 
 [painted, back to front]
 rect 8.0,8.0 1084.0x504.0 fill #f8f8f8

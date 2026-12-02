@@ -1509,3 +1509,43 @@ fn set_advanced_filters_show_while_more_is_closed() {
     assert!(harness.state().view.spec.is_default());
     assert!(harness.query_by_label("Clear filter").is_none());
 }
+
+/// #633: the grid is one Tab stop at most, and after `ArrowDown` the focused
+/// node is the cursor row, named by its time, kind and path and selected.
+#[test]
+fn the_cursor_row_is_the_grids_one_focus_node() {
+    use egui_kittest::kittest::NodeT as _;
+
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    let order = tab_order(&mut harness, 60);
+    let unnamed = order.iter().filter(|label| label.trim().is_empty()).count();
+    assert_eq!(unnamed, 0, "{order:?}");
+    // Tab comes back to the search box within one round of the bar: no
+    // cell of the grid is a stop of its own.
+    let first = order.iter().position(|label| label == "Search").unwrap();
+    let again = order
+        .iter()
+        .skip(first + 1)
+        .position(|label| label == "Search")
+        .expect("Tab never came round");
+    assert!(again < 20, "{again} stops in one round: {order:?}");
+    // Esc leaves whatever control Tab ended on; the arrows go to the grid.
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(3);
+    let focused = harness
+        .root()
+        .children_recursive()
+        .find(|node| node.accesskit_node().is_focused())
+        .expect("a focused node");
+    let node = focused.accesskit_node();
+    let label = node.label().unwrap_or_default();
+    assert!(label.ends_with(r"C:\w\f1000.txt"), "{label}");
+    assert!(label.contains(", "), "{label}");
+    assert_eq!(node.is_selected(), Some(true));
+    crate::a11y::assert_every_control_is_named(&harness);
+}

@@ -39,6 +39,10 @@ Button "> 4" 241.0,394.0 17.6x20.0
 Button "> 4" 241.0,416.0 17.6x20.0
 Button "> 4" 241.0,438.0 17.6x20.0
 Button "> 4" 241.0,460.0 17.6x20.0
+Button "Time" 16.0,152.5 28.6x15.0
+Splitter "Resize the Time column" 238.0,144.0 6.0x338.0
+Splitter "Resize the Kind column" 450.5,144.0 6.0x338.0
+Splitter "Resize the Path column" 798.0,144.0 6.0x338.0
 
 [painted, back to front]
 rect 8.0,8.0 1084.0x504.0 fill #f8f8f8
