@@ -108,7 +108,7 @@ pub fn preset_choices() -> Vec<PresetChoice> {
 pub const PRESET_NOTE: &str = "hidden in view (recorded)";
 
 /// The form, as text so that a wrong value can be typed and refused.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Form {
     age: String,
     total: String,
@@ -125,6 +125,11 @@ struct Form {
 #[derive(Debug, Default)]
 pub struct SettingsScreen {
     form: Form,
+    /// The form as it was loaded: what Discard goes back to, and what tells
+    /// unsaved changes (#640).
+    loaded: Form,
+    /// The watches a rule can name, as (id, path).
+    watches: Vec<(String, String)>,
     /// What the engine refused with, one problem per line.
     errors: Vec<String>,
     /// Problems found before asking the engine.
@@ -143,6 +148,15 @@ pub struct SettingsScreen {
     /// A save that lowers a cap, waiting for the user's yes: the edit and
     /// one line per lowered cap.
     confirm: Option<(SettingsEdit, Vec<String>)>,
+}
+
+/// The watches of `settings` as (id, path), in their order.
+fn watch_list(settings: &Settings) -> Vec<(String, String)> {
+    settings
+        .watches
+        .iter()
+        .map(|watch| (watch.id.clone(), watch.path.clone()))
+        .collect()
 }
 
 /// The retention caps: days, megabytes, rows.
@@ -247,6 +261,8 @@ impl SettingsScreen {
             presets: settings.filters.presets.iter().cloned().collect(),
             rules: settings.rules.iter().map(RuleForm::from_rule).collect(),
         };
+        self.loaded = self.form.clone();
+        self.watches = watch_list(settings);
         self.saved_caps = (
             settings.store.max_age_days,
             settings.store.max_total_mb,
@@ -256,6 +272,23 @@ impl SettingsScreen {
         self.errors.clear();
         self.local.clear();
         self.local_rule.clear();
+    }
+
+    /// Fills the form when the tab opens, unless it holds changes that were
+    /// not saved: those stay until they are saved or discarded (#640). The
+    /// watches a rule can name are taken either way.
+    pub fn open(&mut self, settings: &Settings) {
+        if self.is_dirty() {
+            self.watches = watch_list(settings);
+        } else {
+            self.load(settings);
+        }
+    }
+
+    /// Whether the form differs from what was loaded.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.form != self.loaded
     }
 
     /// The disk the segments use now, from the app.
@@ -386,22 +419,23 @@ impl SettingsScreen {
                 self.viewing(ui);
                 self.notifications(ui);
                 self.general(ui);
-                if ui.button("Save").clicked() {
-                    if let Some(edit) = self.edit() {
-                        // A cap that deletes history is asked about first
-                        // (#635); raising or clearing one is not.
-                        let lines = lowered_caps(
-                            self.saved_caps,
-                            (edit.max_age_days, edit.max_total_mb, edit.max_rows),
-                        );
-                        if lines.is_empty() {
-                            actions.push(SettingsAction::Apply(edit));
-                        } else {
-                            self.confirm = Some((edit, lines));
+                let (save, discard) = ui
+                    .horizontal(|ui| {
+                        let save = ui.button("Save").clicked();
+                        // Beside Save, so nothing above it moves when the
+                        // form changes (#640).
+                        let mut discard = false;
+                        if self.is_dirty() {
+                            ui.colored_label(ui.visuals().warn_fg_color, "Unsaved changes");
+                            discard = ui.button("Discard").clicked();
                         }
-                    } else {
-                        self.status = Some((false, String::from("Nothing was changed.")));
-                    }
+                        (save, discard)
+                    })
+                    .inner;
+                if discard {
+                    self.discard();
+                } else if save {
+                    self.save(&mut actions);
                 }
                 self.outcome(ui);
                 ui.separator();
@@ -411,6 +445,34 @@ impl SettingsScreen {
         self.preview(ui);
         self.confirm_caps(ui, &mut actions);
         actions
+    }
+
+    /// Goes back to the form as it was loaded (#640).
+    fn discard(&mut self) {
+        self.form = self.loaded.clone();
+        self.local.clear();
+        self.local_rule.clear();
+        self.errors.clear();
+        self.status = None;
+    }
+
+    /// Sends the form, or asks first when it lowers a cap.
+    fn save(&mut self, actions: &mut Vec<SettingsAction>) {
+        if let Some(edit) = self.edit() {
+            // A cap that deletes history is asked about first (#635);
+            // raising or clearing one is not.
+            let lines = lowered_caps(
+                self.saved_caps,
+                (edit.max_age_days, edit.max_total_mb, edit.max_rows),
+            );
+            if lines.is_empty() {
+                actions.push(SettingsAction::Apply(edit));
+            } else {
+                self.confirm = Some((edit, lines));
+            }
+        } else {
+            self.status = Some((false, String::from("Nothing was changed.")));
+        }
     }
 
     /// The question before a save that deletes history (#635): what each
@@ -563,6 +625,7 @@ impl SettingsScreen {
              PC and can start a program you choose. Nothing is sent anywhere.",
         );
         let mut remove = None;
+        let watches = self.watches.clone();
         for index in 0..self.form.rules.len() {
             let problems: Vec<String> = self
                 .rule_problems(index)
@@ -571,7 +634,7 @@ impl SettingsScreen {
                 .collect();
             let problems: Vec<&str> = problems.iter().map(String::as_str).collect();
             if let Some(form) = self.form.rules.get_mut(index)
-                && show_rule(ui, index, form, &problems)
+                && show_rule(ui, index, form, &watches, &problems)
             {
                 remove = Some(index);
             }

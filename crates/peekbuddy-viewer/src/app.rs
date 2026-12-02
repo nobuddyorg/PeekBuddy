@@ -720,7 +720,8 @@ impl ViewerApp {
         let file = SettingsFile::read(&self.options.data_dir);
         self.shell.settings_problem = file.problem();
         let settings = file.base_for_save().unwrap_or_default();
-        self.settings_screen.load(&settings);
+        // A form with unsaved changes stays as it is (#640).
+        self.settings_screen.open(&settings);
         self.settings_screen
             .set_usage(directory_size(&self.options.segments));
     }
