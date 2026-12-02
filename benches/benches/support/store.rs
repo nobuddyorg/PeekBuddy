@@ -62,6 +62,18 @@ pub fn path_of(index: u64) -> String {
     )
 }
 
+/// [`path_of`] as a path of `length` units below [`ROOT`], the root counted
+/// (#662): real paths have 100 to 200. A folder takes the length, so the
+/// names stay as they are.
+pub fn long_path_of(index: u64, length: usize) -> String {
+    let short = path_of(index);
+    let have = ROOT.len() + 1 + short.len();
+    let Some(more) = length.checked_sub(have + 1).filter(|more| *more > 0) else {
+        return short;
+    };
+    format!(r"{}\{short}", "p".repeat(more))
+}
+
 pub const KINDS: [Kind; 4] = [
     Kind::Created,
     Kind::Modified,
@@ -77,7 +89,7 @@ pub fn day_of() -> DayFn {
     })
 }
 
-pub fn build(dir: &Path, rows: u64) {
+pub fn build(dir: &Path, rows: u64, length: usize) {
     let config = SegmentsConfig {
         rotation: Rotation {
             dir: dir.to_path_buf(),
@@ -106,13 +118,13 @@ pub fn build(dir: &Path, rows: u64) {
     }
     let mut index = 0;
     while index < rows {
-        let mut batch = Batch::with_capacity(BATCH, BATCH * 96);
+        let mut batch = Batch::with_capacity(BATCH, BATCH * length.max(96));
         for _ in 0..BATCH {
             if index >= rows {
                 break;
             }
             let kind = KINDS[usize::try_from(index % 4).unwrap_or(0)];
-            let pushed = batch.push(event(1 + index, kind), &units(&path_of(index)));
+            let pushed = batch.push(event(1 + index, kind), &units(&long_path_of(index, length)));
             if pushed.is_err() {
                 break;
             }
@@ -123,20 +135,30 @@ pub fn build(dir: &Path, rows: u64) {
         }
     }
     writer.wait_background();
-    let _ = std::fs::write(dir.join("rows"), rows.to_string());
+    let _ = std::fs::write(dir.join("rows"), kind_of(rows, length));
 }
 
-/// The store for `rows`, built when the kept directory has none.
-pub fn store(rows: u64) -> Option<(PathBuf, Option<tempdir::Temp>)> {
+/// What a kept store says it is.
+fn kind_of(rows: u64, length: usize) -> String {
+    if length == 0 {
+        rows.to_string()
+    } else {
+        format!("{rows} of {length}")
+    }
+}
+
+/// The store for `rows` with paths of at least `length` units, built when
+/// the kept directory has none.
+pub fn store(rows: u64, length: usize) -> Option<(PathBuf, Option<tempdir::Temp>)> {
     let kept = std::env::var_os("PEEKBUDDY_QUERY_DIR").map(PathBuf::from);
     let dir = kept.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("pb-query-bench-{}", std::process::id()))
     });
     let have = std::fs::read_to_string(dir.join("rows")).ok();
-    if have.as_deref() != Some(&rows.to_string()) {
+    if have.as_deref() != Some(&kind_of(rows, length)) {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).ok()?;
-        build(&dir, rows);
+        build(&dir, rows, length);
     }
     let guard = kept.is_none().then(|| tempdir::Temp(dir.clone()));
     Some((dir, guard))

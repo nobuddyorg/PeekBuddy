@@ -159,9 +159,12 @@ impl LiveFolds {
             return;
         };
         let fed = kept.newest;
+        let mut units = Vec::new();
         for row in rows.rev().filter(|row| row.id > fed) {
             let event = stored(row, &mut kept.roots);
-            kept.deriver.push(event, WideStr::new(&row.raw.path));
+            units.clear();
+            row.push_path_units(&mut units);
+            kept.deriver.push(event, WideStr::new(&units));
         }
         kept.newest = newest;
         let mut items = Vec::new();
@@ -260,16 +263,24 @@ impl Folds {
         window_ms: u32,
     ) -> Self {
         let mut roots = Vec::new();
-        let events: Vec<(StoredEvent, &[u16])> = rows
+        // All paths in one buffer, each event with the end of its own.
+        let mut units: Vec<u16> = Vec::new();
+        let events: Vec<(StoredEvent, usize)> = rows
             .clone()
             .rev()
-            .map(|row| (stored(row, &mut roots), row.raw.path.as_slice()))
+            .map(|row| {
+                row.push_path_units(&mut units);
+                (stored(row, &mut roots), units.len())
+            })
             .collect();
+        let mut start = 0;
         let (items, _) = derive_all(
             config(window_ms),
-            events
-                .iter()
-                .map(|(event, path)| (*event, WideStr::new(path))),
+            events.iter().map(|(event, end)| {
+                let path = units.get(start..*end).unwrap_or_default();
+                start = *end;
+                (*event, WideStr::new(path))
+            }),
         );
         let groups: Vec<Group> = items.into_iter().filter_map(group_of).collect();
         Self::from_groups(groups.iter(), rows, top, expanded, sorted)

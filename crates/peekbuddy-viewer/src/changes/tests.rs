@@ -514,6 +514,10 @@ fn synthetic(rows: u64) -> super::Diff {
                 raw_events: 1,
             })
             .collect(),
+        counts: peekbuddy_core::changes::Counts {
+            modified: rows,
+            ..peekbuddy_core::changes::Counts::default()
+        },
         transient: 0,
         raw_events: rows,
         gaps: Vec::new(),
@@ -523,7 +527,7 @@ fn synthetic(rows: u64) -> super::Diff {
         shown: (0..10)
             .map(|key| (key, format!(r"C:\w\f{key}.txt")))
             .collect(),
-        exemplars: std::collections::HashMap::new(),
+        places: peekbuddy_store::read::changes::Places::default(),
         files: Vec::new(),
         roots: std::collections::HashMap::new(),
         since_id: 0,
@@ -606,4 +610,31 @@ fn copy_list_puts_the_text_on_the_clipboard_from_a_thread() {
     harness.get_by_label("Clear").click();
     harness.run_steps(2);
     assert!(harness.state().0.result().is_none());
+}
+
+/// #661: the counts are of everything, also when the list is cut, and the
+/// tab says that it is.
+#[test]
+fn a_list_that_is_cut_says_so_and_counts_everything() {
+    let mut diff = synthetic(3);
+    let mut set = diff.set.as_ref().clone();
+    assert_eq!(super::left_out(&set), None);
+    set.summary.counts.modified = 250_003;
+    let digits = crate::view::group_digits;
+    assert_eq!(
+        super::left_out(&set),
+        Some(format!(
+            "The list has the first {} files of each kind; {} more are counted, not listed.",
+            digits(100_000),
+            digits(250_000)
+        ))
+    );
+    diff.totals = totals(&set);
+    diff.set = Arc::new(set);
+    let dir = std::env::temp_dir().join("pb-changes-none");
+    let mut harness = harness(&dir);
+    harness.state_mut().0.lock().result = Some(diff);
+    harness.run_steps(2);
+    harness.get_by_label_contains(format!("{} modified", digits(250_003)).as_str());
+    harness.get_by_label_contains(format!("{} more are counted", digits(250_000)).as_str());
 }

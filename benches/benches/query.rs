@@ -238,7 +238,7 @@ fn main() {
     else {
         return;
     };
-    let Some((dir, _guard)) = store(rows) else {
+    let Some((dir, _guard)) = store(rows, 0) else {
         return;
     };
     let reader = Reader::new(&dir);
