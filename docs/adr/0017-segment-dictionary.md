@@ -48,8 +48,10 @@ is revisited if a real day shows more than 15%.
 - A segment is self-contained: it can be copied, exported or opened without
   `catalog.db`, and `catalog.db` is only a cache (it is rebuilt from the files
   at start).
-- The writer's interner starts empty with each segment, so its memory is
-  bounded by one day.
+- The writer's interner starts empty with each segment, and within one it
+  holds at most 131,072 nodes (about 11 MiB, `interner::MAX_ENTRIES`), after
+  which it starts over (#668): a day of many unique names does not grow the
+  engine until midnight.
 - A batch is one transaction in one file.
 
 **How it works.** On rotation the writer opens the next file, registers every

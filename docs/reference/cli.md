@@ -57,7 +57,7 @@ One `key: value` line per fact:
 | `engine` | whether an engine runs in this session |
 | `watches` | the running engine's watches, asked on its pipe: the count and each state in settings order, for example `1 (live)` |
 | `watch` | with `--full` only: one line per watch, `id: path (state)` |
-| `store` | the segments the catalog knows: count, size, rows |
+| `store` | the segments the catalog knows: count, size, rows; then the size of `snapshot.db` with its WAL |
 | `retention` | the caps of the settings (age, size, rows) |
 | `logs` | how many crash logs there are, and whether `segments.log` (a skipped segment) exists |
 | `Defender real-time protection` | on, off or unknown |

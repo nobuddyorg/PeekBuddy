@@ -22,7 +22,7 @@ and is snapshot-tested.
 | Table | Purpose |
 | --- | --- |
 | `node` | The interned directory tree: `parent_id` (0 for top level), `name` (lossy UTF-8), `name_w` (exact UTF-16LE, only when the name is not valid Unicode), `name_kind`, `file_id`. |
-| `node_fts` | FTS5 trigram index over `node.name`, `detail='full'`, written by the writer, no triggers. |
+| `node_fts` | FTS5 trigram index over `node.name`, `detail='full'`, `columnsize=0` (nothing ranks, so no per-row size table; segments created before keep theirs, #670), written by the writer, no triggers. |
 | `root` | Watch roots. |
 | `vol` | Volumes: GUID path, serial, letter, the journal id known at registration. |
 | `proc` | Reserved for process attribution after v1. |

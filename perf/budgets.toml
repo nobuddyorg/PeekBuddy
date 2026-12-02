@@ -793,6 +793,34 @@ how = "criterion bench query/filtered_first_1m in the nightly query bench job (s
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.query.fts_lookup_root_1m"
+metric = "the first page of a rare word within one watch"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#666"
+workload = "1M-row store, a watch and a word one row in a thousand has"
+how = "criterion bench query/fts_lookup_root_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.broad_name_rare_kind_1m"
+metric = "one page call for a name every file has and a kind no row has"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#667"
+workload = "1M-row store, name `file`, kind security_changed"
+how = "criterion bench query/broad_name_rare_kind_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.viewer.scroll_frame_p95"
 metric = "95th percentile of the frame time of the log grid under a scripted scroll"
 unit = "ns"
