@@ -157,6 +157,10 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<Option<T>, ()> {
     }
 }
 
+/// What the Retention section says while every cap field is empty (#615).
+pub const NO_CAP: &str = "No cap is set: the log grows until the disk is full. A new install \
+                          keeps 30 days and at most 2048 MB.";
+
 impl SettingsScreen {
     /// A screen for the data folder `data_dir`.
     #[must_use]
@@ -371,6 +375,12 @@ impl SettingsScreen {
             Field::Rows,
             "no cap",
         );
+        if [&self.form.age, &self.form.total, &self.form.rows]
+            .iter()
+            .all(|text| text.trim().is_empty())
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, NO_CAP);
+        }
         ui.label(
             "Lowering a cap deletes the oldest segments above it at the next retention pass. \
              Deleted history cannot be brought back.",

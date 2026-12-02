@@ -241,11 +241,13 @@ impl Store {
                 .as_ref()
                 .map_or_else(Default::default, Writer::interner_stats);
             crate::instrument::log(&format!(
-                "store: ring high water {} batches, {} spilled, interner {} entries, {} KiB of names",
+                "store: ring high water {} batches, {} spilled, interner {} entries, about {} KiB \
+                 held, {} resets at the cap",
                 stats.ring_high_water,
                 stats.spilled_batches,
                 interner.entries,
-                interner.name_bytes / 1024
+                interner.held_bytes() / 1024,
+                interner.resets
             ));
         }
         if let Some(writer) = self.writer.as_mut() {

@@ -222,3 +222,35 @@ fn a_root_without_a_recorded_folder_keeps_what_it_knows() {
     db.claim_root(3, &u(r"C:\one")).unwrap();
     assert_eq!(db.count(3).unwrap(), 1);
 }
+
+/// #669: a large baseline (one transaction) and one more commit leave a WAL
+/// below the limit, not one as large as the database.
+#[test]
+fn a_large_walk_leaves_no_large_wal_behind() {
+    let path = temp("wal");
+    let mut tree = MemoryTree::new();
+    for index in 0..40_000_u128 {
+        tree.set(
+            &u(&format!("dir{}\\file{index}.txt", index % 100)),
+            file(10 + index, 1),
+        );
+    }
+    for index in 0..100_u128 {
+        tree.set(&u(&format!("dir{index}")), dir(1_000_000 + index));
+    }
+    let mut db = SnapshotDb::open(&path).unwrap();
+    walk(&mut tree, &mut db);
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let wal = path.with_file_name("snapshot.db-wal");
+    assert!(
+        size(&path) > 4 * 1024 * 1024,
+        "the walk is large: {}",
+        size(&path)
+    );
+    tree.set(&u("one-more.txt"), file(5, 1));
+    walk(&mut tree, &mut db);
+    let limit = u64::try_from(WAL_LIMIT).unwrap();
+    assert!(size(&wal) <= limit, "the WAL is {} bytes", size(&wal));
+    drop(db);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

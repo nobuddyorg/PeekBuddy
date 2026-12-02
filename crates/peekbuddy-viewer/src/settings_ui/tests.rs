@@ -2,7 +2,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use peekbuddy_core::settings::{Settings, Theme, to_toml};
 
-use super::{About, SettingsAction, SettingsEdit, SettingsScreen, megabytes};
+use super::{About, NO_CAP, SettingsAction, SettingsEdit, SettingsScreen, megabytes};
 
 type State = (SettingsScreen, Vec<SettingsAction>);
 
@@ -394,4 +394,19 @@ fn the_notification_labels_have_no_runs_of_spaces() {
     let harness = harness(&Settings::default());
     harness.get_by_label_contains("Windows needs to show toasts");
     harness.get_by_label_contains("for example three deleted files");
+}
+
+/// #615: an install without any cap is told so; one cap is enough to drop
+/// the note.
+#[test]
+fn the_retention_section_says_when_no_cap_is_set() {
+    let mut uncapped = harness(&Settings::default());
+    uncapped.run();
+    uncapped.get_by_label(NO_CAP);
+
+    let mut settings = Settings::default();
+    settings.store.max_total_mb = Some(2048);
+    let mut capped = harness(&settings);
+    capped.run();
+    assert!(capped.query_by_label(NO_CAP).is_none());
 }
