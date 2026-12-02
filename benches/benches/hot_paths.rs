@@ -231,6 +231,18 @@ fn filter(c: &mut Criterion) {
             hidden
         });
     });
+    // What the capture sink runs since #614: the verdict and the flag.
+    group.bench_function("mark_6_names", |b| {
+        b.iter(|| {
+            let mut recorded = 0u32;
+            for name in &names {
+                let mut marked = event;
+                recorded +=
+                    u32::from(set.mark(black_box(&mut marked), WideStr::new(name), &mut scratch));
+            }
+            recorded
+        });
+    });
     group.finish();
 }
 

@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use peekbuddy_core::capture::EventSink;
-use peekbuddy_core::event::{Event, GapReason, Kind, RootIdx, VolIdx, WatchState};
+use peekbuddy_core::event::{Event, Flags, GapReason, Kind, RootIdx, VolIdx, WatchState};
 use peekbuddy_core::filter::{FilterSet, Scratch};
 use peekbuddy_core::lifecycle::{Action, Machine, Reason, Signal, State};
 use peekbuddy_core::name::{WideStr, fold_upper};
@@ -470,9 +470,7 @@ impl RowSink for PauseSignals {
             Kind::WatchStateChanged(WatchState::SuspendedByUser) => Signal::UserPause,
             Kind::WatchStateChanged(WatchState::Live) => Signal::UserResume {
                 missed: event.size,
-                lower_bound: event
-                    .flags
-                    .contains(peekbuddy_core::event::Flags::GAP_FOLLOWS),
+                lower_bound: event.flags.contains(Flags::GAP_FOLLOWS),
             },
             _ => return,
         };
@@ -480,12 +478,13 @@ impl RowSink for PauseSignals {
     }
 }
 
-/// Events into the writer queue: filters first, then a batch that goes out at
+/// Events into the writer queue: filters first (a rule that hides in views
+/// sets `Flags::EXCLUDED` on the row, #614), then a batch that goes out at
 /// the end of each completion.
 pub struct StoreSink {
     producer: Producer,
     batch: Option<Batch>,
-    filters: Option<FilterSet>,
+    filters: Option<Arc<FilterSet>>,
     scratch: Scratch,
     counters: Arc<Counters>,
     /// The rules of the settings (#81), on the events that are recorded.
@@ -493,9 +492,14 @@ pub struct StoreSink {
 }
 
 impl StoreSink {
-    /// A sink over `producer`; `filters` decide what is never recorded.
+    /// A sink over `producer`; `filters` decide what is hidden in views and
+    /// what is never recorded.
     #[must_use]
-    pub fn new(producer: Producer, filters: Option<FilterSet>, counters: Arc<Counters>) -> Self {
+    pub fn new(
+        producer: Producer,
+        filters: Option<Arc<FilterSet>>,
+        counters: Arc<Counters>,
+    ) -> Self {
         Self {
             producer,
             batch: None,
@@ -528,13 +532,13 @@ impl EventSink for StoreSink {
         if crate::inject::drop_this_event() {
             return true;
         }
+        let mut event = *event;
         if let Some(filters) = &self.filters
-            && !filters
-                .eval(event, WideStr::new(name), &mut self.scratch)
-                .record
+            && !filters.mark(&mut event, WideStr::new(name), &mut self.scratch)
         {
             return true;
         }
+        let event = &event;
         self.counters
             .events_received
             .fetch_add(1, Ordering::Relaxed);

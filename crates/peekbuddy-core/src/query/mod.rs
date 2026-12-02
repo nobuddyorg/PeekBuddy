@@ -101,8 +101,9 @@ impl Filter {
             && self.hide == Flags::NONE
     }
 
-    /// The filter of a fresh view: everything, with cloud sync churn hidden
-    /// (default on; the rows stay in the log and in every export).
+    /// The filter of a fresh view: everything, with cloud sync churn and the
+    /// rows the settings' filters exclude hidden (default on; the rows stay
+    /// in the log and in every export).
     #[must_use]
     pub fn default_view() -> Self {
         // Every field is named, with no `..Default`: cargo-mutants cannot
@@ -114,7 +115,7 @@ impl Filter {
             subtree: None,
             name: None,
             pattern: None,
-            hide: Flags::CLOUD_CHURN,
+            hide: Flags::HIDDEN_BY_DEFAULT,
         }
     }
 }

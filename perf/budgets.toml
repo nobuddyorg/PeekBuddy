@@ -673,6 +673,21 @@ how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.filter.mark_6_names"
+metric = "six filter verdicts with the hidden flag set, as the capture sink runs them"
+unit = "ns"
+bound = "max"
+limit = 3000
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#614: the same work as bench.filter.eval_6_names plus the flag; owner PC 2.73 us against 2.97 us for eval"
+workload = "criterion bench filter/mark_6_names"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.rules.eval_6_events_50_rules"
 metric = "six events through 50 rules (globs, kinds, watch lists, counters)"
 unit = "ns"

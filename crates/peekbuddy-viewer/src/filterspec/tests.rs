@@ -150,7 +150,7 @@ fn chips_become_kind_sets_by_class() {
 #[test]
 fn the_default_view_hides_cloud_churn_and_the_switch_shows_it() {
     let hidden = FilterSpec::default().to_filter(NOON, 0).unwrap();
-    assert_eq!(hidden.hide, Flags::CLOUD_CHURN);
+    assert_eq!(hidden.hide, Flags::HIDDEN_BY_DEFAULT);
     let shown = FilterSpec {
         show_hidden: true,
         ..FilterSpec::default()

@@ -296,7 +296,7 @@ impl FilterSpec {
             hide: if self.show_hidden {
                 Flags::NONE
             } else {
-                Flags::CLOUD_CHURN
+                Flags::HIDDEN_BY_DEFAULT
             },
         })
     }

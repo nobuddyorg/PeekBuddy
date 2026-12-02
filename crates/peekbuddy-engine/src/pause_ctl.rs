@@ -27,7 +27,7 @@ use peekbuddy_core::event::{Event, RootIdx, VolIdx, WatchState};
 use peekbuddy_core::ipc::WatchInfo;
 use peekbuddy_core::pause::{Pause, Transition};
 use peekbuddy_core::settings::edit::{self, Added, Refusal, Removed};
-use peekbuddy_core::settings::{Context, Settings, Watch, to_toml};
+use peekbuddy_core::settings::{Context, Loaded, Settings, Watch, to_toml};
 use peekbuddy_store::pipeline::Producer;
 
 use crate::capture_host::Signaller;
@@ -91,6 +91,9 @@ struct Inner {
     writable: bool,
     rows: Box<dyn RowSink>,
     clock: Clock,
+    /// The rules the engine compiled at start: rules saved later take
+    /// effect at the next start (#616).
+    running_rules: Vec<peekbuddy_core::rules::Rule>,
 }
 
 /// Pause control for the watches of the settings.
@@ -139,6 +142,7 @@ impl PauseCtl {
             arm: OnceLock::new(),
             inner: Mutex::new(Inner {
                 started: settings.watches.len(),
+                running_rules: settings.rules.clone(),
                 armed_later: BTreeSet::new(),
                 removed: BTreeSet::new(),
                 settings,
@@ -328,6 +332,8 @@ impl PauseCtl {
         let mut view = inner.live_settings();
         let removed = edit::remove_watch(&mut view, id).map_err(EditError::Refused)?;
         inner.write(&view).map_err(EditError::Failed)?;
+        // The rules lost the watch too (#617): later writes keep that.
+        inner.settings.rules = view.rules;
         // A watch armed while the engine runs goes the way of one armed at
         // start.
         if inner.is_armed(index) {
@@ -351,11 +357,16 @@ impl PauseCtl {
     /// file is written from this control's own state, so a later pause never
     /// writes the old values back.
     ///
+    /// The rules are saved too (#616). They are compiled when the engine
+    /// starts, so the answer is whether the saved rules differ from the
+    /// running ones: then they take effect at the next start.
+    ///
     /// # Errors
     ///
-    /// The reason when the file is from a newer version or cannot be written;
-    /// nothing changes then.
-    pub fn apply_settings(&self, new: &Settings) -> Result<(), String> {
+    /// The reason when the file is from a newer version or cannot be written,
+    /// or when a rule names a watch the engine does not have; nothing
+    /// changes then.
+    pub fn apply_settings(&self, new: &Settings) -> Result<bool, String> {
         let mut inner = self
             .inner
             .lock()
@@ -366,20 +377,37 @@ impl PauseCtl {
             ));
         }
         let mut merged = inner.live_settings();
+        // The viewer's text has the watches the viewer last read; a rule must
+        // name one the engine has, or the next start refuses the file.
+        for rule in &new.rules {
+            if let Some(id) = rule
+                .watches
+                .iter()
+                .find(|id| !merged.watches.iter().any(|watch| &watch.id == *id))
+            {
+                return Err(format!(
+                    "rule \"{}\" names the watch {id}, which does not exist",
+                    rule.name
+                ));
+            }
+        }
         merged.version = new.version;
         merged.general = new.general.clone();
         merged.store = new.store.clone();
         merged.view = new.view.clone();
         merged.viewer = new.viewer.clone();
         merged.filters = new.filters.clone();
+        merged.rules.clone_from(&new.rules);
         inner.write(&merged)?;
+        let restart = merged.rules != inner.running_rules;
         inner.settings.version = merged.version;
         inner.settings.general = merged.general;
         inner.settings.store = merged.store;
         inner.settings.view = merged.view;
         inner.settings.viewer = merged.viewer;
         inner.settings.filters = merged.filters;
-        Ok(())
+        inner.settings.rules = merged.rules;
+        Ok(restart)
     }
 
     /// The watches for the tray menu, in settings order without the removed
@@ -504,8 +532,27 @@ impl Inner {
         }
     }
 
+    /// Writes `settings`, after the check the next start makes: a file the
+    /// engine would refuse is never written (#617).
     fn write(&self, settings: &Settings) -> Result<(), String> {
         let text = to_toml(settings)?;
+        let context = Context {
+            data_dir: self
+                .settings_path
+                .parent()
+                .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned()),
+            export_dir: None,
+        };
+        if let Loaded::Invalid(problems) = peekbuddy_core::settings::load(&text, &context) {
+            return Err(format!(
+                "settings.toml was not written, the next start would refuse it: {}",
+                problems
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
         peekbuddy_win::atomic::write_atomic(&self.settings_path, text.as_bytes())
             .map_err(|error| format!("could not write settings.toml: {error}"))
     }
