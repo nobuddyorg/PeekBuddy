@@ -936,8 +936,9 @@ pub(crate) fn segment_ids(conn: &Connection) -> rusqlite::Result<Option<(i64, i6
         .map(|(low, high)| low.zip(high))
 }
 
-/// The query plan of [`segment_ids`], one line per step, for the plan
-/// snapshot: two searches of the primary key, no scan.
+/// The query plan of the statement that reads a segment's lowest and
+/// highest event id, one line per step, for the plan snapshot: two searches
+/// of the primary key, no scan (#654).
 ///
 /// # Errors
 ///
