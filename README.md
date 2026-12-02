@@ -29,10 +29,8 @@ every change, without admin rights and without sending anything anywhere.
 
 ## Features
 
-Planned for v1 (see the [roadmap](https://github.com/nobuddyorg/PeekBuddy/issues/1)):
-
-- Watch any number of folders, recursive or not, on local volumes and UNC
-  shares.
+- Watch any number of folders, recursive or not, on local volumes. Network
+  shares (UNC paths) are not supported.
 - Zero undetected loss: when Windows drops notifications, PeekBuddy logs a
   visible gap and rescans the affected subtree.
 - One row per raw change, with derived views for renames, atomic saves and
@@ -53,7 +51,12 @@ window is the same exe started with `--viewer`, only while you look.
 
 ## Using PeekBuddy
 
-PeekBuddy is not released yet. Tutorials and how-to guides follow with v1.
+Download the latest release from the
+[releases page](https://github.com/nobuddyorg/PeekBuddy/releases), then
+follow [Getting started](docs/tutorials/getting-started.md): the first ten
+minutes, from the welcome screens to the first search. The
+[how-to guides](docs/how-to/index.md) cover filtering, rules, "what changed
+since", export, portable mode and uninstalling.
 
 ## System requirements
 
@@ -91,9 +94,9 @@ Never turn off Microsoft Defender to run PeekBuddy.
 
 Docs live in [`docs/`](docs/index.md), organised by [Diátaxis](https://diataxis.fr):
 
-- **Tutorials**: follow with v1
-- **How-to**: [Verify a download](docs/how-to/verify-download.md) · [Export](docs/how-to/export.md) · [Release](docs/how-to/release.md)
-- **Reference**: [Supported Windows versions](SUPPORT.md)
+- **Tutorials**: [Getting started](docs/tutorials/getting-started.md)
+- **How-to**: [Filter and search](docs/how-to/filter-and-search.md) · [Rules and notifications](docs/how-to/rules.md) · [What changed since](docs/how-to/what-changed-since.md) · [Export](docs/how-to/export.md) · [Portable mode](docs/how-to/portable.md) · [Uninstall](docs/how-to/uninstall.md) · [Verify a download](docs/how-to/verify-download.md) · [Release](docs/how-to/release.md)
+- **Reference**: [Supported Windows versions](SUPPORT.md) · [Command line](docs/reference/cli.md) · [Settings](docs/reference/settings.md) · [Event kinds](docs/reference/event-kinds.md) · [Filters](docs/reference/filters.md) · [Viewer](docs/reference/viewer.md)
 - **Explanation**: [Architecture](docs/architecture.md) · [Decisions](docs/adr/README.md) · [Threat model](docs/explanation/threat-model.md)
 
 ## Contributing

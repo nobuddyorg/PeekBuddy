@@ -172,7 +172,7 @@ fn a_network_folder_is_added_with_a_word_about_it() {
     let added = add_watch(&mut settings, r"\\nas\team\docs", false, &ctx()).unwrap();
     assert_eq!(added.watch.path, r"\\?\UNC\nas\team\docs");
     assert_eq!(added.notices, vec![Notice::Network]);
-    assert!(added.notices[0].text().contains("64 KiB"));
+    assert!(added.notices[0].text().contains("not supported"));
 }
 
 #[test]

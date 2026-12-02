@@ -104,6 +104,7 @@ pub fn plan(host: Host) -> Vec<Step> {
         &["xtask", "check-contracts"],
     ));
     steps.push(Step::new("check-deps", "cargo", &["xtask", "check-deps"]));
+    steps.push(Step::new("check-docs", "cargo", &["xtask", "check-docs"]));
     steps.push(Step::new(
         "check-release",
         "cargo",

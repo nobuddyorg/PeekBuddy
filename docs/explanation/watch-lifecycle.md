@@ -84,7 +84,9 @@ no volume event un-pauses it.
 
 ## Not done yet
 
-A slow health timer for UNC roots (the one periodic timer the wake budget
-allows), a `WatchState` message to a connected viewer, and the detach and
+A `WatchState` message to a connected viewer, and the detach and
 attach test on a virtual disk running on a schedule (it exists and is skipped
 unless `PEEKBUDDY_VHD_TESTS=1` on an elevated machine).
+
+Network folders (UNC paths) are not supported, so there is no health timer
+for them either.

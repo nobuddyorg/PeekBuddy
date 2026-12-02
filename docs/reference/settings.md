@@ -58,7 +58,7 @@ closes its window, so PeekBuddy does not hold the drive (#85, ADR 0008).
 | `[[watch]] recursive` | bool | true | |
 | `[[watch]] enabled` | bool | true | false means paused |
 | `[[watch]] exclude_globs`, `presets` | lists | empty | this watch only |
-| `[[watch]] buffer_kib` | integer 4-1024 (4-64 on UNC) | none | notification buffer override |
+| `[[watch]] buffer_kib` | integer 4-1024 (4-64 on a network folder, which is not supported) | none | notification buffer override |
 | `[[watch]] follow_link_target` | bool | false | opt-in (F18) |
 | `[[rule]] name` | text, 1-80 characters | required | shown in the notification; unique ignoring case |
 | `[[rule]] enabled` | bool | true | |
