@@ -771,12 +771,13 @@ fn a_saved_filter_comes_back_from_the_menu() {
     harness.get_by_label("broken (cannot be read)");
     harness.get_by_label("Save current as...").click();
     harness.run_steps(3);
+    // Steps, not `run`: the grid's scroll area may still be settling.
     harness.get_by_label("Name of the saved filter").focus();
-    harness.run();
+    harness.run_steps(3);
     harness
         .get_by_label("Name of the saved filter")
         .type_text("deletes");
-    harness.run();
+    harness.run_steps(3);
     harness.get_by_label("Save filter").click();
     harness.run_steps(3);
     let Some(ViewEvent::SavedFiltersChanged(saved)) = harness.state().event.clone() else {
