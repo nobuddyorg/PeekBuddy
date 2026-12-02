@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use peekbuddy_core::query::{CancelFlag, Filter, Page, PageRequest};
-use peekbuddy_store::catalog::Catalog;
 use peekbuddy_store::read::Reader;
 
 use crate::timeline::Extent;
@@ -23,8 +22,9 @@ pub trait PageSource: Send + Sync + 'static {
     /// The reason, in words for the status line.
     fn page(&self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String>;
 
-    /// The newest and the oldest event id, from the catalog (never by
-    /// counting rows). `None` for a log that has no row.
+    /// The newest and the oldest event id (never by counting rows): sealed
+    /// segments from the catalog, the open one from its file. `None` for a
+    /// log that has no row.
     ///
     /// # Errors
     ///
@@ -81,23 +81,8 @@ impl PageSource for StoreSource {
         if !self.exists() {
             return Ok(None);
         }
-        let catalog =
-            Catalog::open_for_reading(&self.catalog).map_err(|error| error.to_string())?;
-        let segments = catalog.list().map_err(|error| error.to_string())?;
-        let mut extent: Option<Extent> = None;
-        for segment in segments.iter().filter(|segment| segment.rows > 0) {
-            extent = Some(match extent {
-                None => Extent {
-                    newest: segment.last_id,
-                    oldest: segment.first_id,
-                },
-                Some(seen) => Extent {
-                    newest: seen.newest.max(segment.last_id),
-                    oldest: seen.oldest.min(segment.first_id),
-                },
-            });
-        }
-        Ok(extent)
+        let extent = self.reader.extent().map_err(|error| error.to_string())?;
+        Ok(extent.map(|(oldest, newest)| Extent { newest, oldest }))
     }
 
     fn hidden(&self, filter: &Filter, cancel: &CancelFlag) -> Result<Option<u64>, String> {

@@ -119,6 +119,34 @@ fn day_of() -> DayFn {
     })
 }
 
+/// A writer over `dir` with the root registered, as the engine opens it.
+fn open_writer(dir: &Path) -> Writer {
+    let config = SegmentsConfig {
+        rotation: Rotation {
+            dir: dir.to_path_buf(),
+            day_of: day_of(),
+            size_cap: u64::MAX,
+        },
+        caps: Caps::default(),
+        retire: Arc::new(NoViewer),
+    };
+    let (mut writer, _) = Writer::open_segments(config, 1).unwrap();
+    writer
+        .register_root(&RootInfo {
+            idx: RootIdx(0),
+            vol: VolInfo {
+                guid: String::from("vol-1"),
+                serial: 1,
+                letter: Some(String::from("C:")),
+                journal_id: None,
+            },
+            path: units(ROOT),
+            recursive: true,
+        })
+        .unwrap();
+    writer
+}
+
 /// A store with `count` events spread over `days` days, and its model.
 fn build(dir: &Dir, days: u64, count: u64) -> Vec<Item> {
     let plan: Vec<(usize, usize)> = (0..count)
@@ -144,29 +172,7 @@ fn build_flagged(
     flags: impl Fn(usize) -> Flags,
 ) -> Vec<Item> {
     let count = u64::try_from(plan.len()).unwrap().max(1);
-    let config = SegmentsConfig {
-        rotation: Rotation {
-            dir: dir.path().to_path_buf(),
-            day_of: day_of(),
-            size_cap: u64::MAX,
-        },
-        caps: Caps::default(),
-        retire: Arc::new(NoViewer),
-    };
-    let (mut writer, _) = Writer::open_segments(config, 1).unwrap();
-    writer
-        .register_root(&RootInfo {
-            idx: RootIdx(0),
-            vol: VolInfo {
-                guid: String::from("vol-1"),
-                serial: 1,
-                letter: Some(String::from("C:")),
-                journal_id: None,
-            },
-            path: units(ROOT),
-            recursive: true,
-        })
-        .unwrap();
+    let mut writer = open_writer(dir.path());
     let mut model = Vec::new();
     for (index, &(name, kind)) in plan.iter().enumerate() {
         let index = u64::try_from(index).unwrap();
@@ -575,6 +581,62 @@ fn a_retired_segment_is_reported_and_skipped() {
     assert_eq!(after, before[..after.len()]);
 }
 
+/// The lowest and the highest id of every row the reader pages through.
+fn paged_ids(reader: &Reader) -> Option<(i64, i64)> {
+    let ids: Vec<i64> = all_pages(reader, &Filter::default(), 1000, Direction::Older)
+        .iter()
+        .flat_map(|page| page.rows.iter().map(|row| row.id))
+        .collect();
+    Some((*ids.iter().min()?, *ids.iter().max()?))
+}
+
+/// #613: the catalog row of the open segment is written when the writer
+/// opens it, so during the first session it says the segment is empty, and
+/// in a later one it misses the rows of that session. The extent reads the
+/// open segment's file.
+#[test]
+fn the_extent_of_a_segment_still_being_written_comes_from_its_file() {
+    let dir = Dir::new("extent-open");
+    let reader = Reader::new(dir.path());
+    let catalog = |dir: &Dir| {
+        peekbuddy_store::catalog::Catalog::open_for_reading(&dir.path().join("catalog.db"))
+            .unwrap()
+            .list()
+            .unwrap()
+    };
+    let write = |writer: &mut Writer, from: u64, rows: u64| {
+        let mut batch = Batch::with_capacity(4_096, 1 << 20);
+        for index in from..from + rows {
+            batch
+                .push(event(1 + index, Kind::Modified), &units(NAMES[0]))
+                .unwrap();
+        }
+        writer.write(&[batch], &[]).unwrap();
+    };
+
+    let mut first = open_writer(dir.path());
+    write(&mut first, 0, 500);
+    assert!(
+        catalog(&dir).iter().all(|row| row.rows == 0),
+        "the open segment's catalog row says it is empty"
+    );
+    let extent = reader.extent().unwrap();
+    assert!(extent.is_some_and(|(oldest, newest)| newest - oldest >= 499));
+    assert_eq!(extent, paged_ids(&reader));
+    first.wait_background();
+    drop(first);
+
+    // A second session: the catalog row now holds the first session's rows,
+    // and misses the ones written after it.
+    let mut second = open_writer(dir.path());
+    let stale = catalog(&dir).iter().map(|row| row.last_id).max().unwrap();
+    write(&mut second, 500, 300);
+    let extent = reader.extent().unwrap();
+    assert!(extent.is_some_and(|(_, newest)| newest >= stale + 300));
+    assert_eq!(extent, paged_ids(&reader));
+    second.wait_background();
+}
+
 /// Every page of a run that keeps its connections open (`Reader::pages`),
 /// asked with the same requests as [`all_pages`].
 fn run_of_pages(reader: &Reader, filter: &Filter, limit: usize, direction: Direction) -> Vec<Page> {
@@ -668,29 +730,7 @@ fn a_run_of_pages_reports_a_segment_retired_between_its_pages() {
 
 /// A store with one event per name (as UTF-16 units), in one segment.
 fn named(dir: &Dir, names: &[Vec<u16>]) {
-    let config = SegmentsConfig {
-        rotation: Rotation {
-            dir: dir.path().to_path_buf(),
-            day_of: day_of(),
-            size_cap: u64::MAX,
-        },
-        caps: Caps::default(),
-        retire: Arc::new(NoViewer),
-    };
-    let (mut writer, _) = Writer::open_segments(config, 1).unwrap();
-    writer
-        .register_root(&RootInfo {
-            idx: RootIdx(0),
-            vol: VolInfo {
-                guid: String::from("vol-1"),
-                serial: 1,
-                letter: Some(String::from("C:")),
-                journal_id: None,
-            },
-            path: units(ROOT),
-            recursive: true,
-        })
-        .unwrap();
+    let mut writer = open_writer(dir.path());
     let mut batch = Batch::with_capacity(names.len() + 1, 1 << 20);
     for (index, name) in names.iter().enumerate() {
         batch
