@@ -27,7 +27,7 @@ use peekbuddy_core::event::{Event, RootIdx, VolIdx, WatchState};
 use peekbuddy_core::ipc::WatchInfo;
 use peekbuddy_core::pause::{Pause, Transition};
 use peekbuddy_core::settings::edit::{self, Added, Refusal, Removed};
-use peekbuddy_core::settings::{Context, Settings, Watch, to_toml};
+use peekbuddy_core::settings::{Context, Loaded, Settings, Watch, to_toml};
 use peekbuddy_store::pipeline::Producer;
 
 use crate::capture_host::Signaller;
@@ -332,6 +332,8 @@ impl PauseCtl {
         let mut view = inner.live_settings();
         let removed = edit::remove_watch(&mut view, id).map_err(EditError::Refused)?;
         inner.write(&view).map_err(EditError::Failed)?;
+        // The rules lost the watch too (#617): later writes keep that.
+        inner.settings.rules = view.rules;
         // A watch armed while the engine runs goes the way of one armed at
         // start.
         if inner.is_armed(index) {
@@ -530,8 +532,27 @@ impl Inner {
         }
     }
 
+    /// Writes `settings`, after the check the next start makes: a file the
+    /// engine would refuse is never written (#617).
     fn write(&self, settings: &Settings) -> Result<(), String> {
         let text = to_toml(settings)?;
+        let context = Context {
+            data_dir: self
+                .settings_path
+                .parent()
+                .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned()),
+            export_dir: None,
+        };
+        if let Loaded::Invalid(problems) = peekbuddy_core::settings::load(&text, &context) {
+            return Err(format!(
+                "settings.toml was not written, the next start would refuse it: {}",
+                problems
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
         peekbuddy_win::atomic::write_atomic(&self.settings_path, text.as_bytes())
             .map_err(|error| format!("could not write settings.toml: {error}"))
     }

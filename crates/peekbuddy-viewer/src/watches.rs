@@ -9,6 +9,8 @@
 
 use peekbuddy_core::event::WatchState;
 use peekbuddy_core::ipc::WatchInfo;
+use peekbuddy_core::rules::Rule;
+use peekbuddy_core::settings::edit::Affected;
 
 /// Which screen is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -176,7 +178,12 @@ enum Ask {
     /// A whole drive, or whatever else the engine wants confirmed.
     Confirm { path: String, text: String },
     /// Remove this watch?
-    Remove { id: String, path: String },
+    Remove {
+        id: String,
+        path: String,
+        /// What the removal does to the rules that name the watch (#617).
+        rules: String,
+    },
 }
 
 /// The watches screen.
@@ -195,9 +202,20 @@ pub struct WatchPanel {
     ask: Option<Ask>,
     /// The engine is restarting.
     pub restarting: bool,
+    /// The rules of the settings, for the Remove question (#617).
+    pub rules: Vec<Rule>,
 }
 
 impl WatchPanel {
+    /// A screen that knows the rules of the settings.
+    #[must_use]
+    pub fn with_rules(rules: Vec<Rule>) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
     /// Takes a fresh list from the engine.
     pub fn set_watches(&mut self, watches: Vec<WatchInfo>) {
         self.watches = watches;
@@ -379,6 +397,7 @@ impl WatchPanel {
                                 self.ask = Some(Ask::Remove {
                                     id: watch.id.clone(),
                                     path: shown_path.clone(),
+                                    rules: Affected::of(&self.rules, &watch.id).describe(),
                                 });
                             }
                             if watch.armed {
@@ -412,11 +431,19 @@ impl WatchPanel {
         let mut close = false;
         let (title, text, yes, path_or_id) = match &ask {
             Ask::Confirm { path, text } => ("Watch this folder?", text.clone(), "Add anyway", path),
-            Ask::Remove { path, .. } => (
+            Ask::Remove { path, rules, .. } => (
                 "Remove this watch?",
-                format!(
-                    "{path} is no longer watched. The changes already recorded stay in the log."
-                ),
+                if rules.is_empty() {
+                    format!(
+                        "{path} is no longer watched. The changes already recorded stay in the \
+                         log."
+                    )
+                } else {
+                    format!(
+                        "{path} is no longer watched. The changes already recorded stay in the \
+                         log. Removing it also {rules}."
+                    )
+                },
                 "Remove",
                 path,
             ),

@@ -45,10 +45,17 @@ fn temp(tag: &str) -> PathBuf {
 }
 
 fn ctl(tag: &str, watches: Vec<Watch>, writable: bool) -> (Arc<PauseCtl>, Rows, PathBuf) {
-    let settings = Settings {
-        watches,
-        ..Settings::default()
-    };
+    ctl_of(
+        tag,
+        Settings {
+            watches,
+            ..Settings::default()
+        },
+        writable,
+    )
+}
+
+fn ctl_of(tag: &str, settings: Settings, writable: bool) -> (Arc<PauseCtl>, Rows, PathBuf) {
     let path = temp(tag);
     std::fs::write(&path, to_toml(&settings).unwrap()).unwrap();
     let rows = Rows::default();
@@ -459,4 +466,94 @@ fn the_tray_lists_an_added_watch_and_not_a_removed_one_with_their_positions() {
     // A global pause shows on every listed watch.
     ctl.pause_all();
     assert!(ctl.tray_watches().iter().all(|(_, _, paused)| *paused));
+}
+
+fn rule(name: &str, watches: &[&str]) -> peekbuddy_core::rules::Rule {
+    peekbuddy_core::rules::Rule {
+        name: name.to_owned(),
+        watches: watches.iter().map(|id| (*id).to_owned()).collect(),
+        ..peekbuddy_core::rules::Rule::default()
+    }
+}
+
+/// #617: removing a watch that rules name leaves a file the next start
+/// accepts: a rule that named only it goes, the others lose it.
+#[test]
+fn removing_a_watch_that_rules_name_leaves_a_valid_file() {
+    let (ctl, _rows, path) = ctl_of(
+        "remove-rules",
+        Settings {
+            watches: vec![watch("docs", true), watch("src", true)],
+            rules: vec![
+                rule("only docs", &["docs"]),
+                rule("both", &["docs", "src"]),
+                rule("every watch", &[]),
+            ],
+            ..Settings::default()
+        },
+        true,
+    );
+    let removed = ctl.remove_watch("docs").unwrap();
+    assert_eq!(removed.rules.deleted, ["only docs"]);
+    assert_eq!(removed.rules.narrowed, ["both"]);
+    let saved = reload(&path);
+    let rules: Vec<(&str, Vec<&str>)> = saved
+        .rules
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.watches.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(rules, [("both", vec!["src"]), ("every watch", vec![])]);
+    // A later pause writes the control's state, which has the same rules.
+    ctl.set_watch("src", true).unwrap();
+    assert_eq!(reload(&path).rules, saved.rules);
+}
+
+/// #617: every write the engine makes (add, remove, pause, apply) gives a
+/// file `load` accepts, and a state that would not load is never written.
+#[test]
+fn no_write_of_the_engine_produces_a_file_the_next_start_refuses() {
+    let (ctl, _rows, path) = ctl_of(
+        "valid-writes",
+        Settings {
+            watches: vec![watch("a", true), watch("b", true)],
+            rules: vec![rule("on a", &["a"])],
+            ..Settings::default()
+        },
+        true,
+    );
+    let _asked = bind_fake(&ctl, true);
+    ctl.add_watch("C:/added", false, &context()).unwrap();
+    let _ = reload(&path);
+    ctl.set_watch("b", true).unwrap();
+    let _ = reload(&path);
+    ctl.pause_all();
+    ctl.resume_all();
+    let _ = reload(&path);
+    ctl.remove_watch("a").unwrap();
+    let _ = reload(&path);
+    let mut new = reload(&path);
+    new.general.theme = peekbuddy_core::settings::Theme::Dark;
+    ctl.apply_settings(&new).unwrap();
+    let _ = reload(&path);
+
+    // A state the validator refuses (a rule naming a watch that is not
+    // there) is not written, and the file stays as it was.
+    let (broken, _rows, path) = ctl_of(
+        "invalid-write",
+        Settings {
+            watches: vec![watch("a", true)],
+            rules: vec![rule("on gone", &["gone"])],
+            ..Settings::default()
+        },
+        true,
+    );
+    let before = std::fs::read_to_string(&path).unwrap();
+    let refused = broken.set_watch("a", true).unwrap_err();
+    assert!(refused.contains("would refuse"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }

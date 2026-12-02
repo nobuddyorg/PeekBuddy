@@ -186,7 +186,8 @@ only sends the path; the engine decides (see [IPC](ipc.md)): the data
 directory, the exports folder and anything in them are refused with a message,
 a whole drive asks for a second click ("Add anyway"), a network folder or a
 folder inside another watch is added with a word about it. **Remove** asks
-first and says that the rows already recorded stay.
+first and says that the rows already recorded stay, and which notification
+rules it deletes (those that name only this watch) or changes.
 
 A new watch is saved and armed at once: it is listed **Live** within seconds
 and records from then on, while its first scan (the baseline) runs in the

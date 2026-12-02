@@ -322,3 +322,37 @@ fn every_control_of_the_watches_tab_and_its_questions_has_a_name() {
     harness.run();
     crate::a11y::assert_every_control_is_named(&harness);
 }
+
+/// #617: the Remove question says which rules the removal changes.
+#[test]
+fn the_remove_question_names_the_rules_that_name_the_watch() {
+    use peekbuddy_core::rules::Rule;
+
+    let mut panel = WatchPanel::default();
+    panel.set_watches(vec![watch("docs", r"\\?\C:\docs", WatchState::Live, true)]);
+    panel.rules = vec![
+        Rule {
+            name: String::from("config changed"),
+            watches: vec![String::from("docs")],
+            ..Rule::default()
+        },
+        Rule {
+            name: String::from("unrelated"),
+            watches: vec![String::from("src")],
+            ..Rule::default()
+        },
+    ];
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(900.0, 500.0))
+        .build_ui_state(
+            |ui, (panel, taken): &mut State| {
+                taken.extend(panel.show(ui));
+            },
+            (panel, Vec::new()),
+        );
+    harness.run();
+    harness.get_by_label(r"Remove the watch on C:\docs").click();
+    harness.run();
+    harness.get_by_label_contains("deletes the rule \"config changed\"");
+    assert!(harness.query_by_label_contains("unrelated").is_none());
+}
