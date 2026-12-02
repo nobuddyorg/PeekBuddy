@@ -72,7 +72,10 @@ autostart looks like after the save. The text replaces everything except the
 watches: they change only through `AddWatch`, `RemoveWatch` and the pause
 commands, because the running capture depends on their positions. The engine
 writes the file from its own state, so a later pause never writes old values
-back. `PauseAll`, `ResumeAll` and
+back. Rules are saved with the rest, but a rule that names a watch id the
+engine does not have is refused. The engine compiles rules when it starts, so
+while the saved rules differ from the running ones the result says "the rules
+take effect when PeekBuddy starts again" (#616). `PauseAll`, `ResumeAll` and
 `SetWatchPaused` pause and resume (#63, ADR 0016) and answer `ok: true`, or
 `ok: false` with the reason (an unknown id, a settings file that cannot be
 written).

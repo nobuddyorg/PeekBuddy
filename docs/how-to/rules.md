@@ -12,7 +12,9 @@ notifications as Windows toasts" in Settings (or set
 for a program that is not installed; switching it off removes the shortcut.
 The change takes effect the next time the engine starts. If a toast cannot be
 shown, the balloon is used. Edit rules in Settings, under Notifications, or
-in `settings.toml`.
+in `settings.toml`. Rules are read when the engine starts: a rule you add or
+change takes effect the next time PeekBuddy starts, and Settings says so when
+you save.
 
 Rules live in `settings.toml` as `[[rule]]` tables (all keys are in the
 [settings reference](../reference/settings.md)).

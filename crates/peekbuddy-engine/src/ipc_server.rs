@@ -167,6 +167,9 @@ fn list_watches(ctx: &Shared) -> Vec<WatchInfo> {
     ctx.pause.list()
 }
 
+/// What a save says while the saved rules differ from the running ones.
+pub const RULES_AT_RESTART: &str = "the rules take effect when PeekBuddy starts again";
+
 fn apply_settings(ctx: &Shared, text: &str) -> Message {
     let validation = Context {
         data_dir: ctx.data_dir.clone(),
@@ -174,8 +177,12 @@ fn apply_settings(ctx: &Shared, text: &str) -> Message {
     };
     match settings::load(text, &validation) {
         Loaded::Ok { settings, .. } => match ctx.pause.apply_settings(&settings) {
-            Ok(()) => {
+            Ok(rules_wait) => {
                 let mut message = String::from("saved");
+                if rules_wait {
+                    message.push_str("; ");
+                    message.push_str(RULES_AT_RESTART);
+                }
                 if let Some(ctl) = &ctx.autostart {
                     message.push_str("; ");
                     message.push_str(&ctl.apply(settings.general.autostart).map_or_else(
@@ -548,6 +555,27 @@ mod tests {
         }
         // The refused text did not replace the good file.
         assert_eq!(std::fs::read_to_string(&ctx.settings_path).unwrap(), after);
+
+        // #616: a rule from the settings screen is saved, so the form the
+        // viewer reloads from the file still lists it, and the answer says
+        // when it takes effect.
+        let with_rule = "version = 1\n[[rule]]\nname = \"bursts\"\nthreshold = 5\n";
+        match answer(
+            &ctx,
+            &Message::Command(Command::ApplySettings {
+                toml: with_rule.to_owned(),
+            }),
+        )
+        .as_slice()
+        {
+            [Message::CommandResult { ok: true, message }] => {
+                assert!(message.contains(super::RULES_AT_RESTART), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let saved = std::fs::read_to_string(&ctx.settings_path).unwrap();
+        assert!(saved.contains("name = \"bursts\""), "{saved}");
+        assert!(saved.contains("threshold = 5"), "{saved}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
