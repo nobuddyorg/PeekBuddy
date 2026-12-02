@@ -14,7 +14,10 @@ The change takes effect the next time the engine starts. If a toast cannot be
 shown, the balloon is used. Edit rules in Settings, under Notifications, or
 in `settings.toml`. Rules are read when the engine starts: a rule you add or
 change takes effect the next time PeekBuddy starts, and Settings says so when
-you save.
+you save. In Settings a rule's watches are ticked by their folders and its
+kinds picked as chips; ticking none means every watch or every kind. A form
+with unsaved changes stays as it is when you switch tabs; **Discard** next to
+**Save** goes back to what is saved.
 
 Rules live in `settings.toml` as `[[rule]]` tables (all keys are in the
 [settings reference](../reference/settings.md)).
