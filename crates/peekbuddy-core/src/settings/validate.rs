@@ -184,6 +184,27 @@ fn preset_issues(key: &str, names: &[String], known: &[String], out: &mut Vec<Is
     }
 }
 
+/// What is wrong with the excludes of a watch, in words; empty when nothing
+/// is.
+pub(super) fn exclude_issues(globs: &[String], names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = globs
+        .iter()
+        .filter_map(|pattern| {
+            glob::parse(pattern, CaseMode::Insensitive)
+                .err()
+                .map(|error| format!("`{pattern}` is not a valid glob: {error}"))
+        })
+        .collect();
+    let known = presets::all().unwrap_or_default();
+    out.extend(
+        names
+            .iter()
+            .filter(|name| !known.iter().any(|preset| &preset.name == *name))
+            .map(|name| format!("there is no preset `{name}`")),
+    );
+    out
+}
+
 fn watch_issues(
     index: usize,
     watch: &mut Watch,

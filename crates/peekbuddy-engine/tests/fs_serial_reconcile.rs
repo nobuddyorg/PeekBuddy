@@ -148,6 +148,7 @@ fn spec(tree: &Path) -> RootSpec {
         root: ROOT,
         vol: VolIdx(0),
         path: to_long_path(&wide(tree)).unwrap(),
+        depth: peekbuddy_core::reconcile::Depth::Tree,
     }
 }
 

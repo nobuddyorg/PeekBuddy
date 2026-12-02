@@ -247,6 +247,24 @@ pub enum LiveRow {
     Gone,
 }
 
+/// How much of a root's tree a watch covers, and so how much of it the
+/// snapshot knows (#651).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Depth {
+    /// The folder itself, not what is below its subfolders.
+    Flat,
+    /// The whole tree.
+    Tree,
+}
+
+impl Depth {
+    /// The depth of a watch that is `recursive` or not.
+    #[must_use]
+    pub const fn of(recursive: bool) -> Self {
+        if recursive { Self::Tree } else { Self::Flat }
+    }
+}
+
 /// The last known state of the trees, kept on disk.
 ///
 /// A walk works inside one transaction: [`Snapshot::begin`] first, then
@@ -257,12 +275,12 @@ pub trait Snapshot {
     /// The storage error.
     type Error: std::fmt::Display;
 
-    /// Whether the root has a baseline.
+    /// How deep the baseline of the root goes; `None` without one.
     ///
     /// # Errors
     ///
     /// The storage error.
-    fn is_baselined(&mut self, root: u16) -> Result<bool, Self::Error>;
+    fn baseline(&mut self, root: u16) -> Result<Option<Depth>, Self::Error>;
     /// Makes what is known about `root` be about the folder at `path`: the
     /// snapshot is keyed by the watch's position, and the positions shift
     /// when a watch is removed, so a root whose folder differs from the one
@@ -276,12 +294,12 @@ pub trait Snapshot {
         let _ = (root, path);
         Ok(())
     }
-    /// Marks the root as baselined.
+    /// Marks the root as baselined to `depth`.
     ///
     /// # Errors
     ///
     /// The storage error.
-    fn set_baselined(&mut self, root: u16) -> Result<(), Self::Error>;
+    fn set_baselined(&mut self, root: u16, depth: Depth) -> Result<(), Self::Error>;
     /// Starts the transaction.
     ///
     /// # Errors

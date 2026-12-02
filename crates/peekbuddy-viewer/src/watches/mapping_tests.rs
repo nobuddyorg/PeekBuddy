@@ -13,7 +13,10 @@ fn watch(id: &str, state: WatchState, armed: bool) -> WatchInfo {
     WatchInfo {
         id: id.to_owned(),
         path: format!(r"\\?\C:\{id}"),
-        recursive: true,
+        options: peekbuddy_core::settings::edit::WatchOptions {
+            recursive: true,
+            ..peekbuddy_core::settings::edit::WatchOptions::default()
+        },
         state,
         armed,
         missed_while_paused: 0,
@@ -97,7 +100,7 @@ fn the_restart_offer_appears_only_while_a_saved_watch_waits() {
 #[test]
 fn a_watch_of_one_folder_only_says_so() {
     let mut flat = watch("flat", WatchState::Live, true);
-    flat.recursive = false;
+    flat.options.recursive = false;
     let harness = panel_harness(vec![flat]);
     harness.get_by_label("(this folder only)");
     let harness = panel_harness(vec![watch("deep", WatchState::Live, true)]);
@@ -167,6 +170,7 @@ fn the_first_run_adder_sends_what_the_user_types_and_picks() {
         [
             WatchAction::Add {
                 path: String::from(r"D:\Photos"),
+                recursive: true,
                 confirmed: false
             },
             WatchAction::Browse

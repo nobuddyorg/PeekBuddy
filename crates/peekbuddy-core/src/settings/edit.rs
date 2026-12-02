@@ -5,7 +5,7 @@
 //! decided here, from the settings and the machine's two refused directories.
 //! The functions are pure, so they run on Linux and are tested there.
 
-use super::validate::{Context, is_inside, is_unc, is_whole_drive, normalize_root};
+use super::validate::{Context, exclude_issues, is_inside, is_unc, is_whole_drive, normalize_root};
 use super::{Settings, Watch};
 use crate::rules::Rule;
 
@@ -272,7 +272,7 @@ pub fn check(
     Ok((normalised, notices))
 }
 
-/// Adds a recursive watch on `path`.
+/// Adds a watch on `path`, with its subfolders when `recursive`.
 ///
 /// # Errors
 ///
@@ -280,6 +280,7 @@ pub fn check(
 pub fn add_watch(
     settings: &mut Settings,
     path: &str,
+    recursive: bool,
     confirmed: bool,
     ctx: &Context,
 ) -> Result<Added, Refusal> {
@@ -287,6 +288,7 @@ pub fn add_watch(
     let watch = Watch {
         id: new_id(settings, &normalised),
         path: normalised,
+        recursive,
         ..Watch::default()
     };
     settings.watches.push(watch.clone());
@@ -316,6 +318,64 @@ pub fn remove_watch(settings: &mut Settings, id: &str) -> Result<Removed, Refusa
         watch: settings.watches.remove(index),
         rules,
     })
+}
+
+/// How a folder is watched: what the options of a watch change (#651).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WatchOptions {
+    /// With its subfolders.
+    pub recursive: bool,
+    /// Globs to hide in this watch only.
+    pub exclude_globs: Vec<String>,
+    /// Presets for this watch only.
+    pub presets: Vec<String>,
+}
+
+impl WatchOptions {
+    /// The options of `watch` as they are.
+    #[must_use]
+    pub fn of(watch: &Watch) -> Self {
+        Self {
+            recursive: watch.recursive,
+            exclude_globs: watch.exclude_globs.clone(),
+            presets: watch.presets.clone(),
+        }
+    }
+
+    /// What is wrong with them, in words: a glob that does not compile, a
+    /// preset that does not exist. Empty when nothing is.
+    #[must_use]
+    pub fn problems(&self) -> Vec<String> {
+        exclude_issues(&self.exclude_globs, &self.presets)
+    }
+}
+
+/// Changes the options of the watch `id`; returns those it had.
+///
+/// # Errors
+///
+/// [`Refusal::Unknown`] when there is no such watch, [`Refusal::Invalid`]
+/// for a glob that does not compile or a preset that does not exist; nothing
+/// changes then.
+pub fn set_watch_options(
+    settings: &mut Settings,
+    id: &str,
+    options: &WatchOptions,
+) -> Result<WatchOptions, Refusal> {
+    let watch = settings
+        .watches
+        .iter_mut()
+        .find(|watch| watch.id == id && watch.derived_from.is_none())
+        .ok_or_else(|| Refusal::Unknown(id.to_owned()))?;
+    let problems = options.problems();
+    if !problems.is_empty() {
+        return Err(Refusal::Invalid(problems.join("; ")));
+    }
+    let before = WatchOptions::of(watch);
+    watch.recursive = options.recursive;
+    watch.exclude_globs.clone_from(&options.exclude_globs);
+    watch.presets.clone_from(&options.presets);
+    Ok(before)
 }
 
 /// A stable id for a new root: the folder name in the id alphabet and eight

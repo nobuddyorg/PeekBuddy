@@ -38,7 +38,7 @@ refused from the first four bytes, before any payload is read. Strings are
 `u32 LE byte length | UTF-8`. A decode error closes the connection: a broken
 stream cannot be resynchronised.
 
-## Messages (protocol version 1)
+## Messages (protocol version 2)
 
 | Type | Message | Direction | Payload |
 | --- | --- | --- | --- |
@@ -51,10 +51,13 @@ stream cannot be resynchronised.
 | 7 | `Counters` | engine to viewer | six `u64`: events received, rows persisted, overflows, gaps, ring high-water, last batch size |
 | 8 | `WatchState` | engine to viewer | `u32 index`, `u8 state` (0 live, 1 paused, 2 gap, 3 lost) |
 | 9 | `Resync` | engine to viewer | `u64 from_id`: live-tail frames were dropped, re-query from this row |
-| 10 | `Command` | viewer to engine | `u8 kind` then fields: 0 pause all, 1 resume all, 2 set watch paused (string id, `u8`), 3 add watch (string path), 4 remove watch (string id), 5 apply settings (string TOML), 6 mark now (string name), 7 rename marker (`u64` event id, string name), 8 pause all for a while (`u32` seconds) |
+| 10 | `Command` | viewer to engine | `u8 kind` then fields: 0 pause all, 1 resume all, 2 set watch paused (string id, `u8`), 3 add watch (string path, `u8 recursive`, `u8 confirmed`), 4 remove watch (string id), 5 apply settings (string TOML), 6 mark now (string name), 7 rename marker (`u64` event id, string name), 8 pause all for a while (`u32` seconds), 9 set watch options (string id, options) |
 | 11 | `CommandResult` | engine to viewer | `u8 ok`, string message |
 | 12 | `ListWatches` | viewer to engine | none |
-| 13 | `WatchList` | engine to viewer | `u32 count`, then per watch: string id, string path, `u8 recursive`, `u8 state` (index into the F19 states, `WatchState::ALL`), `u8 armed`, `u64 missed_while_paused` |
+| 13 | `WatchList` | engine to viewer | `u32 count`, then per watch: string id, string path, options, `u8 state` (index into the F19 states, `WatchState::ALL`), `u8 armed`, `u64 missed_while_paused` |
+
+Options are `u8 recursive`, then the globs and the presets, each as `u32 count`
+and that many strings.
 
 Types 7 to 9 are defined and encoded, but the engine does not send them: the
 viewer reads counters and states from the store and from `WatchList`.
@@ -92,7 +95,7 @@ missed counts; it answers "paused for 15 minutes" (#648). A later
 `PauseAll`, `ResumeAll` or `PauseAllFor` replaces the end, and like any
 global pause it does not survive an engine restart.
 
-Watch management (#68): `AddWatch { path, confirmed }` validates the path
+Watch management (#68): `AddWatch { path, recursive, confirmed }` validates the path
 with `peekbuddy_core::settings::edit` (the data directory, the exports folder
 and anything inside them are refused; a root that is watched already is
 refused; a whole drive needs `confirmed`), writes `settings.toml` atomically
@@ -112,6 +115,24 @@ reconcile is its baseline, as for a watch armed at start. Only a watch the
 running engine cannot take (its folder cannot be opened) reports
 `armed: false` and the state `Arming` until the viewer restarts the engine
 (`Shutdown`, then a new start).
+
+`SetWatchOptions { id, options }` (#651) changes how a watch watches its
+folder: with its subfolders or not, and the globs and presets hidden in views
+for this watch only. A glob that does not compile or an unknown preset is
+refused and nothing changes. The file is written, and the running capture
+follows without a restart; the answer says `it applies now`, or that it applies
+with the next engine start when the engine does not watch the folder yet.
+
+- **Subfolders**: the watch goes through `Arming` back to `Live`, two state
+  rows. The new handle is armed before the old one is drained and closed, so
+  the change is no gap; a file changed in the moment both are armed can be two
+  rows. The walk that follows compares what both ways of watching cover. What
+  is newly covered is taken as a baseline, without rows, and what is no longer
+  covered is forgotten, without rows.
+- **Excludes**: the filters are swapped under the running capture. The rows
+  already recorded keep their mark. Global filters saved meanwhile still wait
+  for the next start (#625).
+
 The file is written with the settings serializer, so comments in it are not
 kept.
 
@@ -130,3 +151,4 @@ after 5 s and drops the client.
 | 1 (still, unreleased) | #68 adds `ListWatches`, `WatchList` and the `confirmed` flag of `AddWatch`. The first release is the first shipped protocol version. |
 | 1 (still, unreleased) | #82 adds `MarkNow` and `RenameMarker` commands. |
 | 1 (still, unreleased) | #648 adds `PauseAllFor`. |
+| 2 | #651 adds `SetWatchOptions`, the `recursive` flag of `AddWatch`, and the options of a watch in `WatchList` (in place of its `recursive`). |

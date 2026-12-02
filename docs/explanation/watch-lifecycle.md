@@ -46,6 +46,7 @@ wire byte in bits 16 to 23. The codes are on disk and only ever appended.
 | 19 | root restored | the parent watch saw the root again |
 | 20, 21 | device not ready, device gone | a probe after an unexpected error |
 | 22 | verified ok | a probe found everything fine after an unexpected error |
+| 23 | options changed | the user changed whether the subfolders are watched (#651) |
 
 ## What does what
 
@@ -68,6 +69,14 @@ wire byte in bits 16 to 23. The codes are on disk and only ever appended.
   handle in answer, so "Safely Remove Hardware" works. Arrival of a volume
   interface restores lost watches. Unregistration happens on the host's worker
   thread, never inside a callback.
+- **Changed options** (#651): a watch that is to cover its subfolders, or no
+  longer, goes `Arming` (options changed) and `Live` (armed). The capture
+  thread arms the new handle first, then cancels the old one and reads it once
+  more if its last read had completed, because the kernel may hold records
+  behind that one. So nothing is missed in between and no gap is written; a
+  change made while both are armed can be two rows. A reconcile follows with
+  the new extent: what is newly covered is a baseline, what is no longer
+  covered leaves the snapshot, both without rows.
 - **Power**: `PowerRegisterSuspendResumeNotification` in callback form. A
   suspend flushes the ring and commits; a resume verifies every volume and
   expects an overflow, which takes the normal gap path.

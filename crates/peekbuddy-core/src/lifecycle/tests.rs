@@ -359,6 +359,7 @@ fn reason_codes_are_stable() {
         (Reason::DeviceNotReady, 20),
         (Reason::DeviceGone, 21),
         (Reason::VerifiedOk, 22),
+        (Reason::OptionsChanged, 23),
     ];
     for (reason, code) in all {
         assert_eq!(reason.code(), code);
@@ -399,6 +400,7 @@ fn arb_signal() -> impl Strategy<Value = Signal> {
         Just(Signal::VolumeBack),
         Just(Signal::PowerSuspend),
         Just(Signal::PowerResume),
+        Just(Signal::OptionsChanged),
     ]
 }
 
@@ -474,6 +476,11 @@ impl StateMachineTest for Sut {
                     && t.from.handle_open()
                 {
                     assert!(acts.contains(&Action::CloseHandle), "{signal:?}: {t:?}");
+                }
+                // A change of the options arms again.
+                if t.reason == Reason::OptionsChanged {
+                    assert_eq!(t.to, State::Arming);
+                    assert!(acts.contains(&Action::Rearm), "{signal:?}: {t:?}");
                 }
                 // Leaving a closed state reopens.
                 if !t.from.handle_open() && t.to.handle_open() {
@@ -626,4 +633,80 @@ fn a_root_that_goes_while_paused_by_the_user_is_lost_but_not_while_locked() {
         assert_eq!(m.signal(signal), Outcome::default(), "{signal:?}");
         assert_eq!(m.state(), before);
     }
+}
+
+/// #651: a live watch goes through `Arming` back to `Live`, with a walk that
+/// claims no gap: the new handle was armed before the old one went.
+#[test]
+fn changed_options_arm_again_and_walk_without_a_gap() {
+    for before in [
+        vec![],
+        vec![Signal::Gap(GapReason::BufferOverflow)],
+        vec![
+            Signal::Gap(GapReason::BufferOverflow),
+            Signal::ReconcileStarted,
+        ],
+    ] {
+        let mut m = live();
+        let _ = feed(&mut m, &before);
+        let out = m.signal(Signal::OptionsChanged);
+        assert_eq!(m.state(), State::Arming);
+        assert_eq!(out.transition.unwrap().reason, Reason::OptionsChanged);
+        assert_eq!(actions(&out), [Action::Rearm]);
+        // A walk of the old extent that ends now decides nothing.
+        assert_eq!(m.signal(Signal::ReconcileDone), Outcome::default());
+        let out = m.signal(Signal::Armed);
+        assert_eq!(m.state(), State::Live);
+        assert_eq!(actions(&out), [Action::Reconcile(None)]);
+    }
+}
+
+#[test]
+fn changed_options_before_the_first_arming_keep_the_walk_of_a_start() {
+    let mut m = Machine::new();
+    let out = m.signal(Signal::OptionsChanged);
+    assert_eq!(out.transition, None);
+    assert_eq!(actions(&out), [Action::Rearm]);
+    let out = m.signal(Signal::Armed);
+    assert_eq!(
+        actions(&out),
+        [Action::Reconcile(Some(GapReason::EngineNotRunning))]
+    );
+}
+
+#[test]
+fn changed_options_of_a_paused_watch_wait_for_the_resume_with_the_walk() {
+    let mut m = live();
+    let _ = m.signal(Signal::UserPause);
+    let out = m.signal(Signal::OptionsChanged);
+    assert_eq!(out.transition, None);
+    assert_eq!(actions(&out), [Action::Rearm]);
+    let resume = Signal::UserResume {
+        missed: 0,
+        lower_bound: false,
+    };
+    assert_eq!(actions(&m.signal(resume)), [Action::Reconcile(None)]);
+    // Paused between the change and the arming: the walk is still owed.
+    let mut m = live();
+    let _ = feed(&mut m, &[Signal::OptionsChanged, Signal::UserPause]);
+    assert_eq!(m.signal(Signal::Armed), Outcome::default());
+    assert_eq!(actions(&m.signal(resume)), [Action::Reconcile(None)]);
+}
+
+#[test]
+fn changed_options_of_a_watch_without_a_handle_wait_for_the_reopen() {
+    for signal in [Signal::RootDeleted, Signal::VolumeLock, Signal::QueryRemove] {
+        let mut m = live();
+        let _ = m.signal(signal);
+        assert_eq!(m.signal(Signal::OptionsChanged), Outcome::default());
+    }
+}
+
+#[test]
+fn a_watch_that_cannot_be_armed_the_new_way_is_lost_and_waits() {
+    let mut m = live();
+    let _ = m.signal(Signal::OptionsChanged);
+    let out = m.signal(Signal::ArmFailed);
+    assert_eq!(m.state(), State::Lost(Reason::ArmFailed));
+    assert_eq!(actions(&out), [Action::CloseHandle, Action::WatchParent]);
 }

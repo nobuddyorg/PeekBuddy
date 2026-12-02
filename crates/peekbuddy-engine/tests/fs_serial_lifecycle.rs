@@ -212,6 +212,7 @@ fn start(tag: &str, gate: Option<Arc<Gate>>) -> Fixture {
             root: ROOT,
             vol: VolIdx(0),
             path: spec.long.clone(),
+            depth: peekbuddy_core::reconcile::Depth::Tree,
         }],
         clock,
         Host::observer(&bind),
@@ -272,6 +273,7 @@ const ROOT_MOVED: u16 = 18;
 const ROOT_RESTORED: u16 = 19;
 const DEVICE_NOT_READY: u16 = 20;
 const DEVICE_GONE: u16 = 21;
+const OPTIONS_CHANGED: u16 = 23;
 
 #[test]
 fn a_watch_comes_up_live_reconciles_and_captures() {
@@ -542,4 +544,60 @@ fn arm_ingest_and_stop_cycles_leave_the_handle_count_where_the_first_left_it() {
             assert_eq!(settled(Some(after_first)), after_first);
         }
     }
+}
+
+/// #651: a live watch goes from its tree to the folder only and back: both
+/// rows each time, no gap, and what is below is neither reported nor, when it
+/// is watched again, taken for new.
+#[test]
+fn a_live_watch_changes_its_extent_without_a_restart() {
+    let fx = start("extent", None);
+    let tree = fx.scratch.tree();
+    std::fs::create_dir(tree.join("sub")).unwrap();
+    wait_for("live", || fx.log.has_state(WatchState::Live, ARMED));
+    wait_for("the baseline", || {
+        !fx.log.names(Kind::BaselineEstablished).is_empty()
+    });
+    let count = |state: WatchState, reason: u16| {
+        fx.log
+            .states()
+            .iter()
+            .filter(|row| **row == (state, reason))
+            .count()
+    };
+    let walks = || fx.log.names(Kind::ReconcileFinished).len();
+
+    assert!(fx.signaller.set_recursive(ROOT, false));
+    wait_for("live as the folder only", || {
+        count(WatchState::Live, ARMED) == 2
+    });
+    assert_eq!(count(WatchState::Arming, OPTIONS_CHANGED), 1);
+    wait_for("its walk", || walks() == 1);
+    std::fs::write(tree.join("sub").join("unseen.txt"), b"x").unwrap();
+    std::fs::write(tree.join("seen.txt"), b"x").unwrap();
+    wait_for("the file of the folder", || {
+        fx.log.names(Kind::Created).iter().any(|n| n == "seen.txt")
+    });
+
+    assert!(fx.signaller.set_recursive(ROOT, true));
+    wait_for("live as a tree", || count(WatchState::Live, ARMED) == 3);
+    wait_for("its walk", || walks() == 2);
+    std::fs::write(tree.join("sub").join("later.txt"), b"x").unwrap();
+    wait_for("the file below", || {
+        fx.log
+            .names(Kind::Created)
+            .iter()
+            .any(|n| n == r"sub\later.txt")
+    });
+    for kind in [Kind::Created, Kind::ReconciledCreated] {
+        assert!(
+            fx.log.names(kind).iter().all(|n| !n.contains("unseen")),
+            "{kind:?}"
+        );
+    }
+    assert!(!fx.log.has_state(WatchState::Lost, ROOT_DELETED));
+    assert!(
+        !fx.signaller.set_recursive(RootIdx(9), true),
+        "no such root"
+    );
 }

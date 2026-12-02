@@ -18,13 +18,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use peekbuddy_core::event::{Event, GapReason, RootIdx, VolIdx};
-use peekbuddy_core::filter::{FilterSet, Scratch};
 use peekbuddy_core::name::WideStr;
 use peekbuddy_core::reconcile::walk::{Config, Summary, run};
-use peekbuddy_core::reconcile::{LiveLog, RowOut, Snapshot};
+use peekbuddy_core::reconcile::{Depth, LiveLog, RowOut, Snapshot};
 use peekbuddy_store::batch::Batch;
 use peekbuddy_store::pipeline::{Producer, Push};
 use peekbuddy_win::reconcile::{BackgroundMode, DirLister};
+
+use crate::live_filters::{FiltersInUse, LiveFilters};
 
 /// How long a walk waits for its rows to reach the disk.
 const FLUSH_DEADLINE: Duration = Duration::from_secs(30);
@@ -55,6 +56,8 @@ pub struct RootSpec {
     pub vol: VolIdx,
     /// The `\\?\` path of the directory.
     pub path: Vec<u16>,
+    /// How much of the tree a walk covers (#651).
+    pub depth: Depth,
 }
 
 /// Rows into the writer queue, durable on [`RowOut::flush`].
@@ -64,7 +67,7 @@ pub struct StoreRows {
     lost_before: u64,
     /// The filters of the settings: a row they hide in views is flagged, as
     /// a live one is (#614). A walk's rows are never dropped.
-    filters: Option<(Arc<FilterSet>, Scratch)>,
+    filters: Option<FiltersInUse>,
 }
 
 impl std::fmt::Debug for StoreRows {
@@ -88,8 +91,8 @@ impl StoreRows {
 
     /// Flags the rows `filters` hide in views.
     #[must_use]
-    pub fn with_filters(mut self, filters: Option<Arc<FilterSet>>) -> Self {
-        self.filters = filters.map(|filters| (filters, Scratch::new()));
+    pub fn with_filters(mut self, filters: &Arc<LiveFilters>) -> Self {
+        self.filters = Some(FiltersInUse::new(filters));
         self
     }
 
@@ -105,10 +108,10 @@ impl StoreRows {
 impl RowOut for StoreRows {
     fn row(&mut self, event: &Event, name: &[u16]) {
         let mut flagged = *event;
-        if let Some((filters, scratch)) = &mut self.filters
+        if let Some(filters) = &mut self.filters
             && !name.is_empty()
         {
-            let _ = filters.mark(&mut flagged, WideStr::new(name), scratch);
+            let _ = filters.mark(&mut flagged, WideStr::new(name));
         }
         let event = &flagged;
         let mut batch = self
@@ -397,6 +400,7 @@ fn work<N: Snapshot, R: RowOut>(
             let cfg = Config {
                 root: spec.root,
                 vol: spec.vol,
+                depth: spec.depth,
                 reason,
                 cancel: &shared.cancel,
                 clock,

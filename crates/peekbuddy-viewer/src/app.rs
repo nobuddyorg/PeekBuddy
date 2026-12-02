@@ -566,7 +566,16 @@ impl ViewerApp {
     /// Carries out what the user asked for on a watch screen.
     fn watch_action(&mut self, action: WatchAction, origin: Origin) {
         let command = match action {
-            WatchAction::Add { path, confirmed } => Command::AddWatch { path, confirmed },
+            WatchAction::Add {
+                path,
+                recursive,
+                confirmed,
+            } => Command::AddWatch {
+                path,
+                recursive,
+                confirmed,
+            },
+            WatchAction::SetOptions { id, options } => Command::SetWatchOptions { id, options },
             WatchAction::Remove(id) => Command::RemoveWatch { id },
             WatchAction::SetPaused { id, paused } => Command::SetWatchPaused { id, paused },
             WatchAction::Browse => {

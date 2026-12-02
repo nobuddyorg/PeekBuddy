@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use peekbuddy_core::event::{Event, RootIdx, VolIdx, WatchState};
 use peekbuddy_core::ipc::WatchInfo;
 use peekbuddy_core::pause::{Pause, Transition};
-use peekbuddy_core::settings::edit::{self, Added, Refusal, Removed};
+use peekbuddy_core::settings::edit::{self, Added, Refusal, Removed, WatchOptions};
 use peekbuddy_core::settings::{Context, Loaded, Settings, Watch, to_toml};
 use peekbuddy_store::pipeline::Producer;
 
@@ -74,6 +74,15 @@ pub fn now_ticks() -> (u64, u64) {
 /// Arms the watch of the settings at a position while the engine runs;
 /// `true` when the capture host took it.
 pub type ArmFn = Box<dyn Fn(RootIdx, &Watch) -> bool + Send + Sync>;
+
+/// Changes how the watches run while the engine runs (#651).
+pub struct OptionsFns {
+    /// Watches the root with its subfolders or without; `true` when the
+    /// capture host took it.
+    pub rearm: ArmFn,
+    /// Uses the excludes of these settings from now on.
+    pub refilter: Box<dyn Fn(&Settings) + Send + Sync>,
+}
 
 /// What a refused write says when `settings.toml` changed on disk while the
 /// engine ran (#624).
@@ -123,6 +132,8 @@ pub struct PauseCtl {
     signals: OnceLock<Arc<OnceLock<Signaller>>>,
     /// Arms an added watch, once the engine has said how.
     arm: OnceLock<ArmFn>,
+    /// Applies changed options of a watch, once the engine has said how.
+    options: OnceLock<OptionsFns>,
     /// Hands saved retention caps to the running store (#625).
     caps: OnceLock<CapsFn>,
 }
@@ -176,6 +187,7 @@ impl PauseCtl {
             signals: OnceLock::new(),
             arm: OnceLock::new(),
             caps: OnceLock::new(),
+            options: OnceLock::new(),
             inner: Mutex::new(Inner {
                 on_disk: std::fs::read(&settings_path).ok(),
                 started: settings.watches.len(),
@@ -331,7 +343,8 @@ impl std::fmt::Display for EditError {
 }
 
 impl PauseCtl {
-    /// Adds a recursive watch on `path`: validated, written to
+    /// Adds a watch on `path`, with its subfolders when `recursive`: validated,
+    /// written to
     /// `settings.toml`, listed and armed. The second value says whether it
     /// was armed now; if not, it starts capturing with the next engine start.
     /// A global pause in force pauses it too, with its row.
@@ -345,6 +358,7 @@ impl PauseCtl {
     pub fn add_watch(
         &self,
         path: &str,
+        recursive: bool,
         confirmed: bool,
         context: &Context,
     ) -> Result<(Added, bool), EditError> {
@@ -354,8 +368,8 @@ impl PauseCtl {
             .map_err(|_| EditError::Failed(String::from("watch control is unavailable")))?;
         inner.writable()?;
         let mut view = inner.live_settings();
-        let added =
-            edit::add_watch(&mut view, path, confirmed, context).map_err(EditError::Refused)?;
+        let added = edit::add_watch(&mut view, path, recursive, confirmed, context)
+            .map_err(EditError::Refused)?;
         inner.write(&view).map_err(EditError::Failed)?;
         let index = inner.settings.watches.len();
         inner.settings.watches.push(added.watch.clone());
@@ -380,6 +394,50 @@ impl PauseCtl {
     /// Tells the control how to arm a watch added while the engine runs.
     pub fn bind_arming(&self, arm: ArmFn) {
         let _ = self.arm.set(arm);
+    }
+
+    /// Tells the control how to apply changed options of a watch.
+    pub fn bind_options(&self, options: OptionsFns) {
+        let _ = self.options.set(options);
+    }
+
+    /// Changes how the watch `id` watches its folder: validated, written to
+    /// `settings.toml`, and applied to the running capture (#651). The
+    /// answer says whether the running engine uses the new options; if not,
+    /// they take effect with its next start.
+    ///
+    /// # Errors
+    ///
+    /// As [`PauseCtl::add_watch`]; nothing changes then.
+    pub fn set_watch_options(&self, id: &str, options: &WatchOptions) -> Result<bool, EditError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| EditError::Failed(String::from("watch control is unavailable")))?;
+        inner.writable()?;
+        let index = inner
+            .position_of(id)
+            .ok_or_else(|| EditError::Refused(Refusal::Unknown(id.to_owned())))?;
+        let mut view = inner.live_settings();
+        let before = edit::set_watch_options(&mut view, id, options).map_err(EditError::Refused)?;
+        if before == *options {
+            return Ok(true);
+        }
+        inner.write(&view).map_err(EditError::Failed)?;
+        let Some(watch) = inner.settings.watches.get_mut(index) else {
+            return Ok(false);
+        };
+        watch.recursive = options.recursive;
+        watch.exclude_globs.clone_from(&options.exclude_globs);
+        watch.presets.clone_from(&options.presets);
+        let watch = watch.clone();
+        let Some(apply) = self.options.get().filter(|_| inner.is_armed(index)) else {
+            return Ok(false);
+        };
+        if before.exclude_globs != options.exclude_globs || before.presets != options.presets {
+            (apply.refilter)(&inner.filter_settings());
+        }
+        Ok(before.recursive == options.recursive || (apply.rearm)(root_of(index), &watch))
     }
 
     /// Removes the watch `id`. Rows already recorded stay in the log; an
@@ -586,7 +644,7 @@ impl PauseCtl {
                 WatchInfo {
                     id: watch.id.clone(),
                     path: watch.path.clone(),
-                    recursive: watch.recursive,
+                    options: WatchOptions::of(watch),
                     state,
                     armed,
                     missed_while_paused: if armed { self.pause.missed(root) } else { 0 },
@@ -623,6 +681,17 @@ impl Inner {
             .map(|(_, watch)| watch.clone())
             .collect();
         live
+    }
+
+    /// What the filters of the running capture are compiled from: the
+    /// global ones of the start (later ones wait for the next, #625) and the
+    /// watches at their positions, the removed ones too.
+    fn filter_settings(&self) -> Settings {
+        Settings {
+            filters: self.running_filters.clone(),
+            watches: self.settings.watches.clone(),
+            ..Settings::default()
+        }
     }
 
     fn writable(&self) -> Result<(), EditError> {
