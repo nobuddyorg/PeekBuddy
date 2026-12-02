@@ -880,6 +880,48 @@ how = "criterion bench query/broad_name_rare_kind_1m in the nightly query bench 
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.query.page_keyset_default_10m"
+metric = "a keyset page from the middle of the log in the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#654"
+workload = "10M-row store, default view (cloud churn hidden)"
+how = "criterion bench query/page_keyset_default_10m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.page_newest_default_1m"
+metric = "the newest page in the default view, as the viewer asks first and on every tail poll"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#654"
+workload = "1M-row store, default view (cloud churn hidden)"
+how = "criterion bench query/page_newest_default_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.filtered_first_default_1m"
+metric = "calls until the first filtered row in the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#654"
+workload = "1M-row store, glob that one row in a thousand matches, cloud churn hidden"
+how = "criterion bench query/filtered_first_default_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.viewer.scroll_frame_p95"
 metric = "95th percentile of the frame time of the log grid under a scripted scroll"
 unit = "ns"

@@ -180,7 +180,7 @@ impl Reader {
                 (segment.rows > 0).then_some((segment.first_id, segment.last_id))
             } else {
                 match open_segment(&self.dir.join(&segment.file)) {
-                    Ok(conn) => id_range(&conn)?,
+                    Ok(conn) => segment_ids(&conn)?,
                     Err(_) => None,
                 }
             };
@@ -377,6 +377,8 @@ struct Walk<'a> {
     started: Instant,
     /// Ids the next scan window covers.
     window: i64,
+    /// A segment was scanned in this call (its setup did not count).
+    scanned_any: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -396,6 +398,7 @@ impl<'a> Walk<'a> {
             budget,
             started: Instant::now(),
             window: FIRST_WINDOW,
+            scanned_any: false,
         }
     }
 
@@ -459,6 +462,12 @@ impl<'a> Walk<'a> {
         } else {
             None
         };
+        // The budget is for the windows: opening the segment and reading its
+        // bounds do not use it up before the first window ran (#654).
+        if !self.scanned_any {
+            self.scanned_any = true;
+            self.started = Instant::now();
+        }
         let stepped = query.walks_windows() || self.scratch.is_some();
         let limit = self.request.limit;
         loop {
@@ -924,25 +933,33 @@ fn statements(
     (sql, indexed)
 }
 
+/// The bounds of a segment as two scalar subqueries: SQLite answers a lone
+/// `min(id)` or `max(id)` with one lookup of the primary key, while both in
+/// one statement scan a whole index, 45 ms per million rows (#654).
+pub(crate) const SEGMENT_IDS: &str =
+    "SELECT (SELECT min(id) FROM event), (SELECT max(id) FROM event)";
+
 /// The lowest and the highest event id of the segment; `None` when it is
 /// empty.
-fn segment_ids(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
-    conn.query_row("SELECT min(id), max(id) FROM event", [], |row| {
-        Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
-    })
-    .map(|(low, high)| low.zip(high))
+pub(crate) fn segment_ids(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
+    conn.prepare_cached(SEGMENT_IDS)?
+        .query_row([], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+        })
+        .map(|(low, high)| low.zip(high))
 }
 
-/// As [`segment_ids`], as two scalar subqueries: SQLite answers a lone
-/// `min(id)` or `max(id)` with one lookup of the primary key, while both in
-/// one statement walk the whole table.
-fn id_range(conn: &Connection) -> rusqlite::Result<Option<(i64, i64)>> {
-    conn.query_row(
-        "SELECT (SELECT min(id) FROM event), (SELECT max(id) FROM event)",
-        [],
-        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
-    )
-    .map(|(low, high)| low.zip(high))
+/// The query plan of the statement that reads a segment's lowest and
+/// highest event id, one line per step, for the plan snapshot: two searches
+/// of the primary key, no scan (#654).
+///
+/// # Errors
+///
+/// SQLite's error.
+pub fn explain_segment_ids(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {SEGMENT_IDS}"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(3))?;
+    rows.collect()
 }
 
 fn to_i64(value: u64) -> i64 {

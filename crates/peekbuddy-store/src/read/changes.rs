@@ -260,11 +260,8 @@ impl Reader {
             ) else {
                 continue;
             };
-            let (low, high): (Option<i64>, Option<i64>) =
-                conn.query_row("SELECT min(id), max(id) FROM event", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
-            let (Some(mut low), Some(mut high)) = (low, high) else {
+            // Two lookups, not a scan of the whole index (#654).
+            let Some((mut low, mut high)) = super::segment_ids(&conn)? else {
                 continue;
             };
             let ts_of = |id: i64| -> rusqlite::Result<Option<i64>> {
