@@ -173,15 +173,16 @@ pub fn register_provider() -> Provider {
 pub use run::run;
 
 /// Whether an engine start opens the viewer by itself: a start with a tray
-/// on a data folder where nothing was set up yet (#620).
+/// on a data folder where nothing was set up yet (#620). `quiet` is a start
+/// that must open nothing: headless, or a measuring run.
 #[cfg(windows)]
 #[must_use]
 pub fn opens_viewer_at_start(
-    headless: bool,
+    quiet: bool,
     settings: &peekbuddy_core::settings::Settings,
     state: &settings::State,
 ) -> bool {
-    !headless && settings.general.first_run && settings.watches.is_empty() && !state.is_problem()
+    !quiet && settings.general.first_run && settings.watches.is_empty() && !state.is_problem()
 }
 
 /// What the message box of an engine that cannot start says (#623).
@@ -937,7 +938,10 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
         }
         // A first start (from Explorer, a new user) opens the window with
         // the welcome screens; the tray alone says nothing (#620).
-        if crate::opens_viewer_at_start(options.headless, &loaded.settings, &loaded.state) {
+        // A measuring run (`--perf-probe`) opens nothing: the window would
+        // outlive the probe and hold its output open.
+        let quiet = options.headless || options.probe.is_some();
+        if crate::opens_viewer_at_start(quiet, &loaded.settings, &loaded.state) {
             crate::instrument::spawn_viewer(
                 &std::env::current_exe()?,
                 &crate::instrument::viewer_args(options.data_dir.as_deref()),
