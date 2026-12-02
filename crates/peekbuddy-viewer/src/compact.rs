@@ -13,10 +13,20 @@
 //! island sees it, and the scrollbar still counts raw rows (an estimate in
 //! compact mode). Nothing is hidden for good: with every group expanded the
 //! grid shows exactly the raw rows.
+//!
+//! Deriving the whole island costs about a microsecond per row, and it ran
+//! on every page and every tail batch (#659). [`LiveFolds`] keeps the
+//! streaming deriver of the held rows and feeds it only the rows that arrive
+//! at the newest end; a clone closes the bursts that are still open for the
+//! folds of the frame. Rows trimmed at the old end leave their groups as
+//! they were (the counts are approximate there anyway); older rows, a jump
+//! or a new filter derive the island again.
 
 use std::collections::{BTreeSet, HashMap};
 
-use peekbuddy_core::derive::{Config, DisplayItem, GroupKind, ViewMode, derive_all};
+use peekbuddy_core::derive::{
+    Config, Deriver, DisplayItem, Group, GroupKind, ViewMode, derive_all,
+};
 use peekbuddy_core::event::{Event, Flags, NameKind, NameRef, RootIdx, StoredEvent, VolIdx};
 use peekbuddy_core::name::WideStr;
 use peekbuddy_core::settings::DEFAULT_COALESCE_MS;
@@ -67,6 +77,115 @@ pub struct Folds {
     /// `hidden[k]` is how many of the first `k` held rows (in display order)
     /// are folded away.
     hidden: Vec<u32>,
+}
+
+/// The deriver's settings for a group window of `window_ms`: the setting is
+/// the window of a group, so the save window of the deriver (a burst lives
+/// for the larger of the two) is the same.
+fn config(window_ms: u32) -> Config {
+    Config {
+        mode: ViewMode::Compact,
+        save_window_ms: window_ms,
+        coalesce_window_ms: window_ms,
+        ..Config::default()
+    }
+}
+
+/// The group an item is, if it is one.
+fn group_of(item: DisplayItem) -> Option<Group> {
+    match item {
+        DisplayItem::Group(group) => Some(group),
+        DisplayItem::Raw(_) | DisplayItem::Unpaired(_) => None,
+    }
+}
+
+/// Groups that [`LiveFolds`] keeps before it derives the island again: a
+/// view that follows a busy log for hours would otherwise collect them for
+/// ever.
+const MAX_KEPT_GROUPS: usize = 50_000;
+
+/// The groups of the held rows, kept up to date as rows arrive at the newest
+/// end (#659).
+#[derive(Debug, Clone)]
+pub struct LiveFolds {
+    /// What the rows were fed under: the view's generation (its filter) and
+    /// the group window.
+    key: (u64, u32),
+    deriver: Deriver,
+    roots: Vec<Vec<u16>>,
+    /// The groups the deriver has closed.
+    groups: Vec<Group>,
+    /// The oldest and the newest id fed.
+    oldest: i64,
+    newest: i64,
+}
+
+impl LiveFolds {
+    /// Brings `live` to the rows held now (newest first): the newer rows are
+    /// fed to the deriver it has, or a new one derives them all. `key` is
+    /// the view's generation and the group window; another key, older rows
+    /// than were fed, rows missing at the newest end, or a gap after the
+    /// newest fed, start again.
+    pub fn update<'a>(
+        live: &mut Option<Self>,
+        rows: impl DoubleEndedIterator<Item = &'a GridRow> + Clone,
+        key: (u64, u32),
+    ) {
+        let (Some(newest), Some(oldest)) = (
+            rows.clone().next().map(|row| row.id),
+            rows.clone().next_back().map(|row| row.id),
+        ) else {
+            *live = None;
+            return;
+        };
+        let goes_on = live.as_ref().is_some_and(|kept| {
+            kept.key == key
+                && oldest >= kept.oldest
+                && newest >= kept.newest
+                && oldest <= kept.newest
+                && kept.groups.len() <= MAX_KEPT_GROUPS
+        });
+        if !goes_on {
+            *live = Some(Self {
+                key,
+                deriver: Deriver::new(config(key.1)),
+                roots: Vec::new(),
+                groups: Vec::new(),
+                oldest,
+                newest: i64::MIN,
+            });
+        }
+        let Some(kept) = live.as_mut() else {
+            return;
+        };
+        let fed = kept.newest;
+        for row in rows.rev().filter(|row| row.id > fed) {
+            let event = stored(row, &mut kept.roots);
+            kept.deriver.push(event, WideStr::new(&row.raw.path));
+        }
+        kept.newest = newest;
+        let mut items = Vec::new();
+        kept.deriver.take(&mut items);
+        kept.groups.extend(items.into_iter().filter_map(group_of));
+    }
+
+    /// The folds of `rows` (the rows `update` saw) with the bursts that are
+    /// still open closed as they stand.
+    #[must_use]
+    pub fn folds<'a>(
+        &self,
+        rows: impl DoubleEndedIterator<Item = &'a GridRow> + Clone,
+        top: u64,
+        expanded: &BTreeSet<i64>,
+        sorted: Order,
+    ) -> Folds {
+        let mut open = self.deriver.clone();
+        open.finish();
+        let mut items = Vec::new();
+        open.take(&mut items);
+        let open: Vec<Group> = items.into_iter().filter_map(group_of).collect();
+        Folds::from_groups(self.groups.iter().chain(&open), rows, top, expanded, sorted)
+    }
 }
 
 /// The `RootIdx` for the roots of the held rows, in order of appearance.
@@ -146,25 +265,27 @@ impl Folds {
             .rev()
             .map(|row| (stored(row, &mut roots), row.raw.path.as_slice()))
             .collect();
-        // The setting is the window of a group, so the save window of the
-        // deriver (a burst lives for the larger of the two) is the same.
-        let config = Config {
-            mode: ViewMode::Compact,
-            save_window_ms: window_ms,
-            coalesce_window_ms: window_ms,
-            ..Config::default()
-        };
         let (items, _) = derive_all(
-            config,
+            config(window_ms),
             events
                 .iter()
                 .map(|(event, path)| (*event, WideStr::new(path))),
         );
+        let groups: Vec<Group> = items.into_iter().filter_map(group_of).collect();
+        Self::from_groups(groups.iter(), rows, top, expanded, sorted)
+    }
+
+    /// The folds of `rows` (newest first, the first shown at `top`) from
+    /// the groups derived over them.
+    fn from_groups<'a, 'g>(
+        groups: impl Iterator<Item = &'g Group>,
+        rows: impl DoubleEndedIterator<Item = &'a GridRow> + Clone,
+        top: u64,
+        expanded: &BTreeSet<i64>,
+        sorted: Order,
+    ) -> Self {
         let mut marks = HashMap::new();
-        for item in items {
-            let DisplayItem::Group(group) = item else {
-                continue;
-            };
+        for group in groups {
             let ids: Vec<i64> = group
                 .member_ids
                 .iter()
@@ -186,7 +307,7 @@ impl Folds {
                 marks.insert(*id, if open { Fold::Inside } else { Fold::Folded });
             }
         }
-        let mut hidden = Vec::with_capacity(events.len() + 1);
+        let mut hidden = Vec::with_capacity(rows.clone().count() + 1);
         let mut count = 0_u32;
         hidden.push(0);
         let mut tally = |row: &GridRow| {

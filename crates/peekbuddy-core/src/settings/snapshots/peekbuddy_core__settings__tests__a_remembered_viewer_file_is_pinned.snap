@@ -29,6 +29,10 @@ oldest_first = true
 path = 640
 time = 150
 
+[viewer.saved_filters]
+"deletes today" = "kind:deleted span:today"
+"gaps only" = "kind:gap"
+
 [filters]
 exclude_globs = []
 exclude_regex = []

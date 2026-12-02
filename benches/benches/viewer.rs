@@ -13,14 +13,58 @@
 //!
 //! `viewer/compact_scroll_frame_p95` runs the same script in the compact
 //! view over bursts of 500 changes to one file each (#655).
+//!
+//! `viewer/folds_build_12800` derives the folds of a full island of 12,800
+//! rows from nothing, as the compact view does when rows land at the old
+//! end; `viewer/folds_feed_200_on_12800` takes a tail batch of 200 rows into
+//! the live folds of such an island (#659).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use peekbuddy_viewer::compact::{Folds, LiveFolds};
 use peekbuddy_viewer::filterspec::FilterSpec;
+use peekbuddy_viewer::order::Order;
+use peekbuddy_viewer::rows::GridRow;
 use peekbuddy_viewer::source::fake::FakeLog;
 use peekbuddy_viewer::view::LogView;
+
+/// `rows` grid rows, newest first, in bursts of 50 changes to one file.
+fn burst_rows(rows: i64) -> Vec<GridRow> {
+    (1..=rows)
+        .rev()
+        .map(|id| {
+            let mut row = FakeLog::row(id);
+            row.path = format!(r"C:\w\f{}.txt", id / 50).encode_utf16().collect();
+            GridRow::new(row, &|_| 0)
+        })
+        .collect()
+}
+
+/// The folds of a full island, derived from nothing and fed a tail batch.
+fn folds(c: &mut Criterion) {
+    let mut group = c.benchmark_group("viewer");
+    let rows = burst_rows(12_800);
+    let none = BTreeSet::new();
+    group.bench_function("folds_build_12800", |b| {
+        b.iter(|| Folds::build_ordered(rows.iter(), 0, &none, Order::Descending, 150));
+    });
+    let mut live = None;
+    LiveFolds::update(&mut live, rows.iter().skip(200), (1, 150));
+    group.bench_function("folds_feed_200_on_12800", |b| {
+        b.iter_batched(
+            || live.clone(),
+            |mut fed| {
+                LiveFolds::update(&mut fed, rows.iter(), (1, 150));
+                fed.map(|kept| kept.folds(rows.iter(), 0, &none, Order::Descending))
+            },
+            BatchSize::LargeInput,
+        );
+    });
+    group.finish();
+}
 
 /// Frames of one sweep in one direction.
 const SWEEP: u64 = 400;
@@ -141,5 +185,5 @@ fn scroll(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, scroll);
+criterion_group!(benches, scroll, folds);
 criterion_main!(benches);

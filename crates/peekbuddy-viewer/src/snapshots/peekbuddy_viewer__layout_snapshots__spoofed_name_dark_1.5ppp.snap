@@ -25,6 +25,7 @@ Button "More" 915.5,78.3 46.8x20.0
 Button "Compact" 970.3,78.3 67.9x20.0
 Button "Details" 16.0,101.3 55.8x20.0
 Button "Columns" 16.0,124.3 66.4x20.0
+Button "Saved filters" 90.4,124.3 87.1x20.0
 Splitter "Resize panel" 798.0,147.3 6.0x331.7
 Row "2026-10-26 12:00:00.020, ~ Modified, C:\\w\\invoice\\u{202E}fdp..." 16.0,173.3 225.0x22.0
 Button "Time" 16.0,153.0 28.6x14.7
@@ -85,7 +86,9 @@ rect 16.0,101.3 55.8x20.0 fill #005c80
 text 24.0,104.0 39.8x14.7 #c0deff "Details"
 rect 16.0,124.3 66.4x20.0 fill #323232
 text 24.0,127.0 50.4x14.7 #d7d7d7 "Columns"
-text 16.0,124.3 195.8x20.0 #8c8c8c "20 events, 1 selected"
+rect 90.4,124.3 87.1x20.0 fill #323232
+text 98.4,127.0 71.1x14.7 #d7d7d7 "Saved filters"
+text 16.0,124.3 290.9x20.0 #8c8c8c "20 events, 1 selected"
 rect 802.0,147.3 282.0x331.7 fill #1b1b1b
 rect 810.0,149.3 257.1x427.0
 text 810.0,152.0 10.8x14.7 #ffffff "Id"

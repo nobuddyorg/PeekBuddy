@@ -310,3 +310,75 @@ fn the_setting_is_the_window_of_a_group() {
     assert_eq!(folded(500), 1);
     assert_eq!(folded(50), 0);
 }
+
+proptest! {
+    /// #659: rows fed to the live deriver as they arrive at the newest end
+    /// fold exactly as a derive of all of them at once.
+    #[test]
+    fn live_folds_fed_in_batches_fold_as_a_full_derive(
+        steps in prop::collection::vec((0_u8..4, 0_u8..4, 0_u64..8), 1..80),
+        cuts in prop::collection::vec(1_usize..20, 1..6),
+    ) {
+        let mut ms = 0;
+        let mut oldest_first: Vec<GridRow> = Vec::new();
+        for (at, (path, kind, gap)) in (1_i64..).zip(steps) {
+            ms += gap;
+            oldest_first.push(grid(at, ms, kind_of(kind), &format!(r"C:\w\f{path}.txt")));
+        }
+        let mut live = None;
+        let mut held: usize = 0;
+        for cut in cuts.iter().copied().chain(std::iter::once(usize::MAX)) {
+            held = held.saturating_add(cut).min(oldest_first.len());
+            let rows: Vec<GridRow> = oldest_first[..held].iter().rev().cloned().collect();
+            super::LiveFolds::update(&mut live, rows.iter(), (1, 150));
+            let folds = live
+                .as_ref()
+                .unwrap()
+                .folds(rows.iter(), 0, &BTreeSet::new(), crate::order::Order::Descending);
+            let full = Folds::build(rows.iter(), 0, &BTreeSet::new());
+            for row in &rows {
+                prop_assert_eq!(folds.of(row.id), full.of(row.id), "row {}", row.id);
+            }
+            prop_assert_eq!(folds.folded(), full.folded());
+            if held == oldest_first.len() {
+                break;
+            }
+        }
+    }
+}
+
+/// #659: another generation (a new filter) or older rows derive again; a
+/// newer batch is only fed.
+#[test]
+fn live_folds_start_again_for_another_view_or_older_rows() {
+    let rows = rows();
+    let mut live = None;
+    super::LiveFolds::update(&mut live, rows[2..].iter(), (1, 150));
+    super::LiveFolds::update(&mut live, rows.iter(), (1, 150));
+    let folds = live.as_ref().unwrap().folds(
+        rows.iter(),
+        0,
+        &BTreeSet::new(),
+        crate::order::Order::Descending,
+    );
+    assert_eq!(
+        folds.of(4),
+        Fold::Head {
+            kind: GroupKind::Coalesced,
+            members: 3,
+            expanded: false,
+        }
+    );
+    // Another view: the rows it saw before do not count.
+    super::LiveFolds::update(&mut live, rows[..1].iter(), (2, 150));
+    let folds = live.as_ref().unwrap().folds(
+        rows[..1].iter(),
+        0,
+        &BTreeSet::new(),
+        crate::order::Order::Descending,
+    );
+    assert_eq!(folds.folded(), 0);
+    // Nothing held: nothing kept.
+    super::LiveFolds::update(&mut live, std::iter::empty(), (2, 150));
+    assert!(live.is_none());
+}

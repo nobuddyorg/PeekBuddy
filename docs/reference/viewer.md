@@ -88,6 +88,11 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   were applied, and the filter bar says where ("since 2026-10-26 14:05:12").
   "Today" moves on by itself at local midnight. A From or To is read with the UTC offset of its own date, so a
   date across a daylight-saving change matches the Time column.
+- **Saved filters.** The menu next to **Columns** lists the filters saved by
+  name; a click applies one. **Save current as...** asks for a name and saves
+  the filter as its text form; **Remove** lets go of one. They are kept in
+  `[viewer.saved_filters]`. A saved line this build cannot read is listed as
+  "(cannot be read)", with the reason on hover, and kept (#647).
 - **Esc** clears the search, unless it closes an open menu or popup.
 - **Keys.** Ctrl+F puts the cursor in the search box (its hint says so),
   Ctrl+M makes a marker from every tab, and its answer stands in the status
@@ -113,8 +118,12 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   derived-view rules of `peekbuddy-core` and are found among the rows the grid
   holds, at most 12,800, so a group at the edge of that window can be folded
   only as far as the window sees it. The scrollbar keeps counting raw rows, so
-  the total says "about". Folded rows have no height; the arrow keys skip
-  them. The toggle is saved in `[viewer] compact`.
+  the total says "about". Folded rows are not drawn at all (the table is
+  given the shown rows only, #655); the arrow keys skip them. New rows at
+  the newest end are fed to the grouping as they arrive instead of grouping
+  every held row again (#659); rows that land at the old end, a jump or a
+  new filter group the held rows again. The toggle is saved in
+  `[viewer] compact`.
 - **Order and widths.** A click on the Time header flips between newest first
   and oldest first (saved in `[viewer] oldest_first`). Dragging a column edge
   resizes it; the widths are saved in `[viewer.column_widths]`.

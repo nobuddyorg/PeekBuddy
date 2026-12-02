@@ -25,6 +25,7 @@ Button "More" 915.5,78.0 46.8x20.0
 Button "Compact" 970.3,78.0 67.9x20.0
 Button "Details" 16.0,101.0 55.8x20.0
 Button "Columns" 16.0,124.0 66.4x20.0
+Button "Saved filters" 90.4,124.0 87.1x20.0
 Splitter "Resize panel" 798.0,147.0 6.0x332.0
 Button "Time" 16.0,152.5 28.6x15.0
 Splitter "Resize the Time column" 238.0,144.0 6.0x338.0
@@ -79,7 +80,9 @@ rect 16.0,101.0 55.8x20.0 fill #90d1ff
 text 24.0,103.5 39.8x15.0 #00537d "Details"
 rect 16.0,124.0 66.4x20.0 fill #e6e6e6
 text 24.0,126.5 50.4x15.0 #3c3c3c "Columns"
-text 16.0,124.0 185.3x20.0 #505050 "about 1 000 events"
+rect 90.4,124.0 87.1x20.0 fill #e6e6e6
+text 98.4,126.5 71.1x15.0 #3c3c3c "Saved filters"
+text 16.0,124.0 280.4x20.0 #505050 "about 1 000 events"
 rect 802.0,147.0 282.0x332.0 fill #f8f8f8
 text 810.0,149.0 266.0x15.0 #505050 "Select a row to see everything stored about it."
 linesegment 801.0,146.5 1.0x333.0
