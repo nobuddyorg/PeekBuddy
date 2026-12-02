@@ -1427,7 +1427,6 @@ fn creator(
         };
         let app_waker = Arc::clone(&waker);
         let view = log_view(&options, &settings, &waker)?;
-        let saves = saves_for(&options.data_dir);
         let (settings_screen, onboarding) =
             first_screens(&options, &settings, settings_problem.is_some());
         let mut changes = ChangesPanel::new(
@@ -1453,6 +1452,7 @@ fn creator(
             format!("peekbuddy {}", env!("CARGO_PKG_VERSION")),
         )?;
         let mut app = ViewerApp {
+            saves: saves_for(&options.data_dir),
             options,
             shell: Shell {
                 settings_problem,
@@ -1468,7 +1468,6 @@ fn creator(
             settings_screen,
             onboarding,
             settings_tag: None,
-            saves,
             theme_pending: None,
             diagnostics: None,
             picker_origin: Origin::Tab,
