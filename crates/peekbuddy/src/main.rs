@@ -51,9 +51,13 @@ fn process_start(role: &Role, table: &MilestoneTable) {
     use peekbuddy_win::perf::{record, since_process_create_us};
 
     let role = match role {
-        Role::Engine | Role::Diagnostics | Role::Ping | Role::Help | Role::Version => {
-            PerfRole::Engine
-        }
+        Role::Engine
+        | Role::Diagnostics
+        | Role::Ping
+        | Role::Help
+        | Role::Version
+        | Role::Control(_)
+        | Role::Export(_) => PerfRole::Engine,
         Role::Viewer => PerfRole::Viewer,
     };
     record(
@@ -207,6 +211,130 @@ fn run_ping(_options: &peekbuddy_engine::Options) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Sends an engine command and prints the engine's answer (#649). A command
+/// the engine refuses is an `InvalidInput` error, exit code 2.
+#[cfg(windows)]
+fn run_control(control: &cli::Control, options: &peekbuddy_engine::Options) -> std::io::Result<()> {
+    use peekbuddy_core::ipc::{Command, Message};
+
+    let message = match control {
+        cli::Control::Mark(name) => Message::Command(Command::MarkNow { name: name.clone() }),
+        cli::Control::Pause(None) => Message::Command(Command::PauseAll),
+        cli::Control::Resume(None) => Message::Command(Command::ResumeAll),
+        cli::Control::Pause(Some(id)) => Message::Command(Command::SetWatchPaused {
+            id: id.clone(),
+            paused: true,
+        }),
+        cli::Control::Resume(Some(id)) => Message::Command(Command::SetWatchPaused {
+            id: id.clone(),
+            paused: false,
+        }),
+        cli::Control::Quit => Message::Shutdown,
+    };
+    let name = peekbuddy_engine::ipc_server::pipe_name(options.data_dir.as_deref())?;
+    let (ok, answer) =
+        peekbuddy_engine::ipc_server::command_of(&name, &std::env::current_exe()?, &message)?;
+    print(&format!("{answer}\n"))?;
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            answer,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn run_control(
+    _control: &cli::Control,
+    _options: &peekbuddy_engine::Options,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Writes the rows of a filter to a file without a window or an engine
+/// (#649): the same rows and bytes as the viewer's export of that filter. A
+/// filter that does not parse is an `InvalidInput` error, exit code 2.
+fn run_export(args: &cli::ExportArgs, data_dir: Option<&std::path::Path>) -> std::io::Result<()> {
+    use peekbuddy_core::export::{Format, Options};
+    use peekbuddy_core::query::CancelFlag;
+    use peekbuddy_store::export::{Job, Outcome, Progress, export_file};
+    use peekbuddy_store::read::Reader;
+    use peekbuddy_viewer::filterspec::FilterSpec;
+
+    let invalid = |text: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, text);
+    let root = match data_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => data_root()?,
+    };
+    let spec = FilterSpec::parse(&args.filter).map_err(|error| invalid(error.to_string()))?;
+    let now = filetime_now();
+    let filter = spec
+        .to_filter(now, utc_offset(now))
+        .map_err(|error| invalid(error.to_string()))?;
+    let job = Job {
+        filter,
+        format: if args.csv {
+            Format::Csv
+        } else {
+            Format::JsonLines
+        },
+        options: Options {
+            bom: args.bom,
+            excel_safe: args.excel_safe,
+        },
+    };
+    let outcome = export_file(
+        &Reader::new(&root.join("segments")),
+        &job,
+        &args.out,
+        &utc_offset,
+        &CancelFlag::new(),
+        &Progress::default(),
+    )
+    .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let rows = match outcome {
+        Outcome::Done { rows } => rows,
+        Outcome::Cancelled => 0,
+    };
+    print(&format!("exported {rows} rows to {}\n", args.out.display()))
+}
+
+/// The data directory of the installed or portable PeekBuddy next to this
+/// exe.
+#[cfg(windows)]
+fn data_root() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    peekbuddy_engine::datadir::locate(&exe).map(|(root, _)| root)
+}
+
+#[cfg(not(windows))]
+fn data_root() -> std::io::Result<std::path::PathBuf> {
+    Err(std::io::Error::other("no data directory off Windows"))
+}
+
+/// The UTC offset in effect at a FILETIME instant.
+#[cfg(windows)]
+fn utc_offset(filetime: u64) -> i32 {
+    peekbuddy_win::localtime::utc_offset_seconds(filetime)
+}
+
+#[cfg(not(windows))]
+const fn utc_offset(_filetime: u64) -> i32 {
+    0
+}
+
+/// Now, in FILETIME ticks.
+fn filetime_now() -> u64 {
+    /// 100 ns ticks between 1601-01-01 and 1970-01-01.
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    UNIX_EPOCH_TICKS + u64::try_from(since.as_nanos() / 100).unwrap_or(0)
+}
+
 /// Exit code: the command line was refused.
 const REFUSED: u8 = 2;
 /// Exit code: the viewer probe never saw a window (set in the viewer).
@@ -219,8 +347,15 @@ const NO_ENGINE: u8 = 4;
 /// `--ipc-ping` can say "access denied", 5), else 1. A Windows code that
 /// would read as one of PeekBuddy's own codes (2 to 4) is 1.
 fn failure_code(role: &Role, error: &std::io::Error) -> u8 {
-    if *role == Role::Ping && error.kind() == std::io::ErrorKind::NotFound {
+    let client = matches!(role, Role::Ping | Role::Control(_));
+    if client && error.kind() == std::io::ErrorKind::NotFound {
         return NO_ENGINE;
+    }
+    // A command the engine refused, or a filter `--export` cannot use.
+    if matches!(role, Role::Control(_) | Role::Export(_))
+        && error.kind() == std::io::ErrorKind::InvalidInput
+    {
+        return REFUSED;
     }
     error
         .raw_os_error()
@@ -256,7 +391,7 @@ fn run(
 ) -> std::io::Result<()> {
     #[cfg(feature = "profile-tracy")]
     let _zone = tracy::start(&invocation.role);
-    match invocation.role {
+    match &invocation.role {
         Role::Engine => {
             let ran = peekbuddy_engine::run(&invocation.engine, table, provider).map(drop);
             // Past the drops of the engine's state; what is left is the
@@ -270,6 +405,8 @@ fn run(
             run_diagnostics(invocation.full, invocation.engine.data_dir.as_deref())
         }
         Role::Ping => run_ping(&invocation.engine),
+        Role::Control(control) => run_control(control, &invocation.engine),
+        Role::Export(args) => run_export(args, invocation.engine.data_dir.as_deref()),
         Role::Help => print(cli::USAGE),
         Role::Version => print(&version_line()),
     }

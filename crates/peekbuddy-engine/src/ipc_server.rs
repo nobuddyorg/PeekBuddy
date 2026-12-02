@@ -352,6 +352,33 @@ pub fn list_watches_of(name: &str, exe: &Path) -> std::io::Result<Vec<WatchInfo>
     }
 }
 
+/// Sends `message` to the engine on pipe `name` and returns its answer: for a
+/// [`Message::Command`] whether it was done and what the engine said; for
+/// [`Message::Shutdown`] it waits until the engine has closed the pipe
+/// (`peekbuddy --mark`, `--pause`, `--resume`, `--quit`, #649).
+///
+/// # Errors
+///
+/// The pipe error, or an unexpected answer.
+pub fn command_of(name: &str, exe: &Path, message: &Message) -> std::io::Result<(bool, String)> {
+    let mut client = PipeClient::connect(name, Some(exe), Duration::from_secs(3))?;
+    client.send(&hello())?;
+    let _ = client.receive()?;
+    client.send(message)?;
+    if matches!(message, Message::Shutdown) {
+        // The engine says it stops and closes the pipe when its shutdown is
+        // done: read until then.
+        while let Ok(Some(_)) = client.receive() {}
+        return Ok((true, String::from("the engine has stopped")));
+    }
+    match client.receive()? {
+        Some(Message::CommandResult { ok, message }) => Ok((ok, message)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected answer {other:?}"
+        ))),
+    }
+}
+
 /// `peekbuddy --ipc-ping`: connects, says hello, expects hello back.
 ///
 /// # Errors
