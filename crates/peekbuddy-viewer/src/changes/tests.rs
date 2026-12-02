@@ -207,6 +207,19 @@ fn a_line_is_one_row_of_tsv_with_its_raw_count() {
         raw_events: 2,
     };
     assert_eq!(line.tsv(), "Renamed\tb\ta\t2");
+    // #646: a tab or a line end in a name stays one field of one line.
+    let odd = Line {
+        path: String::from("x\ty\nz"),
+        from: None,
+        ..line
+    };
+    assert_eq!(odd.tsv(), "Renamed\tx\\u{0009}y\\u{000A}z\t\t2");
+    // A spoofed name shows its hidden characters, as in the Log.
+    assert_eq!(
+        crate::rows::shown_text("evil\u{202E}txt.exe"),
+        "evil\\u{202E}txt.exe"
+    );
+    assert_eq!(crate::rows::shown_text("plain.txt"), "plain.txt");
 }
 
 #[test]

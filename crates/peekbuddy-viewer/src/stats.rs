@@ -370,7 +370,7 @@ impl StatsPanel {
         }
         for one in churn {
             let root = one.root.strip_prefix(r"\\?\").unwrap_or(&one.root);
-            ui.label(egui::RichText::new(root).strong());
+            ui.label(egui::RichText::new(crate::rows::shown_text(root)).strong());
             ui.columns(2, |columns| {
                 if let [paths, exts] = columns {
                     list(paths, "Paths", &one.paths);
@@ -390,7 +390,11 @@ fn list(ui: &mut egui::Ui, title: &str, hits: &[peekbuddy_store::read::stats::Hi
         } else {
             String::new()
         };
-        ui.label(format!("{}  {}{error}", hit.count, hit.label));
+        ui.label(format!(
+            "{}  {}{error}",
+            crate::view::group_digits(hit.count),
+            crate::rows::shown_text(&hit.label)
+        ));
     }
 }
 

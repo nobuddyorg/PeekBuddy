@@ -320,7 +320,7 @@ impl Reader {
             let mut resolver = Paths::with_cache(&conn, PathCache::default());
             for &(_, node, key) in group {
                 let (_, path) = resolver.path_of(node);
-                shown.insert(key, String::from_utf16_lossy(&path));
+                shown.insert(key, super::path_text(&path));
             }
         }
         shown

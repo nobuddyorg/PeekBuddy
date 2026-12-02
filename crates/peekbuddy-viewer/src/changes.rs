@@ -108,8 +108,8 @@ impl Line {
         format!(
             "{}\t{}\t{}\t{}",
             self.label,
-            self.path,
-            self.from.as_deref().unwrap_or(""),
+            tsv_field(&self.path),
+            tsv_field(self.from.as_deref().unwrap_or("")),
             self.raw_events
         )
     }
@@ -122,6 +122,23 @@ const fn words(kind: NetKind) -> (&'static str, &'static str) {
         NetKind::Modified => ("~", "Modified"),
         NetKind::Renamed => (">", "Renamed"),
     }
+}
+
+/// A field of Copy list: a tab, a line end or another control character in
+/// a name would break the line, so it is written as `\u{0009}` (#646).
+fn tsv_field(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if c.is_control() {
+            let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// What a path that is not resolved yet is drawn as.
@@ -179,14 +196,16 @@ pub fn totals(set: &ChangeSet) -> String {
             *count += 1;
         }
     }
-    let [created, deleted, modified, renamed] = counts;
+    // Grouped like the counts of the Log (#646).
+    let [created, deleted, modified, renamed] =
+        counts.map(|count| crate::view::group_digits(u64::try_from(count).unwrap_or(u64::MAX)));
     let mut text =
         format!("{created} created, {deleted} deleted, {modified} modified, {renamed} renamed");
     if set.summary.transient > 0 {
         let _ = write!(
             text,
             "; {} created and removed again (transient, hidden)",
-            set.summary.transient
+            crate::view::group_digits(u64::from(set.summary.transient))
         );
     }
     text
@@ -808,7 +827,10 @@ impl ChangesPanel {
                         // The link first, from the right; the path gets what
                         // is left and is cut, never the link (#642).
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let raw = ui.link(format!("raw events: {}", line.raw_events));
+                            let raw = ui.link(format!(
+                                "raw events: {}",
+                                crate::view::group_digits(u64::from(line.raw_events))
+                            ));
                             raw.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Link,
@@ -830,6 +852,7 @@ impl ChangesPanel {
                                 Some(from) => format!("{from}  ->  {}", line.path),
                                 None => line.path.clone(),
                             };
+                            let shown = crate::rows::shown_text(&shown);
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {

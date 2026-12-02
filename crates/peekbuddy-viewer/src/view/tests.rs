@@ -314,6 +314,95 @@ fn a_log_that_cannot_be_read_says_why() {
     );
 }
 
+/// A log that cannot be read once, then can.
+struct Flaky {
+    log: Arc<FakeLog>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl PageSource for Flaky {
+    fn page(&self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String> {
+        self.log.page(request, cancel)
+    }
+
+    fn extent(&self) -> Result<Option<Extent>, String> {
+        if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.log.extent()
+        } else {
+            Err(String::from("the disk was busy"))
+        }
+    }
+
+    fn hidden(
+        &self,
+        filter: &Filter,
+        count: &mut crate::source::HiddenCount,
+        stop: crate::source::Stop,
+    ) -> Result<bool, String> {
+        self.log.hidden(filter, count, stop)
+    }
+}
+
+/// #646: a failed read offers Retry, which reads the same view again.
+#[test]
+fn a_failed_read_can_be_retried() {
+    let source = Arc::new(Flaky {
+        log: FakeLog::new(1_000),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut harness = app(source, FilterSpec::default(), &["path"]);
+    until(&mut harness, "the failure", |v| {
+        matches!(v.phase(), Phase::Failed(_))
+    });
+    harness.step();
+    harness.get_by_label_contains("The log could not be read: the disk was busy");
+    harness.get_by_label("Retry").click();
+    until(&mut harness, "the rows", |v| v.held_rows() == PAGE);
+}
+
+/// #646: an export that cannot start says why instead of nothing.
+#[test]
+fn an_export_that_cannot_start_says_so() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    let dir = std::env::temp_dir().join(format!("pb-view-export-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The exports "folder" is a file: it cannot be made.
+    std::fs::write(dir.join("exports"), b"not a folder").unwrap();
+    harness
+        .state_mut()
+        .view
+        .set_export_dirs(dir.join("segments"), dir.join("exports"));
+    harness.step();
+    harness.get_by_label("Export").click();
+    harness.run_steps(4);
+    harness.get_by_label("CSV").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Export failed:");
+    harness.get_by_label("Dismiss").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains("Export failed").is_none());
+}
+
+/// #646: "raw events" from the Changes tab shows that file only: filters
+/// set before do not make the count smaller than the link said.
+#[test]
+fn showing_a_path_drops_the_filters_set_before() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.get_by_label("Deleted").click();
+    harness.run_steps(3);
+    assert!(!harness.state().view.spec.kinds.is_empty());
+    harness.state_mut().view.show_path(r"C:\w", "f1.txt");
+    let spec = &harness.state().view.spec;
+    assert!(spec.kinds.is_empty(), "{spec:?}");
+    assert_eq!(spec.name, "f1.txt");
+    assert_eq!(spec.subtree.as_deref(), Some(r"C:\w"));
+}
+
 #[test]
 fn the_column_chooser_reports_the_new_list_and_keeps_one_column() {
     let log = FakeLog::new(1_000);

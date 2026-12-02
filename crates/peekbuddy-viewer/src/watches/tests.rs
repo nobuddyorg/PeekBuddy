@@ -278,7 +278,37 @@ fn a_picked_folder_is_added_unconfirmed() {
     );
     // A whole-drive answer to a picked folder asks about that folder.
     panel.on_result(false, "confirm: whole drive");
-    assert!(panel.ask.is_some());
+    assert_eq!(panel.asks.len(), 1);
+}
+
+/// #646: several folders picked at once: each answer is shown, and a
+/// question asks about the folder it belongs to, not the last one picked.
+#[test]
+fn several_picked_folders_keep_their_own_answers_and_questions() {
+    let mut panel = WatchPanel::default();
+    for path in [r"C:\", r"D:\Photos", r"E:\Music"] {
+        let _ = panel.picked(String::from(path));
+    }
+    panel.on_result(false, "confirm: a whole drive");
+    panel.on_result(true, "added; it starts capturing now");
+    panel.on_result(false, "watched already");
+    assert_eq!(
+        panel.asks.front(),
+        Some(&super::Ask::Confirm {
+            path: String::from(r"C:\"),
+            text: String::from("a whole drive"),
+        })
+    );
+    assert_eq!(
+        panel.status,
+        [
+            (true, String::from("added; it starts capturing now")),
+            (false, String::from("watched already")),
+        ]
+    );
+    // The next pick starts a new list.
+    let _ = panel.picked(String::from(r"F:\x"));
+    assert_eq!(panel.status, []);
 }
 
 #[test]

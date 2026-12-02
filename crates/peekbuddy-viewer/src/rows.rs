@@ -9,6 +9,19 @@
 use peekbuddy_core::event::{GapReason, Kind, Source, WatchState};
 use peekbuddy_core::export::{iso_local, iso_utc};
 use peekbuddy_core::name::{WideStr, escape_for_display, needs_escape};
+
+/// Text from the store as the grid shows names (F17): invisible and
+/// reordering characters as escapes, so the Changes and Stats tabs show a
+/// spoofed name the way the Log does (#646).
+#[must_use]
+pub fn shown_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if needs_escape(WideStr::new(&units)) {
+        std::borrow::Cow::Owned(escape_for_display(WideStr::new(&units)))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
 use peekbuddy_core::query::Row;
 
 use crate::timeline::Identified;

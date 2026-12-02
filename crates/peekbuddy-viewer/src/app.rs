@@ -515,6 +515,8 @@ impl ViewerApp {
                 if self.saves.answered(tag, ok, &message) {
                     // A save of the grid or the window (#660).
                 } else if self.marker_tags.remove(&tag) {
+                    // Said on every tab: Ctrl+M works from all of them (#646).
+                    self.shell.notice = Some((ok, format!("Mark now: {message}")));
                     self.changes.on_result(ok, &message);
                 } else if let Some(origin) = self.watch_tags.remove(&tag) {
                     match origin {

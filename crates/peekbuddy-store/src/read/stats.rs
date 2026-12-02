@@ -66,9 +66,7 @@ fn root_text(conn: &Connection, id: i64) -> String {
     })
     .ok()
     .and_then(|(text, wide)| from_columns(&text, wide.as_deref()))
-    .map_or_else(String::new, |name| {
-        String::from_utf16_lossy(&name.into_units())
-    })
+    .map_or_else(String::new, |name| super::path_text(&name.into_units()))
 }
 
 impl Reader {
@@ -190,10 +188,7 @@ impl Reader {
             for (root_id, dim, key, label, n, err) in found {
                 let root = root_text(&conn, root_id);
                 let (target, text) = match dim {
-                    DIM_PATH => (
-                        &mut paths,
-                        String::from_utf16_lossy(&resolver.path_of(key).1),
-                    ),
+                    DIM_PATH => (&mut paths, super::path_text(&resolver.path_of(key).1)),
                     DIM_EXT => (&mut exts, label.unwrap_or_default()),
                     _ => continue,
                 };
