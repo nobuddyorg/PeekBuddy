@@ -327,15 +327,22 @@ pub fn to_toml(settings: &Settings) -> Result<String, String> {
     toml::to_string_pretty(settings).map_err(|error| error.to_string())
 }
 
-/// The file written on first run: nothing watched, first-run flag set.
+/// The settings of a fresh install: nothing watched, first-run flag set, and
+/// the retention caps written out, so they are visible and editable (#615).
+/// A file without caps has none: an existing file is never given them, since
+/// retention deletes history.
 #[must_use]
-pub fn default_toml() -> String {
+pub fn first_run() -> Settings {
     let mut settings = Settings::default();
-    // The caps of a fresh install are written out, so they are visible and
-    // editable; a file without them has no caps.
     settings.store.max_age_days = Some(DEFAULT_MAX_AGE_DAYS);
     settings.store.max_total_mb = Some(DEFAULT_MAX_TOTAL_MB);
-    to_toml(&settings).unwrap_or_default()
+    settings
+}
+
+/// The file written on first run, [`first_run`] as TOML.
+#[must_use]
+pub fn default_toml() -> String {
+    to_toml(&first_run()).unwrap_or_default()
 }
 
 /// The retention age written to a new settings file: 30 days.

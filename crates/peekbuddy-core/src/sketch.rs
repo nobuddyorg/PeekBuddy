@@ -104,6 +104,12 @@ impl Sketch {
         }
     }
 
+    /// Whether `key` holds a counter now.
+    #[must_use]
+    pub fn contains(&self, key: u64) -> bool {
+        self.index.contains_key(&key)
+    }
+
     /// The followed items, busiest first (ties by key, so the order is
     /// stable).
     #[must_use]

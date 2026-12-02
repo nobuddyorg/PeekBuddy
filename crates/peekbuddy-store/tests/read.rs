@@ -119,6 +119,34 @@ fn day_of() -> DayFn {
     })
 }
 
+/// A writer over `dir` with the root registered, as the engine opens it.
+fn open_writer(dir: &Path) -> Writer {
+    let config = SegmentsConfig {
+        rotation: Rotation {
+            dir: dir.to_path_buf(),
+            day_of: day_of(),
+            size_cap: u64::MAX,
+        },
+        caps: Caps::default(),
+        retire: Arc::new(NoViewer),
+    };
+    let (mut writer, _) = Writer::open_segments(config, 1).unwrap();
+    writer
+        .register_root(&RootInfo {
+            idx: RootIdx(0),
+            vol: VolInfo {
+                guid: String::from("vol-1"),
+                serial: 1,
+                letter: Some(String::from("C:")),
+                journal_id: None,
+            },
+            path: units(ROOT),
+            recursive: true,
+        })
+        .unwrap();
+    writer
+}
+
 /// A store with `count` events spread over `days` days, and its model.
 fn build(dir: &Dir, days: u64, count: u64) -> Vec<Item> {
     let plan: Vec<(usize, usize)> = (0..count)
@@ -144,29 +172,7 @@ fn build_flagged(
     flags: impl Fn(usize) -> Flags,
 ) -> Vec<Item> {
     let count = u64::try_from(plan.len()).unwrap().max(1);
-    let config = SegmentsConfig {
-        rotation: Rotation {
-            dir: dir.path().to_path_buf(),
-            day_of: day_of(),
-            size_cap: u64::MAX,
-        },
-        caps: Caps::default(),
-        retire: Arc::new(NoViewer),
-    };
-    let (mut writer, _) = Writer::open_segments(config, 1).unwrap();
-    writer
-        .register_root(&RootInfo {
-            idx: RootIdx(0),
-            vol: VolInfo {
-                guid: String::from("vol-1"),
-                serial: 1,
-                letter: Some(String::from("C:")),
-                journal_id: None,
-            },
-            path: units(ROOT),
-            recursive: true,
-        })
-        .unwrap();
+    let mut writer = open_writer(dir.path());
     let mut model = Vec::new();
     for (index, &(name, kind)) in plan.iter().enumerate() {
         let index = u64::try_from(index).unwrap();
@@ -575,6 +581,62 @@ fn a_retired_segment_is_reported_and_skipped() {
     assert_eq!(after, before[..after.len()]);
 }
 
+/// The lowest and the highest id of every row the reader pages through.
+fn paged_ids(reader: &Reader) -> Option<(i64, i64)> {
+    let ids: Vec<i64> = all_pages(reader, &Filter::default(), 1000, Direction::Older)
+        .iter()
+        .flat_map(|page| page.rows.iter().map(|row| row.id))
+        .collect();
+    Some((*ids.iter().min()?, *ids.iter().max()?))
+}
+
+/// #613: the catalog row of the open segment is written when the writer
+/// opens it, so during the first session it says the segment is empty, and
+/// in a later one it misses the rows of that session. The extent reads the
+/// open segment's file.
+#[test]
+fn the_extent_of_a_segment_still_being_written_comes_from_its_file() {
+    let dir = Dir::new("extent-open");
+    let reader = Reader::new(dir.path());
+    let catalog = |dir: &Dir| {
+        peekbuddy_store::catalog::Catalog::open_for_reading(&dir.path().join("catalog.db"))
+            .unwrap()
+            .list()
+            .unwrap()
+    };
+    let write = |writer: &mut Writer, from: u64, rows: u64| {
+        let mut batch = Batch::with_capacity(4_096, 1 << 20);
+        for index in from..from + rows {
+            batch
+                .push(event(1 + index, Kind::Modified), &units(NAMES[0]))
+                .unwrap();
+        }
+        writer.write(&[batch], &[]).unwrap();
+    };
+
+    let mut first = open_writer(dir.path());
+    write(&mut first, 0, 500);
+    assert!(
+        catalog(&dir).iter().all(|row| row.rows == 0),
+        "the open segment's catalog row says it is empty"
+    );
+    let extent = reader.extent().unwrap();
+    assert!(extent.is_some_and(|(oldest, newest)| newest - oldest >= 499));
+    assert_eq!(extent, paged_ids(&reader));
+    first.wait_background();
+    drop(first);
+
+    // A second session: the catalog row now holds the first session's rows,
+    // and misses the ones written after it.
+    let mut second = open_writer(dir.path());
+    let stale = catalog(&dir).iter().map(|row| row.last_id).max().unwrap();
+    write(&mut second, 500, 300);
+    let extent = reader.extent().unwrap();
+    assert!(extent.is_some_and(|(_, newest)| newest >= stale + 300));
+    assert_eq!(extent, paged_ids(&reader));
+    second.wait_background();
+}
+
 /// Every page of a run that keeps its connections open (`Reader::pages`),
 /// asked with the same requests as [`all_pages`].
 fn run_of_pages(reader: &Reader, filter: &Filter, limit: usize, direction: Direction) -> Vec<Page> {
@@ -668,29 +730,7 @@ fn a_run_of_pages_reports_a_segment_retired_between_its_pages() {
 
 /// A store with one event per name (as UTF-16 units), in one segment.
 fn named(dir: &Dir, names: &[Vec<u16>]) {
-    let config = SegmentsConfig {
-        rotation: Rotation {
-            dir: dir.path().to_path_buf(),
-            day_of: day_of(),
-            size_cap: u64::MAX,
-        },
-        caps: Caps::default(),
-        retire: Arc::new(NoViewer),
-    };
-    let (mut writer, _) = Writer::open_segments(config, 1).unwrap();
-    writer
-        .register_root(&RootInfo {
-            idx: RootIdx(0),
-            vol: VolInfo {
-                guid: String::from("vol-1"),
-                serial: 1,
-                letter: Some(String::from("C:")),
-                journal_id: None,
-            },
-            path: units(ROOT),
-            recursive: true,
-        })
-        .unwrap();
+    let mut writer = open_writer(dir.path());
     let mut batch = Batch::with_capacity(names.len() + 1, 1 << 20);
     for (index, name) in names.iter().enumerate() {
         batch
@@ -1049,15 +1089,9 @@ fn a_window_that_finds_a_whole_page_does_not_scan_the_rest() {
     assert!(page.scanned < 30_000, "{}", page.scanned);
 }
 
-#[test]
-fn the_query_plans_use_an_index() {
-    let dir = Dir::new("plans");
-    build(&dir, 1, 24);
-    let newest = segment_files(dir.path()).into_iter().max().unwrap();
-    let conn =
-        Connection::open_with_flags(dir.path().join(newest), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let shapes: Vec<(&str, Filter)> = vec![
+/// The filter shapes whose query plans are snapshotted.
+fn plan_shapes() -> Vec<(&'static str, Filter)> {
+    vec![
         ("none", Filter::default()),
         (
             "kinds",
@@ -1104,7 +1138,35 @@ fn the_query_plans_use_an_index() {
                 ..Filter::default()
             },
         ),
-    ];
+        // #666: with a root as well, the node index still decides.
+        (
+            "root and name",
+            Filter {
+                root: Some(units(ROOT)),
+                name: Some(String::from("main")),
+                ..Filter::default()
+            },
+        ),
+        (
+            "root and subtree",
+            Filter {
+                root: Some(units(ROOT)),
+                subtree: Some(units(r"C:\Watched\proj")),
+                ..Filter::default()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn the_query_plans_use_an_index() {
+    let dir = Dir::new("plans");
+    build(&dir, 1, 24);
+    let newest = segment_files(dir.path()).into_iter().max().unwrap();
+    let conn =
+        Connection::open_with_flags(dir.path().join(newest), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let shapes = plan_shapes();
     let mut out = String::new();
     for (label, filter) in &shapes {
         for direction in [Direction::Older, Direction::Newer] {
@@ -1129,10 +1191,12 @@ fn the_query_plans_use_an_index() {
     // A filter on nodes with few events takes the other statement: the index
     // finds them and a sort orders them. It is chosen per segment by a capped
     // count (`SELECTIVE_EVENTS`), so the sort never has much to sort.
-    for (label, filter) in shapes
-        .iter()
-        .filter(|(label, _)| matches!(*label, "subtree" | "name" | "short name"))
-    {
+    for (label, filter) in shapes.iter().filter(|(label, _)| {
+        matches!(
+            *label,
+            "subtree" | "name" | "short name" | "root and name" | "root and subtree"
+        )
+    }) {
         for direction in [Direction::Older, Direction::Newer] {
             let plan = explain_selective(&conn, filter, direction).unwrap();
             assert!(
@@ -1303,4 +1367,100 @@ fn a_page_that_holds_exactly_what_is_left_has_nothing_more() {
     assert_eq!((some.rows.len(), some.more), (9, true));
     let more = page(11);
     assert_eq!((more.rows.len(), more.more), (10, false));
+}
+
+/// #670: a time range alone walks the segment in windows with the scan
+/// budget, so a range at the far end of a busy hour returns with a resume
+/// instead of skipping every row of the hour in one call.
+#[test]
+fn a_time_range_alone_is_walked_in_windows() {
+    let dir = Dir::new("time-windows");
+    let names: Vec<Vec<u16>> = (0..50_000).map(|i| units(&format!("f{i}.txt"))).collect();
+    named(&dir, &names);
+    let reader = Reader::new(dir.path()).with_scan_budget(Duration::ZERO);
+    let filter = Filter {
+        time: TimeRange {
+            from: None,
+            to: Some(10),
+        },
+        ..Filter::default()
+    };
+    let cancel = CancelFlag::new();
+    let mut request = PageRequest {
+        generation: 1,
+        filter,
+        cursor: None,
+        direction: Direction::Older,
+        limit: 200,
+    };
+    let first = reader.page(&request, &cancel).unwrap();
+    assert!(first.rows.is_empty(), "{:?}", first.rows.len());
+    assert!(first.resume.is_some(), "one window, then a resume");
+    // Following the resumes finds the rows of the range, oldest last.
+    let mut ids = Vec::new();
+    let mut page = first;
+    let mut steps = 0;
+    while let Some(next) = page.resume {
+        request.cursor = Some(next);
+        page = reader.page(&request, &cancel).unwrap();
+        ids.extend(page.rows.iter().map(|row| row.id));
+        steps += 1;
+        assert!(steps < 10_000, "the walk does not end");
+    }
+    assert_eq!(ids, (1..=10).rev().collect::<Vec<i64>>());
+}
+
+/// #670: the name index keeps no per-row size table (nothing ranks), and
+/// stays consistent.
+#[test]
+fn the_name_index_keeps_no_docsize_table() {
+    let dir = Dir::new("fts-docsize");
+    named(&dir, &[units("alpha.txt"), units("beta.txt")]);
+    let file = segment_files(dir.path()).pop().unwrap();
+    let conn = Connection::open(dir.path().join(file)).unwrap();
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'node_fts_docsize'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    conn.execute_batch("INSERT INTO node_fts(node_fts) VALUES('integrity-check')")
+        .unwrap();
+    let reader = Reader::new(dir.path());
+    assert_eq!(found(&reader, "alpha"), ["alpha.txt"]);
+}
+
+/// #667: a name every node has, with a kind no row has, is walked in
+/// windows with a resume instead of counting and fetching every event of
+/// the matching nodes in one call.
+#[test]
+fn a_broad_name_with_a_rare_kind_is_walked_with_a_resume() {
+    let dir = Dir::new("broad-rare");
+    let names: Vec<Vec<u16>> = (0..30_000)
+        .map(|i| units(&format!("file{i}.txt")))
+        .collect();
+    named(&dir, &names);
+    let reader = Reader::new(dir.path()).with_scan_budget(Duration::ZERO);
+    let filter = Filter {
+        name: Some(String::from("file")),
+        kinds: Some(KindSet::of(&[Kind::Deleted])),
+        ..Filter::default()
+    };
+    let page = reader
+        .page(
+            &PageRequest {
+                generation: 1,
+                filter,
+                cursor: None,
+                direction: Direction::Older,
+                limit: 200,
+            },
+            &CancelFlag::new(),
+        )
+        .unwrap();
+    assert_eq!(page.rows.len(), 0);
+    assert!(page.resume.is_some(), "one window, then a resume");
+    assert!(page.scanned > 0, "the walk says how far it got");
 }

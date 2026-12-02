@@ -11,6 +11,8 @@ use crate::source::PageSource;
 use crate::source::fake::FakeLog;
 use crate::timeline::{Extent, MAX_ROWS, PAGE};
 
+mod store;
+
 struct App {
     view: LogView,
     event: Option<ViewEvent>,

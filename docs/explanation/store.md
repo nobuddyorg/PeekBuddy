@@ -91,7 +91,10 @@ when the size cap, 1 GiB, forces another rotation within a day), next to a
 small `catalog.db`. The event id is **one sequence across all files**, so a
 cursor works across them and retention only ever removes whole oldest files.
 The catalog lists each segment with its id range, times, rows and size; it is
-a cache and is rebuilt from the files at start. The dictionary is repeated in
+a cache and is brought in line with the files at start. A sealed segment whose
+file still has the size recorded at its seal is taken from the catalog; only
+the open segment, new files and files of another size are read again (their
+event table is scanned), so a start does not read the whole log (#665). The dictionary is repeated in
 every segment (ADR 0017).
 
 - **Rotation** happens when the first event of a later local day arrives, or

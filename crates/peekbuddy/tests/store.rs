@@ -100,6 +100,18 @@ fn synthetic_events_reach_the_segment_in_order_and_the_counters() {
         1
     );
 
+    // #613: the viewer, started on this fresh directory without an engine
+    // restart, reaches every row: the catalog row of the open segment was
+    // written when it held none.
+    let source = peekbuddy_viewer::source::StoreSource::new(&data.join("segments"));
+    assert_eq!(
+        peekbuddy_viewer::source::PageSource::extent(&source).unwrap(),
+        Some(peekbuddy_viewer::timeline::Extent {
+            newest: total,
+            oldest: 1
+        })
+    );
+
     // The probe saw the commits and the counters moved with them.
     let counters = &report["counters"];
     assert_eq!(counters["rowsPersisted"], total);

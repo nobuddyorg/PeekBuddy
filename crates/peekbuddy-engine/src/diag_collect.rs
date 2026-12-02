@@ -96,6 +96,30 @@ fn store_line(segments: &Path) -> String {
     }
 }
 
+/// The size of `snapshot.db` with its WAL (#669): the WAL of a large walk
+/// is truncated after it, so a big number here is worth a report.
+fn snapshot_line(root: &Path) -> String {
+    let size = |name: &str| std::fs::metadata(root.join(name)).map(|meta| meta.len());
+    match size("snapshot.db") {
+        Ok(db) => {
+            let wal = size("snapshot.db-wal").unwrap_or(0);
+            format!(
+                "snapshot.db {} with its WAL",
+                megabytes(db.saturating_add(wal))
+            )
+        }
+        Err(_) => String::from("no snapshot.db yet"),
+    }
+}
+
+/// `bytes` in MB with one digit, for display.
+fn megabytes(bytes: u64) -> String {
+    format!(
+        "{:.1} MB",
+        f64::from(u32::try_from(bytes / 100_000).unwrap_or(u32::MAX)) / 10.0
+    )
+}
+
 /// The caps of `settings.toml`, read without writing.
 fn retention_line(root: &Path) -> String {
     let Ok(text) = std::fs::read_to_string(root.join("settings.toml")) else {
@@ -159,7 +183,11 @@ pub fn collect(facts: Facts, full: bool, isolated: Option<&Path>) -> Diagnostics
     let mut logs = String::from("unknown");
     let (data_dir, data_mode, renderer) = match located {
         Ok((root, decision)) => {
-            store = store_line(&root.join("segments"));
+            store = format!(
+                "{}; {}",
+                store_line(&root.join("segments")),
+                snapshot_line(&root)
+            );
             retention = retention_line(&root);
             logs = logs_line(&root.join("logs"));
             let shown = if full {
@@ -245,6 +273,21 @@ mod tests {
             text.to_lowercase().contains(r"\nobuddy\peekbuddy"),
             "{text}"
         );
+    }
+
+    /// #669: the store line names the size of the snapshot with its WAL.
+    #[test]
+    fn the_snapshot_is_listed_with_its_wal() {
+        let dir = std::env::temp_dir().join(format!("pb-diag-snapshot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = collect(Facts::default(), false, Some(&dir)).render();
+        assert!(text.contains("no snapshot.db yet"), "{text}");
+        std::fs::write(dir.join("snapshot.db"), vec![0_u8; 1_000_000]).unwrap();
+        std::fs::write(dir.join("snapshot.db-wal"), vec![0_u8; 500_000]).unwrap();
+        let text = collect(Facts::default(), false, Some(&dir)).render();
+        assert!(text.contains("snapshot.db 1.5 MB with its WAL"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
