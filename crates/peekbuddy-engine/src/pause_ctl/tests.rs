@@ -252,7 +252,7 @@ fn context() -> Context {
 #[test]
 fn an_added_watch_is_saved_listed_unarmed_and_removing_it_leaves_no_row() {
     let (ctl, rows, path) = ctl("add", vec![watch("a", true)], true);
-    let (added, armed) = ctl.add_watch("C:/added", false, &context()).unwrap();
+    let (added, armed) = ctl.add_watch("C:/added", true, false, &context()).unwrap();
     assert!(!armed, "nothing armed it");
     let listed = ctl.list_with(|_| Some(WatchState::Live));
     assert_eq!(listed.len(), 2);
@@ -289,7 +289,9 @@ fn removing_an_armed_watch_pauses_it_at_once_and_keeps_the_other_positions() {
     assert!(!saved.watches[0].enabled);
     assert!(ctl.set_watch("a", false).is_err(), "a is gone");
     // The same folder can be added again while the old root is still armed.
-    let (again, _) = ctl.add_watch("C:/watched/a", false, &context()).unwrap();
+    let (again, _) = ctl
+        .add_watch("C:/watched/a", true, false, &context())
+        .unwrap();
     assert!(again.watch.id.starts_with("a-"), "{}", again.watch.id);
     assert_eq!(ctl.list_with(|_| None).len(), 2);
 }
@@ -310,7 +312,7 @@ fn bind_fake(ctl: &PauseCtl, take: bool) -> Arc<Mutex<Vec<(u16, String)>>> {
 fn an_added_watch_the_engine_takes_is_armed_at_the_next_position() {
     let (ctl, rows, _path) = ctl("arm", vec![watch("a", true)], true);
     let asked = bind_fake(&ctl, true);
-    let (added, armed) = ctl.add_watch("C:/added", false, &context()).unwrap();
+    let (added, armed) = ctl.add_watch("C:/added", true, false, &context()).unwrap();
     assert!(armed);
     assert_eq!(
         *asked.lock().unwrap(),
@@ -335,7 +337,7 @@ fn an_added_watch_the_engine_takes_is_armed_at_the_next_position() {
 fn an_added_watch_the_engine_cannot_take_waits_for_a_restart() {
     let (ctl, _rows, _path) = ctl("arm-refused", vec![watch("a", true)], true);
     let asked = bind_fake(&ctl, false);
-    let (_, armed) = ctl.add_watch("C:/added", false, &context()).unwrap();
+    let (_, armed) = ctl.add_watch("C:/added", true, false, &context()).unwrap();
     assert!(!armed);
     assert_eq!(asked.lock().unwrap().len(), 1);
     let listed = ctl.list_with(|_| Some(WatchState::Live));
@@ -348,7 +350,7 @@ fn a_watch_added_during_a_global_pause_is_paused_with_its_row() {
     let (ctl, rows, _path) = ctl("arm-paused", vec![watch("a", true)], true);
     let _asked = bind_fake(&ctl, true);
     ctl.pause_all();
-    let (_, armed) = ctl.add_watch("C:/added", false, &context()).unwrap();
+    let (_, armed) = ctl.add_watch("C:/added", true, false, &context()).unwrap();
     assert!(armed);
     assert!(ctl.pause().is_paused(RootIdx(1)));
     assert_eq!(
@@ -367,8 +369,8 @@ fn a_watch_added_during_a_global_pause_is_paused_with_its_row() {
 fn removing_a_watch_armed_while_running_pauses_it_and_keeps_its_position() {
     let (ctl, rows, path) = ctl("arm-remove", vec![watch("a", true)], true);
     let _asked = bind_fake(&ctl, true);
-    let (added, _) = ctl.add_watch("C:/added", false, &context()).unwrap();
-    let (later, _) = ctl.add_watch("C:/later", false, &context()).unwrap();
+    let (added, _) = ctl.add_watch("C:/added", true, false, &context()).unwrap();
+    let (later, _) = ctl.add_watch("C:/later", true, false, &context()).unwrap();
     ctl.remove_watch(&added.watch.id).unwrap();
     // It stops recording at once, with a row, like a watch armed at start.
     assert_eq!(rows.states(), [(1, WatchState::SuspendedByUser, 0)]);
@@ -396,10 +398,12 @@ fn removing_a_watch_that_waits_for_a_restart_keeps_the_positions_after_it() {
     let take = Arc::new(AtomicBool::new(false));
     let answer = Arc::clone(&take);
     ctl.bind_arming(Box::new(move |_, _| answer.load(Ordering::Acquire)));
-    let (waiting, armed) = ctl.add_watch("C:/waiting", false, &context()).unwrap();
+    let (waiting, armed) = ctl
+        .add_watch("C:/waiting", true, false, &context())
+        .unwrap();
     assert!(!armed);
     take.store(true, Ordering::Release);
-    let (live, armed) = ctl.add_watch("C:/live", false, &context()).unwrap();
+    let (live, armed) = ctl.add_watch("C:/live", true, false, &context()).unwrap();
     assert!(armed);
     ctl.remove_watch(&waiting.watch.id).unwrap();
     assert_eq!(rows.states(), [], "a watch that was not armed has no row");
@@ -430,7 +434,7 @@ fn a_file_from_a_newer_version_is_not_edited() {
     let (ctl, _rows, path) = ctl("newer-edit", vec![watch("a", true)], false);
     let before = std::fs::read_to_string(&path).unwrap();
     assert!(matches!(
-        ctl.add_watch("C:/x", false, &context()),
+        ctl.add_watch("C:/x", true, false, &context()),
         Err(EditError::Failed(_))
     ));
     assert!(matches!(ctl.remove_watch("a"), Err(EditError::Failed(_))));
@@ -511,7 +515,7 @@ fn settings_from_a_newer_version_are_not_applied() {
 fn the_tray_lists_an_added_watch_and_not_a_removed_one_with_their_positions() {
     let (ctl, _rows, _path) = ctl("tray-list", vec![watch("a", true), watch("b", false)], true);
     let _asked = bind_fake(&ctl, true);
-    let (added, _) = ctl.add_watch("C:/added", false, &context()).unwrap();
+    let (added, _) = ctl.add_watch("C:/added", true, false, &context()).unwrap();
     ctl.remove_watch("a").unwrap();
     let listed = ctl.tray_watches();
     let positions: Vec<usize> = listed.iter().map(|(position, ..)| *position).collect();
@@ -546,7 +550,9 @@ fn an_invalid_file_is_refused_with_its_problem_and_position() {
     assert!(refused.contains("has a problem"), "{refused}");
     assert!(refused.contains("3:1"), "{refused}");
     assert!(!refused.contains("newer version"), "{refused}");
-    let edit = ctl.add_watch("C:/added", false, &context()).unwrap_err();
+    let edit = ctl
+        .add_watch("C:/added", true, false, &context())
+        .unwrap_err();
     assert!(edit.to_string().contains("3:1"), "{edit}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 }
@@ -569,7 +575,7 @@ fn a_hand_edit_made_while_the_engine_runs_survives() {
     assert!(ctl.pause().is_paused(RootIdx(0)), "the pause itself holds");
     assert!(ctl.apply_settings(&Settings::default()).is_err());
     let _asked = bind_fake(&ctl, true);
-    assert!(ctl.add_watch("C:/added", false, &context()).is_err());
+    assert!(ctl.add_watch("C:/added", true, false, &context()).is_err());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
 }
 
@@ -673,7 +679,7 @@ fn no_write_of_the_engine_produces_a_file_the_next_start_refuses() {
         true,
     );
     let _asked = bind_fake(&ctl, true);
-    ctl.add_watch("C:/added", false, &context()).unwrap();
+    ctl.add_watch("C:/added", true, false, &context()).unwrap();
     let _ = reload(&path);
     ctl.set_watch("b", true).unwrap();
     let _ = reload(&path);
@@ -735,4 +741,114 @@ fn saved_caps_reach_the_store_and_filters_wait_for_a_restart() {
         applied.filters_at_restart && !applied.caps_now,
         "{applied:?}"
     );
+}
+
+/// What the bound options were asked to do.
+#[derive(Clone, Default)]
+struct Asked {
+    rearmed: Arc<Mutex<Vec<(u16, bool)>>>,
+    refiltered: Arc<Mutex<Vec<Settings>>>,
+}
+
+fn bind_fake_options(ctl: &PauseCtl, take: bool) -> Asked {
+    let asked = Asked::default();
+    let (rearmed, refiltered) = (Arc::clone(&asked.rearmed), Arc::clone(&asked.refiltered));
+    ctl.bind_options(OptionsFns {
+        rearm: Box::new(move |root, watch| {
+            rearmed.lock().unwrap().push((root.0, watch.recursive));
+            take
+        }),
+        refilter: Box::new(move |settings| refiltered.lock().unwrap().push(settings.clone())),
+    });
+    asked
+}
+
+fn with(recursive: bool, globs: &[&str]) -> WatchOptions {
+    WatchOptions {
+        recursive,
+        exclude_globs: globs.iter().map(|glob| (*glob).to_owned()).collect(),
+        presets: Vec::new(),
+    }
+}
+
+/// #651: a change of the extent arms the watch again, a change of the
+/// excludes swaps the filters, and nothing else is touched.
+#[test]
+fn changed_options_are_saved_and_only_what_changed_is_applied() {
+    let (ctl, rows, path) = ctl("options", vec![watch("a", true), watch("b", true)], true);
+    let asked = bind_fake_options(&ctl, true);
+
+    assert_eq!(ctl.set_watch_options("b", &with(false, &[])), Ok(true));
+    assert_eq!(*asked.rearmed.lock().unwrap(), [(1, false)]);
+    assert_eq!(asked.refiltered.lock().unwrap().len(), 0);
+
+    assert_eq!(
+        ctl.set_watch_options("b", &with(false, &["*.tmp"])),
+        Ok(true)
+    );
+    assert_eq!(asked.rearmed.lock().unwrap().len(), 1);
+    {
+        let refiltered = asked.refiltered.lock().unwrap();
+        assert_eq!(refiltered.len(), 1);
+        assert_eq!(refiltered[0].watches[1].exclude_globs, ["*.tmp"]);
+    }
+    // The same again: nothing to do, nothing written.
+    assert_eq!(
+        ctl.set_watch_options("b", &with(false, &["*.tmp"])),
+        Ok(true)
+    );
+    assert_eq!(asked.refiltered.lock().unwrap().len(), 1);
+
+    let saved = reload(&path);
+    assert!(!saved.watches[1].recursive);
+    assert_eq!(saved.watches[1].exclude_globs, ["*.tmp"]);
+    assert!(saved.watches[0].recursive);
+    assert_eq!(ctl.list_with(|_| None)[1].options, with(false, &["*.tmp"]));
+    // The rows of the change are the lifecycle machine's.
+    assert_eq!(rows.states(), []);
+}
+
+#[test]
+fn filters_saved_for_the_next_start_stay_out_of_a_live_change() {
+    let (ctl, _rows, _path) = ctl("options-global", vec![watch("a", true)], true);
+    let asked = bind_fake_options(&ctl, true);
+    let mut saved = Settings {
+        watches: vec![watch("a", true)],
+        ..Settings::default()
+    };
+    saved.filters.exclude_globs = vec![String::from("*.later")];
+    assert!(ctl.apply_settings(&saved).unwrap().filters_at_restart);
+    ctl.set_watch_options("a", &with(true, &["*.tmp"])).unwrap();
+    let refiltered = asked.refiltered.lock().unwrap();
+    assert_eq!(refiltered[0].filters.exclude_globs, Vec::<String>::new());
+}
+
+#[test]
+fn options_the_running_engine_cannot_take_apply_at_the_next_start() {
+    // No capture host.
+    let (ctl, _rows, path) = ctl("options-none", vec![watch("a", true)], true);
+    assert_eq!(ctl.set_watch_options("a", &with(false, &[])), Ok(false));
+    assert!(!reload(&path).watches[0].recursive);
+    // A host that does not watch it.
+    let asked = bind_fake_options(&ctl, false);
+    assert_eq!(ctl.set_watch_options("a", &with(true, &[])), Ok(false));
+    assert_eq!(asked.rearmed.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn refused_options_change_nothing() {
+    let (ctl, _rows, path) = ctl("options-refused", vec![watch("a", true)], true);
+    let asked = bind_fake_options(&ctl, true);
+    let before = std::fs::read(&path).unwrap();
+    assert!(matches!(
+        ctl.set_watch_options("a", &with(false, &["a["])),
+        Err(EditError::Refused(Refusal::Invalid(_)))
+    ));
+    assert!(matches!(
+        ctl.set_watch_options("nope", &with(false, &[])),
+        Err(EditError::Refused(Refusal::Unknown(_)))
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(asked.rearmed.lock().unwrap().len(), 0);
+    assert!(ctl.list_with(|_| None)[0].options.recursive);
 }

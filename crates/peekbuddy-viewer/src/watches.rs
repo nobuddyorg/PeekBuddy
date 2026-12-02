@@ -10,7 +10,11 @@
 use peekbuddy_core::event::WatchState;
 use peekbuddy_core::ipc::WatchInfo;
 use peekbuddy_core::rules::Rule;
-use peekbuddy_core::settings::edit::Affected;
+use peekbuddy_core::settings::edit::{Affected, WatchOptions};
+
+mod options;
+
+use options::OptionsForm;
 
 /// Which screen is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -189,11 +193,20 @@ pub enum WatchAction {
     Add {
         /// The path as typed or picked.
         path: String,
+        /// With its subfolders.
+        recursive: bool,
         /// The user confirmed the engine's warning.
         confirmed: bool,
     },
     /// Remove the watch `id`.
     Remove(String),
+    /// Change how a watch watches its folder (#651).
+    SetOptions {
+        /// The watch.
+        id: String,
+        /// Its new options.
+        options: WatchOptions,
+    },
     /// Pause or resume one watch.
     SetPaused {
         /// The watch.
@@ -211,7 +224,11 @@ pub enum WatchAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Ask {
     /// A whole drive, or whatever else the engine wants confirmed.
-    Confirm { path: String, text: String },
+    Confirm {
+        path: String,
+        recursive: bool,
+        text: String,
+    },
     /// Remove this watch?
     Remove {
         id: String,
@@ -228,9 +245,14 @@ pub struct WatchPanel {
     pub watches: Vec<WatchInfo>,
     /// The path being typed.
     input: String,
-    /// The paths of the adds the engine has not answered yet, in the order
-    /// they were sent: several folders can be picked at once (#646).
-    adds: std::collections::VecDeque<String>,
+    /// New watches are of the folder only, not of its subfolders (#651).
+    flat: bool,
+    /// The options being edited.
+    editing: Option<OptionsForm>,
+    /// The paths of the adds the engine has not answered yet, and whether
+    /// each is with its subfolders, in the order they were sent: several
+    /// folders can be picked at once (#646).
+    adds: std::collections::VecDeque<(String, bool)>,
     /// The outcomes of the last commands: whether each worked, and what
     /// the engine said; one line per folder of a pick.
     status: Vec<(bool, String)>,
@@ -270,7 +292,7 @@ impl WatchPanel {
             .map(|watch| WatchInfo {
                 id: watch.id.clone(),
                 path: watch.path.clone(),
-                recursive: watch.recursive,
+                options: WatchOptions::of(watch),
                 state: WatchState::Arming,
                 armed: false,
                 missed_while_paused: 0,
@@ -313,9 +335,12 @@ impl WatchPanel {
     pub fn on_result(&mut self, ok: bool, message: &str) {
         // The answers come in the order the adds went out.
         let path = self.adds.pop_front();
-        if let (false, Some(text), Some(path)) = (ok, message.strip_prefix("confirm: "), path) {
+        if let (false, Some(text), Some((path, recursive))) =
+            (ok, message.strip_prefix("confirm: "), path)
+        {
             self.asks.push_back(Ask::Confirm {
                 path,
+                recursive,
                 text: text.to_owned(),
             });
             return;
@@ -328,19 +353,21 @@ impl WatchPanel {
 
     /// Notes an add before it is sent: a new one after the last answer
     /// starts a new list of outcomes.
-    fn sending(&mut self, path: &str) {
+    fn sending(&mut self, path: &str, recursive: bool) {
         if self.adds.is_empty() {
             self.status.clear();
         }
-        self.adds.push_back(path.to_owned());
+        self.adds.push_back((path.to_owned(), recursive));
     }
 
     /// Adds a path the folder picker returned; the engine decides.
     #[must_use]
     pub fn picked(&mut self, path: String) -> WatchAction {
-        self.sending(&path);
+        let recursive = !self.flat;
+        self.sending(&path, recursive);
         WatchAction::Add {
             path,
+            recursive,
             confirmed: false,
         }
     }
@@ -394,7 +421,29 @@ impl WatchPanel {
         ui.separator();
         self.list(ui, &mut actions);
         self.question(ui, &mut actions);
+        self.edit_options(ui, &mut actions);
         actions
+    }
+
+    /// The options of a watch, while they are edited.
+    fn edit_options(&mut self, ui: &egui::Ui, actions: &mut Vec<WatchAction>) {
+        let Some(form) = &mut self.editing else {
+            return;
+        };
+        match form.show(ui) {
+            options::Answer::Open => return,
+            options::Answer::Cancel => {}
+            options::Answer::Save(options) => {
+                if self.adds.is_empty() {
+                    self.status.clear();
+                }
+                actions.push(WatchAction::SetOptions {
+                    id: form.id.clone(),
+                    options,
+                });
+            }
+        }
+        self.editing = None;
     }
 
     fn add_row(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WatchAction>) {
@@ -413,9 +462,11 @@ impl WatchPanel {
                 && self.asks.is_empty()
             {
                 let path = self.input.trim().to_owned();
-                self.sending(&path);
+                let recursive = !self.flat;
+                self.sending(&path, recursive);
                 actions.push(WatchAction::Add {
                     path,
+                    recursive,
                     confirmed: false,
                 });
             }
@@ -423,6 +474,15 @@ impl WatchPanel {
                 actions.push(WatchAction::Browse);
             }
         });
+        // On a line of its own: the row above is as wide as a narrow window.
+        let mut recursive = !self.flat;
+        if ui
+            .checkbox(&mut recursive, "Include subfolders")
+            .on_hover_text("Off: only changes in the folder itself are recorded.")
+            .changed()
+        {
+            self.flat = !recursive;
+        }
     }
 
     fn list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WatchAction>) {
@@ -477,6 +537,17 @@ impl WatchPanel {
                                     rules: Affected::of(&self.rules, &watch.id).describe(),
                                 });
                             }
+                            let options = ui.button("Options...");
+                            options.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("Options of the watch on {shown_path}"),
+                                )
+                            });
+                            if options.clicked() {
+                                self.editing = Some(OptionsForm::of(watch));
+                            }
                             if watch.armed {
                                 let paused = watch.state == WatchState::SuspendedByUser;
                                 let label = if paused { "Resume" } else { "Pause" };
@@ -504,7 +575,7 @@ impl WatchPanel {
                                     crate::view::group_digits(watch.missed_while_paused)
                                 ));
                             }
-                            if !watch.recursive {
+                            if !watch.options.recursive {
                                 ui.label("(this folder only)");
                             }
                             ui.with_layout(
@@ -525,7 +596,9 @@ impl WatchPanel {
         };
         let mut close = false;
         let (title, text, yes, path_or_id) = match &ask {
-            Ask::Confirm { path, text } => ("Watch this folder?", text.clone(), "Add anyway", path),
+            Ask::Confirm { path, text, .. } => {
+                ("Watch this folder?", text.clone(), "Add anyway", path)
+            }
             // The path is shown once, above the text, and nothing is said
             // to have happened before the user confirms (#644).
             Ask::Remove { path, rules, .. } => (
@@ -556,10 +629,13 @@ impl WatchPanel {
                 ui.horizontal(|ui| {
                     if ui.button(yes).clicked() {
                         match &ask {
-                            Ask::Confirm { path, .. } => {
-                                self.sending(path);
+                            Ask::Confirm {
+                                path, recursive, ..
+                            } => {
+                                self.sending(path, *recursive);
                                 actions.push(WatchAction::Add {
                                     path: path.clone(),
+                                    recursive: *recursive,
                                     confirmed: true,
                                 });
                             }

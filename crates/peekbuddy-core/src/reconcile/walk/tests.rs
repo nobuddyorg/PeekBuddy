@@ -59,10 +59,20 @@ fn reconcile(
     snapshot: &mut MemorySnapshot,
     reason: Option<GapReason>,
 ) -> (Summary, Rows) {
+    reconcile_to(Depth::Tree, tree, snapshot, reason)
+}
+
+fn reconcile_to(
+    depth: Depth,
+    tree: &mut MemoryTree,
+    snapshot: &mut MemorySnapshot,
+    reason: Option<GapReason>,
+) -> (Summary, Rows) {
     let cancel = AtomicBool::new(false);
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth,
         reason,
         cancel: &cancel,
         clock,
@@ -351,6 +361,7 @@ fn a_cancel_stops_within_a_directory_and_keeps_the_previous_snapshot() {
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: None,
         cancel: &cancel,
         clock,
@@ -377,6 +388,7 @@ fn rows_that_are_not_durable_keep_the_snapshot_where_it_was() {
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: None,
         cancel: &cancel,
         clock,
@@ -627,6 +639,7 @@ fn the_finish_row_carries_the_elapsed_time_in_100_tick_units() {
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: None,
         cancel: &cancel,
         clock: jumping,
@@ -691,6 +704,7 @@ fn reconcile_with_live(
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: Some(GapReason::BufferOverflow),
         cancel: &cancel,
         clock,
@@ -747,6 +761,7 @@ fn a_cancel_while_reading_the_live_log_rolls_the_walk_back() {
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: Some(GapReason::BufferOverflow),
         cancel: &cancel,
         clock,
@@ -807,5 +822,153 @@ fn an_unchanged_entry_is_not_written_again() {
     assert_eq!(
         snapshot.paths(1).get(&u("a\\x.txt")),
         Some(&file(2, 10, 5, 6))
+    );
+}
+
+fn changes(rows: &Rows) -> Vec<(Kind, String)> {
+    rows.rows
+        .iter()
+        .filter(|(_, path, _)| !path.is_empty())
+        .map(|(kind, path, _)| (*kind, path_text(path)))
+        .collect()
+}
+
+const TREE: [(&str, u128); 2] = [("sub", 1), ("sub\\deep", 2)];
+
+fn nested() -> MemoryTree {
+    let mut t = MemoryTree::new();
+    for (path, id) in TREE {
+        t.set(&u(path), dir(id));
+    }
+    t.set(&u("top.txt"), file(3, 1, 1, 1));
+    t.set(&u("sub\\in.txt"), file(4, 1, 1, 1));
+    t.set(&u("sub\\deep\\low.txt"), file(5, 1, 1, 1));
+    t
+}
+
+/// #651: a watch of the folder only neither lists nor reports what is below
+/// its subfolders, in a baseline or a later walk.
+#[test]
+fn a_flat_walk_stays_in_the_root_folder() {
+    let mut t = nested();
+    let mut snapshot = MemorySnapshot::new();
+    let (summary, rows) = reconcile_to(Depth::Flat, &mut t, &mut snapshot, None);
+    assert!(summary.baseline);
+    assert_eq!(t.listed, 1);
+    assert_eq!(kinds(&rows), [Kind::BaselineEstablished]);
+    assert_eq!(snapshot.baseline(1).unwrap(), Some(Depth::Flat));
+    assert_eq!(snapshot.len(), 2, "the file and the subfolder");
+
+    t.set(&u("new.txt"), file(6, 1, 1, 1));
+    t.set(&u("sub\\new.txt"), file(7, 1, 1, 1));
+    t.set(&u("sub\\in.txt"), file(4, 9, 2, 2));
+    let (_, rows) = reconcile_to(Depth::Flat, &mut t, &mut snapshot, None);
+    assert_eq!(
+        changes(&rows),
+        [(Kind::ReconciledCreated, String::from("new.txt"))]
+    );
+}
+
+/// #651: from the folder to its whole tree: the difference in the folder is
+/// reported, and what is below is a baseline, not a flood of creates.
+#[test]
+fn a_watch_that_goes_deeper_takes_the_rest_as_a_baseline() {
+    let mut t = nested();
+    let mut snapshot = MemorySnapshot::new();
+    let _ = reconcile_to(Depth::Flat, &mut t, &mut snapshot, None);
+    t.set(&u("new.txt"), file(6, 1, 1, 1));
+    t.unset(&u("top.txt"));
+    let (summary, rows) = reconcile(&mut t, &mut snapshot, None);
+    assert!(!summary.baseline);
+    assert_eq!(
+        changes(&rows),
+        [
+            (Kind::ReconciledCreated, String::from("new.txt")),
+            (Kind::ReconciledDeleted, String::from("top.txt")),
+        ]
+    );
+    assert_eq!(snapshot.baseline(1).unwrap(), Some(Depth::Tree));
+    assert_eq!(snapshot.paths(1), *t.entries());
+    // From here on the whole tree is compared.
+    t.set(&u("sub\\deep\\more.txt"), file(8, 1, 1, 1));
+    let (_, rows) = reconcile(&mut t, &mut snapshot, None);
+    assert_eq!(
+        changes(&rows),
+        [(Kind::ReconciledCreated, String::from("sub\\deep\\more.txt"))]
+    );
+}
+
+/// #651: from the tree to the folder only: what is below is forgotten
+/// without rows, so a later walk of the tree does not compare with it.
+#[test]
+fn a_watch_that_stays_in_the_folder_forgets_the_rest_without_rows() {
+    let (mut t, mut snapshot) = {
+        let mut t = nested();
+        let mut snapshot = MemorySnapshot::new();
+        let _ = reconcile(&mut t, &mut snapshot, None);
+        (t, snapshot)
+    };
+    // A subfolder went with its files before the walk: one row for it.
+    t.unset(&u("sub\\deep\\low.txt"));
+    t.unset(&u("sub\\deep"));
+    t.unset(&u("sub\\in.txt"));
+    t.unset(&u("sub"));
+    let (_, rows) = reconcile_to(Depth::Flat, &mut t, &mut snapshot, None);
+    assert_eq!(
+        changes(&rows),
+        [(Kind::ReconciledDeleted, String::from("sub"))]
+    );
+    assert_eq!(snapshot.baseline(1).unwrap(), Some(Depth::Flat));
+    assert_eq!(snapshot.paths(1), *t.entries());
+}
+
+/// #651: a cancelled walk of a new extent changes nothing, so the next one
+/// takes it up again.
+#[test]
+fn a_cancelled_change_of_depth_keeps_the_old_one() {
+    let mut t = nested();
+    let mut snapshot = MemorySnapshot::new();
+    let _ = reconcile(&mut t, &mut snapshot, None);
+    let before = snapshot.paths(1);
+    let cancel = AtomicBool::new(true);
+    let cfg = Config {
+        root: RootIdx(1),
+        vol: VolIdx(0),
+        depth: Depth::Flat,
+        reason: None,
+        cancel: &cancel,
+        clock,
+        live: None,
+    };
+    let summary = run(&cfg, &mut t, &mut snapshot, &mut Rows::new()).unwrap();
+    assert!(summary.cancelled);
+    assert_eq!(snapshot.paths(1), before);
+    assert_eq!(snapshot.baseline(1).unwrap(), Some(Depth::Tree));
+}
+
+/// #651: what a wider watch recorded below the folder is not probed by the
+/// walk of a watch of the folder only.
+#[test]
+fn a_flat_walk_does_not_probe_live_rows_of_subfolders() {
+    let mut t = nested();
+    let mut snapshot = MemorySnapshot::new();
+    let _ = reconcile(&mut t, &mut snapshot, None);
+    let live =
+        crate::reconcile::memory::MemoryLive::created(vec![u("gone.txt"), u("sub\\gone.txt")]);
+    let cancel = AtomicBool::new(false);
+    let cfg = Config {
+        root: RootIdx(1),
+        vol: VolIdx(0),
+        depth: Depth::Flat,
+        reason: None,
+        cancel: &cancel,
+        clock,
+        live: Some(&live),
+    };
+    let mut rows = Rows::new();
+    run(&cfg, &mut t, &mut snapshot, &mut rows).unwrap();
+    assert_eq!(
+        changes(&rows),
+        [(Kind::ReconciledDeleted, String::from("gone.txt"))]
     );
 }

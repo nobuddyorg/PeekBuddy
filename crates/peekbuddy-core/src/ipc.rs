@@ -9,9 +9,10 @@
 use std::fmt;
 
 use crate::event::WatchState;
+use crate::settings::edit::WatchOptions;
 
 /// The protocol version spoken by this build.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Largest frame, length prefix included.
 pub const MAX_FRAME: usize = 1 << 20;
@@ -112,6 +113,8 @@ pub enum Command {
     AddWatch {
         /// Absolute path.
         path: String,
+        /// With its subfolders (#651).
+        recursive: bool,
         /// The user has seen the warning the engine gave for this path (a
         /// whole drive) and wants it anyway.
         confirmed: bool,
@@ -120,6 +123,13 @@ pub enum Command {
     RemoveWatch {
         /// The watch id.
         id: String,
+    },
+    /// Change how the watch `id` watches its folder (#651).
+    SetWatchOptions {
+        /// The watch id.
+        id: String,
+        /// The new options, all of them.
+        options: WatchOptions,
     },
     /// Validate, apply and persist new settings (the text of `settings.toml`).
     ApplySettings {
@@ -147,8 +157,8 @@ pub struct WatchInfo {
     pub id: String,
     /// The root as stored (`\\?\` form).
     pub path: String,
-    /// Whether the subtree is watched.
-    pub recursive: bool,
+    /// How the folder is watched: its options (#651).
+    pub options: WatchOptions,
     /// The F19 state. A watch that is not armed yet reports `Arming`.
     pub state: WatchState,
     /// False for a watch added after the engine started that the running
@@ -264,6 +274,17 @@ impl Writer<'_> {
     fn text(&mut self, value: &str) {
         self.bytes(value.as_bytes());
     }
+    fn texts(&mut self, values: &[String]) {
+        self.u32(u32::try_from(values.len()).unwrap_or(u32::MAX));
+        for value in values {
+            self.text(value);
+        }
+    }
+    fn options(&mut self, options: &WatchOptions) {
+        self.u8(u8::from(options.recursive));
+        self.texts(&options.exclude_globs);
+        self.texts(&options.presets);
+    }
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -306,6 +327,22 @@ impl<'a> Reader<'a> {
             .map(str::to_owned)
             .map_err(|_| DecodeError::BadText)
     }
+    fn texts(&mut self) -> Result<Vec<String>, DecodeError> {
+        let count = self.u32()? as usize;
+        // A text is at least its length; refuse a count the payload cannot
+        // hold before allocating for it.
+        if count > self.0.len() / 4 {
+            return Err(DecodeError::BadPayload("text count"));
+        }
+        (0..count).map(|_| self.text()).collect()
+    }
+    fn options(&mut self) -> Result<WatchOptions, DecodeError> {
+        Ok(WatchOptions {
+            recursive: flag(self, "recursive")?,
+            exclude_globs: self.texts()?,
+            presets: self.texts()?,
+        })
+    }
     fn finish(self) -> Result<(), DecodeError> {
         if self.0.is_empty() {
             Ok(())
@@ -326,6 +363,7 @@ fn command_kind(command: &Command) -> u8 {
         Command::MarkNow { .. } => 6,
         Command::RenameMarker { .. } => 7,
         Command::PauseAllFor { .. } => 8,
+        Command::SetWatchOptions { .. } => 9,
     }
 }
 
@@ -337,9 +375,18 @@ fn encode_command(w: &mut Writer<'_>, command: &Command) {
             w.text(id);
             w.u8(u8::from(*paused));
         }
-        Command::AddWatch { path, confirmed } => {
+        Command::AddWatch {
+            path,
+            recursive,
+            confirmed,
+        } => {
             w.text(path);
+            w.u8(u8::from(*recursive));
             w.u8(u8::from(*confirmed));
+        }
+        Command::SetWatchOptions { id, options } => {
+            w.text(id);
+            w.options(options);
         }
         Command::RemoveWatch { id } => w.text(id),
         Command::PauseAllFor { seconds } => w.u32(*seconds),
@@ -418,7 +465,7 @@ pub fn encode(message: &Message, out: &mut Vec<u8>) -> bool {
                 for watch in watches {
                     w.text(&watch.id);
                     w.text(&watch.path);
-                    w.u8(u8::from(watch.recursive));
+                    w.options(&watch.options);
                     w.u8(state_byte(watch.state));
                     w.u8(u8::from(watch.armed));
                     w.u64(watch.missed_while_paused);
@@ -461,9 +508,9 @@ fn state_byte(state: WatchState) -> u8 {
 
 fn decode_watch_list(r: &mut Reader<'_>) -> Result<Vec<WatchInfo>, DecodeError> {
     let count = r.u32()? as usize;
-    // A watch is at least 19 bytes; refuse a count the payload cannot hold
+    // A watch is at least 27 bytes; refuse a count the payload cannot hold
     // before allocating for it.
-    if count > r.0.len() / 19 {
+    if count > r.0.len() / 27 {
         return Err(DecodeError::BadPayload("watch count"));
     }
     let mut watches = Vec::with_capacity(count);
@@ -471,7 +518,7 @@ fn decode_watch_list(r: &mut Reader<'_>) -> Result<Vec<WatchInfo>, DecodeError> 
         watches.push(WatchInfo {
             id: r.text()?,
             path: r.text()?,
-            recursive: flag(r, "recursive")?,
+            options: r.options()?,
             state: *WatchState::ALL
                 .get(usize::from(r.u8()?))
                 .ok_or(DecodeError::BadValue("watch state"))?,
@@ -496,6 +543,7 @@ fn decode_command(r: &mut Reader<'_>) -> Result<Command, DecodeError> {
         },
         3 => Command::AddWatch {
             path: r.text()?,
+            recursive: flag(r, "recursive")?,
             confirmed: flag(r, "confirmed")?,
         },
         4 => Command::RemoveWatch { id: r.text()? },
@@ -506,6 +554,10 @@ fn decode_command(r: &mut Reader<'_>) -> Result<Command, DecodeError> {
             name: r.text()?,
         },
         8 => Command::PauseAllFor { seconds: r.u32()? },
+        9 => Command::SetWatchOptions {
+            id: r.text()?,
+            options: r.options()?,
+        },
         _ => return Err(DecodeError::BadValue("command")),
     })
 }
@@ -627,11 +679,23 @@ mod tests {
 
     use super::{
         Command, Counters, DecodeError, FrameDecoder, MAX_FIELD, MAX_FRAME, Message,
-        PROTOCOL_VERSION, Reader, WatchInfo, WatchState, WatchStateCode, decode, encode,
+        PROTOCOL_VERSION, Reader, WatchInfo, WatchOptions, WatchState, WatchStateCode, decode,
+        encode,
     };
 
     fn text() -> impl Strategy<Value = String> {
         "\\PC{0,40}"
+    }
+
+    fn options() -> impl Strategy<Value = WatchOptions> {
+        let texts = || proptest::collection::vec(text(), 0..4);
+        (any::<bool>(), texts(), texts()).prop_map(|(recursive, exclude_globs, presets)| {
+            WatchOptions {
+                recursive,
+                exclude_globs,
+                presets,
+            }
+        })
     }
 
     fn command() -> impl Strategy<Value = Command> {
@@ -640,8 +704,14 @@ mod tests {
             Just(Command::ResumeAll),
             any::<u32>().prop_map(|seconds| Command::PauseAllFor { seconds }),
             (text(), any::<bool>()).prop_map(|(id, paused)| Command::SetWatchPaused { id, paused }),
-            (text(), any::<bool>())
-                .prop_map(|(path, confirmed)| Command::AddWatch { path, confirmed }),
+            (text(), any::<bool>(), any::<bool>()).prop_map(|(path, recursive, confirmed)| {
+                Command::AddWatch {
+                    path,
+                    recursive,
+                    confirmed,
+                }
+            }),
+            (text(), options()).prop_map(|(id, options)| Command::SetWatchOptions { id, options }),
             text().prop_map(|id| Command::RemoveWatch { id }),
             text().prop_map(|toml| Command::ApplySettings { toml }),
             text().prop_map(|name| Command::MarkNow { name }),
@@ -687,7 +757,7 @@ mod tests {
                 (
                     text(),
                     text(),
-                    any::<bool>(),
+                    options(),
                     proptest::sample::select(WatchState::ALL.to_vec()),
                     any::<bool>(),
                     any::<u64>()
@@ -698,10 +768,10 @@ mod tests {
                 items
                     .into_iter()
                     .map(
-                        |(id, path, recursive, state, armed, missed_while_paused)| WatchInfo {
+                        |(id, path, options, state, armed, missed_while_paused)| WatchInfo {
                             id,
                             path,
-                            recursive,
+                            options,
                             state,
                             armed,
                             missed_while_paused
@@ -778,7 +848,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(encode(&Message::ShowViewer, &mut out));
         assert_eq!(out, [2, 0, 0, 0, 3, 0]);
-        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 
     #[test]
@@ -834,31 +904,36 @@ mod tests {
             &Message::WatchList(vec![WatchInfo {
                 id: String::from("a"),
                 path: String::from("b"),
-                recursive: true,
+                options: WatchOptions {
+                    recursive: true,
+                    exclude_globs: Vec::new(),
+                    presets: Vec::new(),
+                },
                 state: WatchState::Lost,
                 armed: false,
                 missed_while_paused: 3,
             }]),
             &mut out
         ));
-        // type 13: count 1, "a", "b", recursive 1, state 6 (Lost), armed 0,
-        // missed 3.
+        // type 13: count 1, "a", "b", recursive 1, no globs, no presets,
+        // state 6 (Lost), armed 0, missed 3.
         assert_eq!(
             out,
             [
-                27, 0, 0, 0, 13, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 0, 0, 0, b'b', 1, 6, 0, 3, 0,
-                0, 0, 0, 0, 0, 0
+                35, 0, 0, 0, 13, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 0, 0, 0, b'b', 1, 0, 0, 0, 0,
+                0, 0, 0, 0, 6, 0, 3, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let mut out = Vec::new();
         assert!(encode(
             &Message::Command(Command::AddWatch {
                 path: String::from("p"),
+                recursive: true,
                 confirmed: true
             }),
             &mut out
         ));
-        assert_eq!(out, [9, 0, 0, 0, 10, 0, 3, 1, 0, 0, 0, b'p', 1]);
+        assert_eq!(out, [10, 0, 0, 0, 10, 0, 3, 1, 0, 0, 0, b'p', 1, 1]);
         // Four billion watches in a six byte payload: refused, not allocated.
         assert_eq!(
             decode(&[6, 0, 0, 0, 13, 0, 0xff, 0xff, 0xff, 0xff]),
@@ -867,10 +942,38 @@ mod tests {
         // A state number past the last one.
         assert_eq!(
             decode(&[
-                27, 0, 0, 0, 13, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 0, 0, 0, b'b', 1, 9, 0, 0, 0,
-                0, 0, 0, 0, 0, 0
+                35, 0, 0, 0, 13, 0, 1, 0, 0, 0, 1, 0, 0, 0, b'a', 1, 0, 0, 0, b'b', 1, 0, 0, 0, 0,
+                0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]),
             Err(DecodeError::BadValue("watch state"))
+        );
+        // The options (#651): kind 9, "p", this folder only, one glob "g",
+        // no presets.
+        let mut out = Vec::new();
+        assert!(encode(
+            &Message::Command(Command::SetWatchOptions {
+                id: String::from("p"),
+                options: WatchOptions {
+                    recursive: false,
+                    exclude_globs: vec![String::from("g")],
+                    presets: Vec::new(),
+                },
+            }),
+            &mut out
+        ));
+        assert_eq!(
+            out,
+            [
+                22, 0, 0, 0, 10, 0, 9, 1, 0, 0, 0, b'p', 0, 1, 0, 0, 0, 1, 0, 0, 0, b'g', 0, 0, 0,
+                0
+            ]
+        );
+        // Four billion globs in an empty rest: refused, not allocated.
+        assert_eq!(
+            decode(&[
+                13, 0, 0, 0, 10, 0, 9, 1, 0, 0, 0, b'p', 0, 0xff, 0xff, 0xff, 0xff
+            ]),
+            Err(DecodeError::BadPayload("text count"))
         );
     }
 

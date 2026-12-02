@@ -82,9 +82,9 @@ fn churn_under_the_engine(
     churn_with(dir, profile_name, seed, threads, buffer_kib, freeze, false)
 }
 
-/// Asks the running engine on `data` to watch `root`, as the viewer does.
-fn add_watch_through_the_pipe(data: &Path, root: &Path) {
-    use peekbuddy_core::ipc::{Command, Message, PROTOCOL_VERSION};
+/// A client of the engine on `data`, past its `Hello`.
+fn pipe_to(data: &Path) -> peekbuddy_win::pipe::PipeClient {
+    use peekbuddy_core::ipc::{Message, PROTOCOL_VERSION};
     use peekbuddy_win::pipe::PipeClient;
 
     let name = peekbuddy_engine::ipc_server::pipe_name(Some(data)).unwrap();
@@ -105,8 +105,17 @@ fn add_watch_through_the_pipe(data: &Path, root: &Path) {
         Some(Message::Hello { .. })
     ));
     client
+}
+
+/// Asks the running engine on `data` to watch `root`, as the viewer does.
+fn add_watch_through_the_pipe(data: &Path, root: &Path) {
+    use peekbuddy_core::ipc::{Command, Message};
+
+    let mut client = pipe_to(data);
+    client
         .send(&Message::Command(Command::AddWatch {
             path: root.display().to_string(),
+            recursive: true,
             confirmed: false,
         }))
         .unwrap();
@@ -225,6 +234,123 @@ fn a_root_added_while_running_loses_nothing_undetected() {
         "the replayed log differs from the disk: {}",
         verdict.summary
     );
+}
+
+/// Creates and deletes files directly in `root` until `stop`, 500 at least;
+/// the operations as the comparator's records.
+fn churn_in_the_folder(
+    root: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<peekbuddy_churn::ledger::Record> {
+    use peekbuddy_churn::exec::Clock as _;
+    use peekbuddy_churn::ledger::Record;
+    use peekbuddy_churn::ops::{Op, OpKind};
+
+    let mut clock = WinClock::new();
+    let mut records = Vec::new();
+    let mut seq = 0;
+    for n in 0.. {
+        if n >= 500 && stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        let name = format!("f{n}.txt");
+        let path = root.join(&name);
+        for kind in [OpKind::CreateFile, OpKind::Delete] {
+            let op = Op {
+                kind,
+                paths: vec![name.encode_utf16().collect()],
+                removed_below: Vec::new(),
+            };
+            let start = clock.now();
+            if kind == OpKind::CreateFile {
+                std::fs::File::create(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            records.push(Record::new(seq, 0, &op, start, clock.now(), 0));
+            seq += 1;
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    records
+}
+
+/// #651: a live watch goes back and forth between its tree and the folder
+/// only while files come and go in the folder. Both ways of watching cover
+/// them, so each is a row: no gap excuses a change of the options.
+#[test]
+fn changing_the_options_of_a_live_watch_loses_nothing() {
+    use peekbuddy_core::event::WatchState;
+    use peekbuddy_core::ipc::{Command, Message};
+    use peekbuddy_core::settings::edit::WatchOptions;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TestDir::new("zero-loss-options").unwrap();
+    let data = dir.path().join("data");
+    let root = dir.path().join("tree");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let plain = root
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    std::fs::write(
+        data.join("settings.toml"),
+        format!(
+            "version = 1\n[general]\nfirst_run = false\n[[watch]]\nid = \"w0\"\npath = '{plain}'\n"
+        ),
+    )
+    .unwrap();
+    let mut engine = spawn(&data);
+    let window = wait_for_window(&data, &mut engine.0);
+    wait_for_baseline(&data);
+    wait_until_settled(&data, Duration::from_secs(3));
+
+    let stop = AtomicBool::new(false);
+    let records = std::thread::scope(|scope| {
+        let churn = scope.spawn(|| churn_in_the_folder(&root, &stop));
+        let mut client = pipe_to(&data);
+        for change in 0..10 {
+            std::thread::sleep(Duration::from_millis(200));
+            client
+                .send(&Message::Command(Command::SetWatchOptions {
+                    id: String::from("w0"),
+                    options: WatchOptions {
+                        recursive: change % 2 == 1,
+                        ..WatchOptions::default()
+                    },
+                }))
+                .unwrap();
+            let Some(Message::CommandResult { ok, message }) = client.receive().unwrap() else {
+                unreachable!("a command is answered with a result");
+            };
+            assert!(ok && message.contains("applies now"), "{message}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Release);
+        churn.join().unwrap()
+    });
+    wait_until_settled(&data, Duration::from_secs(5));
+    quit(window, &mut engine.0);
+    drain_spill(&data);
+
+    let run = Run { data, root };
+    let verdict = judge::judge_records(&run, &records);
+    assert_eq!(verdict.report.malformed, Vec::<u64>::new());
+    assert_eq!(
+        verdict.report.undetected,
+        Vec::<u64>::new(),
+        "undetected loss: {}",
+        verdict.summary
+    );
+    assert_eq!(verdict.gaps, 0, "{}", verdict.summary);
+    let armings = all_rows(&run.data)
+        .iter()
+        .filter(|row| row.kind == Kind::WatchStateChanged(WatchState::Arming))
+        .count();
+    // Quick changes can meet a watch that is still arming: no second row.
+    assert!(armings >= 5, "{armings} of 10 changes have a row");
 }
 
 /// A 64 KiB buffer and a burst of 50,000 operations: the watch overflows. Each

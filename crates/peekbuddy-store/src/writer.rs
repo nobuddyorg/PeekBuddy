@@ -308,6 +308,11 @@ impl Writer {
             )
             .optional()?;
         let root_id = if let Some(id) = found_root {
+            // The watch may cover more or less than it did (#651).
+            tx.execute(
+                "UPDATE root SET recursive = ?1 WHERE id = ?2 AND recursive <> ?1",
+                params![i64::from(info.recursive), id],
+            )?;
             id
         } else {
             tx.execute(

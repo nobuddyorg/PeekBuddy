@@ -46,6 +46,11 @@ pub struct Verdict {
 }
 
 pub fn judge(run: &Run, outcome: &peekbuddy_churn::exec::Outcome) -> Verdict {
+    judge_records(run, &outcome.records)
+}
+
+/// [`judge`] for operations a test ran itself.
+pub fn judge_records(run: &Run, records: &[peekbuddy_churn::ledger::Record]) -> Verdict {
     let root_units: Vec<u16> = run
         .root
         .to_string_lossy()
@@ -83,14 +88,14 @@ pub fn judge(run: &Run, outcome: &peekbuddy_churn::exec::Outcome) -> Verdict {
         })
         .collect();
 
-    let report = compare(&outcome.records, &raw, &gaps);
+    let report = compare(records, &raw, &gaps);
     let mut kinds: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for row in rows.iter().filter(|row| row.source != Source::Rdcw) {
         *kinds.entry(row.kind.name()).or_default() += 1;
     }
     let summary = format!(
         "ops {} matched {} covered by a gap {} undetected {} gap rows {gap_rows} rows {}; other rows {kinds:?}",
-        outcome.records.len(),
+        records.len(),
         report.matched,
         report.covered_by_gap,
         report.undetected.len(),
@@ -100,7 +105,7 @@ pub fn judge(run: &Run, outcome: &peekbuddy_churn::exec::Outcome) -> Verdict {
         .undetected
         .iter()
         .take(12)
-        .filter_map(|seq| outcome.records.iter().find(|r| r.seq == *seq))
+        .filter_map(|seq| records.iter().find(|r| r.seq == *seq))
         .map(|r| {
             let wanted: Vec<String> = r
                 .expected_records()

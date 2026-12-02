@@ -148,7 +148,10 @@ fn folders_are_added_through_the_same_flow_as_the_watches_tab() {
     harness.state_mut().1 = vec![WatchInfo {
         id: String::from("docs-1"),
         path: String::from(r"\\?\C:\docs"),
-        recursive: true,
+        options: peekbuddy_core::settings::edit::WatchOptions {
+            recursive: true,
+            ..peekbuddy_core::settings::edit::WatchOptions::default()
+        },
         state: WatchState::Arming,
         armed: false,
         missed_while_paused: 0,

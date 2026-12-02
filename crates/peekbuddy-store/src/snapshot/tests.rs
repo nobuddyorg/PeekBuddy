@@ -38,6 +38,7 @@ fn walk(tree: &mut MemoryTree, db: &mut SnapshotDb) -> (Summary, Rows) {
     let cfg = Config {
         root: RootIdx(3),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: Some(GapReason::NotifyEnumDir),
         cancel: &cancel,
         clock,
@@ -123,6 +124,7 @@ fn a_rollback_leaves_the_previous_snapshot() {
     let cfg = Config {
         root: RootIdx(3),
         vol: VolIdx(0),
+        depth: Depth::Tree,
         reason: None,
         cancel: &cancel,
         clock,
@@ -203,7 +205,7 @@ fn a_root_claimed_for_another_folder_is_forgotten_and_the_same_folder_kept() {
     // The same folder again (a restart): the snapshot stays.
     db.claim_root(3, &u(r"C:\one")).unwrap();
     assert_eq!(db.count(3).unwrap(), 1);
-    assert!(db.is_baselined(3).unwrap());
+    assert_eq!(db.baseline(3).unwrap(), Some(Depth::Tree));
     // Another folder at the position (a watch before it was removed): the
     // next walk is a baseline, not a diff against the old folder.
     db.claim_root(3, &u(r"C:\two")).unwrap();
@@ -283,6 +285,25 @@ fn a_large_walk_leaves_no_large_wal_behind() {
     walk(&mut tree, &mut db);
     let limit = u64::try_from(WAL_LIMIT).unwrap();
     assert!(size(&wal) <= limit, "the WAL is {} bytes", size(&wal));
+    drop(db);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// #651: the depth of a root's baseline is kept in the file.
+#[test]
+fn the_depth_of_a_baseline_survives_a_reopen() {
+    let path = temp("depth");
+    {
+        let mut db = SnapshotDb::open(&path).unwrap();
+        assert_eq!(db.baseline(3).unwrap(), None);
+        db.set_baselined(3, Depth::Flat).unwrap();
+        db.set_baselined(4, Depth::Tree).unwrap();
+    }
+    let mut db = SnapshotDb::open(&path).unwrap();
+    assert_eq!(db.baseline(3).unwrap(), Some(Depth::Flat));
+    assert_eq!(db.baseline(4).unwrap(), Some(Depth::Tree));
+    db.set_baselined(3, Depth::Tree).unwrap();
+    assert_eq!(db.baseline(3).unwrap(), Some(Depth::Tree));
     drop(db);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

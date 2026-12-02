@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 
-use super::{DirSource, ListError, Listing, Meta, RowOut, Snapshot};
+use super::{Depth, DirSource, ListError, Listing, Meta, RowOut, Snapshot};
 use crate::event::{Event, Kind};
 
 const SEPARATOR: u16 = b'\\' as u16;
@@ -137,13 +137,16 @@ struct Stored {
     meta: Meta,
 }
 
+/// What a transaction goes back to.
+type Saved = (BTreeMap<i64, Stored>, i64, HashMap<u16, Depth>);
+
 /// A snapshot in memory with real transactions (a copy taken at `begin`).
 #[derive(Debug, Clone, Default)]
 pub struct MemorySnapshot {
     rows: BTreeMap<i64, Stored>,
     next: i64,
-    baselined: HashSet<u16>,
-    saved: Option<(BTreeMap<i64, Stored>, i64, HashSet<u16>)>,
+    baselined: HashMap<u16, Depth>,
+    saved: Option<Saved>,
     upserts: u64,
 }
 
@@ -209,12 +212,12 @@ impl MemorySnapshot {
 impl Snapshot for MemorySnapshot {
     type Error = Infallible;
 
-    fn is_baselined(&mut self, root: u16) -> Result<bool, Infallible> {
-        Ok(self.baselined.contains(&root))
+    fn baseline(&mut self, root: u16) -> Result<Option<Depth>, Infallible> {
+        Ok(self.baselined.get(&root).copied())
     }
 
-    fn set_baselined(&mut self, root: u16) -> Result<(), Infallible> {
-        self.baselined.insert(root);
+    fn set_baselined(&mut self, root: u16, depth: Depth) -> Result<(), Infallible> {
+        self.baselined.insert(root, depth);
         Ok(())
     }
 

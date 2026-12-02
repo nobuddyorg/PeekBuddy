@@ -12,7 +12,10 @@ fn watch(id: &str, path: &str, state: WatchState, armed: bool) -> WatchInfo {
     WatchInfo {
         id: id.to_owned(),
         path: path.to_owned(),
-        recursive: true,
+        options: peekbuddy_core::settings::edit::WatchOptions {
+            recursive: true,
+            ..peekbuddy_core::settings::edit::WatchOptions::default()
+        },
         state,
         armed,
         missed_while_paused: 0,
@@ -124,6 +127,7 @@ fn typing_a_path_and_adding_asks_the_engine_and_a_good_answer_clears_the_field()
         harness.state().1,
         [WatchAction::Add {
             path: String::from(r"C:\Work"),
+            recursive: true,
             confirmed: false
         }]
     );
@@ -197,6 +201,7 @@ fn a_whole_drive_needs_a_second_click_and_cancel_changes_nothing() {
         harness.state().1,
         [WatchAction::Add {
             path: String::from(r"C:\"),
+            recursive: true,
             confirmed: true
         }]
     );
@@ -273,6 +278,7 @@ fn a_picked_folder_is_added_unconfirmed() {
         panel.picked(String::from(r"D:\Photos")),
         WatchAction::Add {
             path: String::from(r"D:\Photos"),
+            recursive: true,
             confirmed: false
         }
     );
@@ -296,6 +302,7 @@ fn several_picked_folders_keep_their_own_answers_and_questions() {
         panel.asks.front(),
         Some(&super::Ask::Confirm {
             path: String::from(r"C:\"),
+            recursive: true,
             text: String::from("a whole drive"),
         })
     );
@@ -395,7 +402,7 @@ fn a_long_path_leaves_the_buttons_inside_the_row() {
     let long = format!(r"C:\{}\last", "a-rather-long-folder-name".repeat(5));
     assert!(long.len() > 130);
     let mut paused = watch("w", &long, WatchState::SuspendedByUser, true);
-    paused.recursive = false;
+    paused.options.recursive = false;
     paused.missed_while_paused = 12;
     let mut panel = WatchPanel::default();
     panel.set_watches(vec![paused]);
@@ -411,6 +418,7 @@ fn a_long_path_leaves_the_buttons_inside_the_row() {
     let path = harness.get_by_label(long.as_str()).rect();
     for button in [
         format!("Resume the watch on {long}"),
+        format!("Options of the watch on {long}"),
         format!("Remove the watch on {long}"),
     ] {
         let rect = harness.get_by_label(button.as_str()).rect();
@@ -462,4 +470,97 @@ fn without_an_engine_the_saved_watches_are_listed_as_not_recording() {
     )]);
     harness.run();
     harness.get_by_label("Live");
+}
+
+/// #651: a folder is added without its subfolders when the box is cleared,
+/// also after the question about a whole drive.
+#[test]
+fn a_folder_is_added_with_or_without_its_subfolders() {
+    let mut harness = harness(Vec::new());
+    harness.run();
+    harness.get_by_label("Include subfolders").click();
+    harness.run();
+    type_path(&mut harness, r"Z:\");
+    harness.get_by_label("Add").click();
+    harness.run();
+    harness
+        .state_mut()
+        .0
+        .on_result(false, "confirm: a whole drive");
+    harness.run();
+    harness.get_by_label("Add anyway").click();
+    harness.run();
+    let add = |confirmed| WatchAction::Add {
+        path: String::from(r"Z:\"),
+        recursive: false,
+        confirmed,
+    };
+    assert_eq!(harness.state().1, [add(false), add(true)]);
+}
+
+/// #651: the options of a watch start as they are, and Save sends all of
+/// them.
+#[test]
+fn the_options_of_a_watch_are_edited_and_sent() {
+    let mut docs = watch("docs", r"\\?\C:\docs", WatchState::Live, true);
+    docs.options.exclude_globs = vec![String::from("*.bak")];
+    let mut harness = harness(vec![docs]);
+    harness.run();
+    harness
+        .get_by_label(r"Options of the watch on C:\docs")
+        .click();
+    harness.run();
+    harness.get_by_label("Include the subfolders").click();
+    harness.run();
+    harness.get_by_label("Globs to hide, one per line").focus();
+    harness.run();
+    harness
+        .get_by_label("Globs to hide, one per line")
+        .type_text("\n  *.tmp  \n\n");
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    let [WatchAction::SetOptions { id, options }] = harness.state().1.as_slice() else {
+        unreachable!("{:?}", harness.state().1);
+    };
+    assert_eq!(id, "docs");
+    assert!(!options.recursive);
+    let mut globs = options.exclude_globs.clone();
+    globs.sort();
+    assert_eq!(globs, ["*.bak", "*.tmp"]);
+    assert!(
+        harness
+            .query_by_label("Globs to hide, one per line")
+            .is_none()
+    );
+    harness
+        .state_mut()
+        .0
+        .on_result(true, "changed `docs`; it applies now");
+    harness.run();
+    harness.get_by_label_contains("it applies now");
+}
+
+/// #651: a glob that does not compile keeps the form open with its text.
+#[test]
+fn a_bad_glob_keeps_the_options_open_and_cancel_sends_nothing() {
+    let mut docs = watch("docs", r"C:\docs", WatchState::Live, true);
+    docs.options.exclude_globs = vec![String::from("a[")];
+    let mut harness = harness(vec![docs]);
+    harness.run();
+    harness
+        .get_by_label(r"Options of the watch on C:\docs")
+        .click();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    harness.get_by_label_contains("`a[` is not a valid glob");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Globs to hide, one per line")
+            .is_none()
+    );
+    assert_eq!(harness.state().1, []);
 }

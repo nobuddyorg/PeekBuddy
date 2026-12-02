@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use peekbuddy_core::capture::EventSink;
 use peekbuddy_core::event::{Event, Flags, GapReason, Kind, RootIdx, VolIdx, WatchState};
-use peekbuddy_core::filter::{FilterSet, Scratch};
+use peekbuddy_core::filter::FilterSet;
 use peekbuddy_core::lifecycle::{Action, Machine, Reason, Signal, State};
 use peekbuddy_core::name::{WideStr, fold_upper};
 use peekbuddy_core::pause::{PausableSink, Pause};
@@ -32,6 +32,7 @@ use peekbuddy_win::io::error::WinError;
 use peekbuddy_win::probe::{Probe, probe_root};
 use peekbuddy_win::rdcw::{Detail, LifecycleSink, RootSpec as RdcwRoot, Watcher};
 
+use crate::live_filters::{FiltersInUse, LiveFilters};
 use crate::pause_ctl::{Clock, RowSink};
 use crate::reconciler::{Observer, Reconciler};
 
@@ -76,6 +77,19 @@ pub struct WatchSpec {
     pub buffer_bytes: usize,
     /// Also report last-access changes.
     pub last_access: bool,
+}
+
+impl WatchSpec {
+    /// The root as a reconcile walk needs it.
+    #[must_use]
+    pub fn walk(&self) -> crate::reconciler::RootSpec {
+        crate::reconciler::RootSpec {
+            root: self.root,
+            vol: self.vol,
+            path: self.long.clone(),
+            depth: peekbuddy_core::reconcile::Depth::of(self.recursive),
+        }
+    }
 }
 
 /// Where the lifecycle rows go, and what the host does around the writer.
@@ -355,11 +369,7 @@ impl Signaller {
             return false;
         }
         let root = spec.root;
-        let walk = crate::reconciler::RootSpec {
-            root,
-            vol: spec.vol,
-            path: spec.long.clone(),
-        };
+        let walk = spec.walk();
         {
             let mut machines = lock(&inner.machines);
             let mut watches = lock(&inner.watches);
@@ -375,6 +385,32 @@ impl Signaller {
             reconciler.add_root(walk);
         }
         inner.post(Job::Open(root));
+        true
+    }
+
+    /// Watches `root` with its subfolders or without them from now on
+    /// (#651). The walk that follows takes the new extent; the watch goes
+    /// through `Arming`, and the old handle is closed only once the new one
+    /// is armed. `false` when the host does not watch the root.
+    #[must_use]
+    pub fn set_recursive(&self, root: RootIdx, recursive: bool) -> bool {
+        let inner = &self.inner;
+        if inner.stopping.load(Ordering::Acquire) || lock(&inner.retired).contains(&root.0) {
+            return false;
+        }
+        let walk = {
+            let mut watches = lock(&inner.watches);
+            let Some(spec) = watches.iter_mut().find(|w| w.root == root) else {
+                return false;
+            };
+            spec.recursive = recursive;
+            spec.walk()
+        };
+        // Before the signal: the walk it asks for has the new extent.
+        if let Some(reconciler) = lock(&inner.reconciler).as_ref() {
+            reconciler.add_root(walk);
+        }
+        self.signal(root, Signal::OptionsChanged);
         true
     }
 
@@ -491,8 +527,7 @@ pub const fn gap_due(lost: u64, reported: u64, failing: bool) -> bool {
 pub struct StoreSink {
     producer: Producer,
     batch: Option<Batch>,
-    filters: Option<Arc<FilterSet>>,
-    scratch: Scratch,
+    filters: FiltersInUse,
     counters: Arc<Counters>,
     /// The rules of the settings (#81), on the events that are recorded.
     rules: Option<peekbuddy_core::rules::notify::Tap>,
@@ -507,16 +542,11 @@ impl StoreSink {
     /// A sink over `producer`; `filters` decide what is hidden in views and
     /// what is never recorded.
     #[must_use]
-    pub fn new(
-        producer: Producer,
-        filters: Option<Arc<FilterSet>>,
-        counters: Arc<Counters>,
-    ) -> Self {
+    pub fn new(producer: Producer, filters: &Arc<LiveFilters>, counters: Arc<Counters>) -> Self {
         Self {
             producer,
             batch: None,
-            filters,
-            scratch: Scratch::new(),
+            filters: FiltersInUse::new(filters),
             counters,
             rules: None,
             gaps: None,
@@ -575,9 +605,7 @@ impl EventSink for StoreSink {
             return true;
         }
         let mut event = *event;
-        if let Some(filters) = &self.filters
-            && !filters.mark(&mut event, WideStr::new(name), &mut self.scratch)
-        {
+        if !self.filters.mark(&mut event, WideStr::new(name)) {
             return true;
         }
         let event = &event;
@@ -1066,6 +1094,14 @@ fn act(inner: &Arc<Inner>, root: RootIdx, action: Action) {
             if matches!(result, Some(Ok(_))) {
                 register_notifier(inner, &spec);
             } else {
+                inner.post(Job::Signal(root, Signal::ArmFailed));
+            }
+        }
+        Action::Rearm => {
+            let result = lock(&inner.watcher)
+                .as_ref()
+                .map(|watcher| watcher.replace_root(rdcw_spec(inner, &spec)));
+            if !matches!(result, Some(Ok(_))) {
                 inner.post(Job::Signal(root, Signal::ArmFailed));
             }
         }
