@@ -26,6 +26,7 @@ use crate::link::{Link, LinkEvent, LinkState, Timing};
 use crate::link_win::PipeConnector;
 use crate::onboarding::{Onboarding, OnboardingAction};
 use crate::order::Order;
+use crate::saves::Saves;
 use crate::settings_ui::{SettingsAction, SettingsScreen};
 use crate::shell::{Shell, ShellAction};
 use crate::shellpath;
@@ -34,9 +35,6 @@ use crate::stats::StatsPanel;
 use crate::view::{LogView, ViewEvent};
 use crate::watches::{Tab, WatchAction, WatchPanel};
 use crate::{Options, Probe, theme};
-
-/// How long the close handler waits for the engine to take the settings.
-const SAVE_WAIT: Duration = Duration::from_secs(1);
 
 /// How often the watch list is asked for while the Watches tab is open.
 const WATCH_REFRESH: Duration = Duration::from_secs(2);
@@ -326,6 +324,18 @@ impl SettingsFile {
 
 /// The settings of the data directory; `None` when the file is missing or
 /// does not load (browsing still works with the defaults).
+/// Saves that write `settings.toml` in `data_dir` and log to its viewer log.
+fn saves_for(data_dir: &Path) -> Saves {
+    let (file, log_dir) = (data_dir.join("settings.toml"), data_dir.to_path_buf());
+    Saves::new(
+        Arc::new(move |text: &str| {
+            peekbuddy_win::atomic::write_atomic(&file, text.as_bytes())
+                .map_err(|error| error.to_string())
+        }),
+        Arc::new(move |line: &str| append_log(&log_dir, line)),
+    )
+}
+
 fn load_settings(data_dir: &Path) -> Option<Settings> {
     match SettingsFile::read(data_dir) {
         SettingsFile::Valid(settings) => Some(*settings),
@@ -377,6 +387,8 @@ struct ViewerApp {
     onboarding: Option<Onboarding>,
     /// The tag of the settings save the engine has not answered yet.
     settings_tag: Option<u64>,
+    /// The saves of the grid and the window in flight (#660).
+    saves: Saves,
     /// A theme to switch to on the next frame (after a save).
     theme_pending: Option<settings::Theme>,
     /// The diagnostics text, while the exe collects it.
@@ -490,7 +502,9 @@ impl ViewerApp {
                 self.shell.link = state;
             }
             LinkEvent::Result { tag, ok, message } => {
-                if self.marker_tags.remove(&tag) {
+                if self.saves.answered(tag, ok, &message) {
+                    // A save of the grid or the window (#660).
+                } else if self.marker_tags.remove(&tag) {
                     self.changes.on_result(ok, &message);
                 } else if let Some(origin) = self.watch_tags.remove(&tag) {
                     match origin {
@@ -832,9 +846,11 @@ impl ViewerApp {
 
     /// Changes `settings.toml` with `change` and saves it: through the engine
     /// when it runs (it owns the file), else directly. `what` names the change
-    /// in the log when it fails.
+    /// in the log when it fails. Nothing waits here (#660): the answer comes
+    /// with the link events, and a file is written on a thread of its own.
     fn update_settings(&mut self, what: &str, change: impl FnOnce(&mut Settings)) {
-        let Some(mut current) = load_settings(&self.options.data_dir) else {
+        let data_dir = &self.options.data_dir;
+        let Some(mut current) = self.saves.base(|| load_settings(data_dir)) else {
             return;
         };
         let before = current.clone();
@@ -849,18 +865,9 @@ impl ViewerApp {
             let tag = self
                 .link
                 .send(Command::ApplySettings { toml: text.clone() });
-            // A refusal (a file edited by hand, one that does not load) is
-            // final: only an engine that does not answer is written around.
-            if self.link.wait_result(tag, SAVE_WAIT).is_some() {
-                return;
-            }
-        }
-        let path = self.options.data_dir.join("settings.toml");
-        if let Err(error) = peekbuddy_win::atomic::write_atomic(&path, text.as_bytes()) {
-            append_log(
-                &self.options.data_dir,
-                &format!("could not remember {what}: {error}"),
-            );
+            self.saves.sent(tag, current, text, what, Instant::now());
+        } else {
+            self.saves.write(current, text, what);
         }
     }
 
@@ -1038,6 +1045,11 @@ impl eframe::App for ViewerApp {
         while let Some(event) = self.link.poll() {
             self.handle(event);
         }
+        // A save the engine leaves unanswered is written when it is due.
+        let now = Instant::now();
+        if let Some(due) = self.saves.tick(now) {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
         self.view.logic();
         self.picked();
         self.diagnostics_ready();
@@ -1163,6 +1175,9 @@ impl eframe::App for ViewerApp {
         // A running export is cancelled and its partial file removed.
         self.view.cancel_export();
         self.save_window();
+        // The window's place reaches the file before the process ends.
+        let link = &self.link;
+        self.saves.flush(|tag, left| link.wait_result(tag, left));
         self.write_report();
     }
 }
@@ -1410,6 +1425,7 @@ fn creator(
         };
         let app_waker = Arc::clone(&waker);
         let view = log_view(&options, &settings, &waker)?;
+        let saves = saves_for(&options.data_dir);
         let (settings_screen, onboarding) =
             first_screens(&options, &settings, settings_problem.is_some());
         let mut changes = ChangesPanel::new(
@@ -1450,6 +1466,7 @@ fn creator(
             settings_screen,
             onboarding,
             settings_tag: None,
+            saves,
             theme_pending: None,
             diagnostics: None,
             picker_origin: Origin::Tab,
