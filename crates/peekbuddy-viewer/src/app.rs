@@ -1380,6 +1380,7 @@ fn creator(
 ) -> eframe::AppCreator<'static> {
     Box::new(move |cc| {
         created.store(true, Ordering::Release);
+        theme::install(&cc.egui_ctx);
         cc.egui_ctx
             .set_theme(theme::preference(settings.general.theme));
         let frames = Arc::new(AtomicU64::new(0));

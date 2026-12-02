@@ -1459,3 +1459,93 @@ fn relative_spans_say_where_they_start_and_today_rolls_over() {
     settle(&mut harness);
     assert_eq!(harness.state().view.filter.time.from, Some(today + DAY));
 }
+
+/// #632: the menu key and Shift+F10 open the cursor row's menu; Esc closes
+/// it and leaves the search alone (#638).
+#[test]
+fn the_row_menu_opens_from_the_keyboard() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Copy path").is_none());
+    harness.key_press(egui::Key::Menu);
+    harness.run_steps(3);
+    harness.get_by_label("Copy path");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Copy path").is_none());
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    harness.run_steps(3);
+    harness.get_by_label("Copy path");
+    harness.get_by_label("Show in Explorer").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Copy path").is_none());
+}
+
+/// #634: a folder, watch or pattern filter is on screen while "More" is
+/// closed, each removable on its own, with Clear filter next to them.
+#[test]
+fn set_advanced_filters_show_while_more_is_closed() {
+    let log = FakeLog::new(100);
+    let spec = FilterSpec {
+        subtree: Some(String::from(r"C:\w\logs")),
+        root: Some(String::from(r"C:\w")),
+        ..FilterSpec::default()
+    };
+    let mut harness = app(Arc::clone(&log) as Arc<dyn PageSource>, spec, &["path"]);
+    harness.run_steps(3);
+    harness.get_by_label(r"In C:\w\logs");
+    harness.get_by_label(r"Watch: C:\w");
+    harness.get_by_label("Clear filter");
+    harness.get_by_label(r"Remove In C:\w\logs").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(r"In C:\w\logs").is_none());
+    assert_eq!(harness.state().view.spec.subtree, None);
+    harness.get_by_label(r"Watch: C:\w");
+    harness.get_by_label("Clear filter").click();
+    harness.run_steps(2);
+    assert!(harness.state().view.spec.is_default());
+    assert!(harness.query_by_label("Clear filter").is_none());
+}
+
+/// #633: the grid is one Tab stop at most, and after `ArrowDown` the focused
+/// node is the cursor row, named by its time, kind and path and selected.
+#[test]
+fn the_cursor_row_is_the_grids_one_focus_node() {
+    use egui_kittest::kittest::NodeT as _;
+
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    let order = tab_order(&mut harness, 60);
+    let unnamed = order.iter().filter(|label| label.trim().is_empty()).count();
+    assert_eq!(unnamed, 0, "{order:?}");
+    // Tab comes back to the search box within one round of the bar: no
+    // cell of the grid is a stop of its own.
+    let first = order.iter().position(|label| label == "Search").unwrap();
+    let again = order
+        .iter()
+        .skip(first + 1)
+        .position(|label| label == "Search")
+        .expect("Tab never came round");
+    assert!(again < 20, "{again} stops in one round: {order:?}");
+    // Esc leaves whatever control Tab ended on; the arrows go to the grid.
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(3);
+    let focused = harness
+        .root()
+        .children_recursive()
+        .find(|node| node.accesskit_node().is_focused())
+        .expect("a focused node");
+    let node = focused.accesskit_node();
+    let label = node.label().unwrap_or_default();
+    assert!(label.ends_with(r"C:\w\f1000.txt"), "{label}");
+    assert!(label.contains(", "), "{label}");
+    assert_eq!(node.is_selected(), Some(true));
+    crate::a11y::assert_every_control_is_named(&harness);
+}

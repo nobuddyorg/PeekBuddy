@@ -366,6 +366,12 @@ pub struct LogView {
     /// The hidden count is to be asked for once the first page is on its
     /// way: it reads the whole log and must not go first (#658).
     hidden_due: bool,
+    /// A row menu asked for from the keyboard (#632): the menu key or
+    /// Shift+F10 on the cursor row.
+    key_menu: Option<KeyMenu>,
+    /// The cursor moved by key: the row's accessibility node takes the
+    /// focus, so a screen reader announces the row (#633).
+    focus_row: bool,
     /// The advanced row of the bar is open.
     more: bool,
     /// The text form being edited, and what is wrong with it.
@@ -502,6 +508,8 @@ impl LogView {
             reloading: false,
             hidden: None,
             hidden_due: false,
+            key_menu: None,
+            focus_row: false,
             more: false,
             text_error: None,
             range_from: String::new(),
@@ -1125,8 +1133,23 @@ impl LogView {
             self.spec.name.clear();
             self.spec_changed();
         }
-        if ctx.egui_wants_keyboard_input() {
+        // A text field or another control has the keys; the grid's own
+        // cursor node does not count (#633).
+        if ctx.egui_wants_keyboard_input() && !ctx.memory(|memory| memory.has_focus(cursor_id())) {
             return;
+        }
+        // The menu key or Shift+F10 opens the cursor row's menu, as the
+        // right mouse button does (#632).
+        let menu = ctx.input(|input| {
+            input.key_pressed(egui::Key::Menu)
+                || (input.modifiers.shift && input.key_pressed(egui::Key::F10))
+        });
+        if menu && let Some(row) = self.selection.cursor() {
+            self.key_menu = Some(KeyMenu {
+                row,
+                at: None,
+                fresh: true,
+            });
         }
         if ctx.input(|input| {
             input
@@ -1160,6 +1183,9 @@ impl LogView {
             (step, input.modifiers.shift)
         });
         let Some(step) = step else { return };
+        // The grid takes the key: egui must not also move the focus to the
+        // next control in that direction (#633).
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         let total = self.timeline.total();
         let Some(mut cursor) = self.selection.step(step, total, shift) else {
             return;
@@ -1181,6 +1207,7 @@ impl LogView {
             }
         }
         self.settle_cursor = self.compact;
+        self.focus_row = true;
         if cursor < self.visible.start {
             self.scroll_to = Some((cursor, egui::Align::TOP));
         } else if cursor + 1 >= self.visible.end {
@@ -1312,7 +1339,9 @@ impl LogView {
             changed |= search.changed();
             for chip in Chip::ALL {
                 let on = self.spec.kinds.contains(&chip);
-                if ui.selectable_label(on, chip.label()).clicked() {
+                let response = ui.selectable_label(on, chip.label());
+                crate::theme::mark_on(ui, &response, on);
+                if response.clicked() {
                     if on {
                         self.spec.kinds.remove(&chip);
                     } else {
@@ -1361,6 +1390,8 @@ impl LogView {
         });
         if self.more {
             changed |= self.advanced(ui);
+        } else {
+            changed |= self.summary(ui);
         }
         ui.horizontal_wrapped(|ui| {
             events.extend(self.columns_menu(ui));
@@ -1473,6 +1504,50 @@ impl LogView {
     }
 
     /// The text form of the filter. Returns whether the spec changed.
+    /// While "More" is closed, the fields it holds that are set, each with a
+    /// button that removes it, and **Clear filter** whenever any filter is
+    /// set (#634): a filtered view never looks like the whole log. Returns
+    /// whether the spec changed.
+    fn summary(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.spec.is_default() {
+            return false;
+        }
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(root) = self.spec.root.clone()
+                && removable(ui, &format!("Watch: {root}"))
+            {
+                self.spec.root = None;
+                changed = true;
+            }
+            if let Some(folder) = self.spec.subtree.clone()
+                && removable(ui, &format!("In {folder}"))
+            {
+                self.spec.subtree = None;
+                changed = true;
+            }
+            if let Some((kind, text)) = self.spec.pattern.clone() {
+                let shown = match kind {
+                    PatternKind::Glob => format!("glob: {text}"),
+                    PatternKind::Regex => format!("re: {text}"),
+                };
+                if removable(ui, &shown) {
+                    self.spec.pattern = None;
+                    changed = true;
+                }
+            }
+            if ui.button("Clear filter").clicked() {
+                self.spec = FilterSpec::default();
+                self.sync_range_fields();
+                changed = true;
+            }
+        });
+        if changed {
+            self.text = self.spec.to_text();
+        }
+        changed
+    }
+
     fn text_row(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -1683,6 +1758,8 @@ impl LogView {
             visible: &mut self.visible,
             frozen: self.reloading,
             action: &mut self.action,
+            key_menu: &mut self.key_menu,
+            focus_row: &mut self.focus_row,
             folds: &self.folds,
             toggle: &mut toggle,
             order: self.order,
@@ -1716,6 +1793,19 @@ impl LogView {
     /// Takes over the widths the user dragged to and reports them once they
     /// have been still for a moment (#347).
     fn note_widths(&mut self, ui: &egui::Ui, table_id: egui::Id, events: &mut Vec<ViewEvent>) {
+        // egui_table's column edges take the focus and have no name: give
+        // them one (#633).
+        for col in &self.columns {
+            if let Some(edge) = ui.read_response(table_id.with(col.id()).with("resize")) {
+                edge.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Splitter,
+                        true,
+                        format!("Resize the {} column", col.title()),
+                    )
+                });
+            }
+        }
         let now = Instant::now();
         // Only a drag of a column edge (or a double click that fits it) is
         // the user's doing; egui_table also moves widths with the window.
@@ -1823,6 +1913,15 @@ fn span_menu(ui: &mut egui::Ui, span: &mut Span, custom: &mut bool) -> bool {
 }
 
 /// The table's delegate: borrows what a frame needs from the view.
+/// A row menu opened from the keyboard: for which row, where (fixed when it
+/// is first drawn), and whether it still has to be opened.
+#[derive(Debug, Clone, Copy)]
+struct KeyMenu {
+    row: u64,
+    at: Option<egui::Pos2>,
+    fresh: bool,
+}
+
 struct Grid<'a> {
     timeline: &'a mut Timeline<GridRow>,
     worker: &'a Worker,
@@ -1837,6 +1936,10 @@ struct Grid<'a> {
     frozen: bool,
     /// Where a context menu leaves what the user asked for.
     action: &'a mut Option<RowAction>,
+    /// A row menu opened from the keyboard.
+    key_menu: &'a mut Option<KeyMenu>,
+    /// The cursor row is to take the keyboard focus.
+    focus_row: &'a mut bool,
     /// The groups folded in the held rows (none in the raw view).
     folds: &'a Folds,
     /// The head whose group the user opened or closed.
@@ -1848,6 +1951,113 @@ struct Grid<'a> {
     /// The grid is being scrolled to the newest row this frame: do not read
     /// the position before the scroll as the user leaving it.
     pinned: bool,
+}
+
+impl Grid<'_> {
+    /// What the row menu of `cell` needs: whether the keyboard opened it,
+    /// and how many rows are selected and held.
+    fn menu_facts(&self, cell: &CellInfo) -> MenuFacts {
+        let range = self.selection.range();
+        MenuFacts {
+            keyed: cell.col_nr == 0
+                && self
+                    .key_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.row == cell.row_nr),
+            many: range
+                .as_ref()
+                .map_or(1, |range| range.end() - range.start() + 1),
+            held: range.as_ref().map_or(1, |range| {
+                held_in(range, self.timeline.top(), self.timeline.len())
+            }),
+        }
+    }
+}
+
+/// What a row menu needs to know about the selection.
+struct MenuFacts {
+    /// The cell is in the first column of the cursor row.
+    keyed: bool,
+    /// Rows selected, and of them held in memory.
+    many: u64,
+    held: u64,
+}
+
+/// The row menu of a cell: on the right mouse button, or from the keyboard
+/// on the cursor row (#632), at the row since there is no pointer position
+/// to open it at.
+fn row_menu_popup(
+    response: &egui::Response,
+    row: &GridRow,
+    facts: &MenuFacts,
+    action: &mut Option<RowAction>,
+    key_menu: &mut Option<KeyMenu>,
+) {
+    let mut popup = egui::Popup::context_menu(response);
+    if facts.keyed
+        && let Some(menu) = key_menu.as_mut()
+    {
+        popup = popup.at_position(*menu.at.get_or_insert(response.rect.left_bottom()));
+        if std::mem::take(&mut menu.fresh) {
+            popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
+        }
+    }
+    let shown = popup.show(|ui| {
+        if let Some(chosen) = row_menu(ui, row, facts.many, facts.held) {
+            *action = Some(chosen);
+        }
+    });
+    if facts.keyed && shown.is_none() {
+        *key_menu = None;
+    }
+}
+
+/// The id of the grid's cursor node.
+fn cursor_id() -> egui::Id {
+    egui::Id::unique("peekbuddy-grid-cursor")
+}
+
+/// The grid's one Tab stop (#633): the cursor row, named by its time, kind
+/// and path and marked selected, so a screen reader says which row the
+/// arrow keys reached. The arrow keys stay with the grid while it has the
+/// focus.
+fn cursor_node(ui: &egui::Ui, rect: egui::Rect, row: &GridRow, take_focus: bool) {
+    let id = cursor_id();
+    let node = ui.interact(rect, id, egui::Sense::FOCUSABLE);
+    let label = format!("{}, {}, {}", row.time, row.kind, row.path);
+    node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Row, true, &label));
+    // egui would say "toggled"; a row is "selected".
+    ui.ctx()
+        .accesskit_node_builder(id, |builder| builder.set_selected(true));
+    if take_focus {
+        node.request_focus();
+    }
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..egui::EventFilter::default()
+            },
+        );
+    });
+    // egui takes the lock only from the second frame with the focus; until
+    // then an arrow key would move the focus to the next control. Two quick
+    // frames get there before the next key.
+    if take_focus || (node.has_focus() && !ui.memory(|memory| memory.had_focus_last_frame(id))) {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A set filter field with a button that removes it; true when clicked.
+fn removable(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.label(text);
+    let remove = ui.small_button("x");
+    remove.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {text}"))
+    });
+    remove.on_hover_text("Remove this filter").clicked()
 }
 
 fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {
@@ -1891,6 +2101,10 @@ impl TableDelegate for Grid<'_> {
                 .horizontal(|ui| {
                     let title = egui::Label::new(egui::RichText::new(col.title()).strong());
                     let title = ui.add(title.sense(egui::Sense::click()));
+                    // A focusable title is a control with a name (#633).
+                    title.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, col.title())
+                    });
                     let mut hit = title;
                     if !self.order.mark().is_empty() {
                         let mark = egui::Label::new(self.order.mark());
@@ -1925,6 +2139,9 @@ impl TableDelegate for Grid<'_> {
         if self.selection.contains(cell.row_nr) {
             ui.painter()
                 .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
+            // The default text colour is 2.2:1 on the dark selection (#637).
+            let text = crate::theme::selected_text(ui.visuals());
+            ui.visuals_mut().override_text_color = Some(text);
         }
         let Some(row) = self.timeline.row_at(cell.row_nr) else {
             if col == Col::Path || cell.col_nr == 0 {
@@ -1937,12 +2154,17 @@ impl TableDelegate for Grid<'_> {
         {
             ui.painter().rect_filled(rect, 0.0, tint);
         }
-        // Before the content, so a button in the cell is on top of it.
+        // Before the content, so a button in the cell is on top of it. A
+        // cell is no Tab stop of its own: the grid has one, the cursor row
+        // (#633).
         let response = ui.interact(
             rect,
             ui.scope_id().with(("row", cell.row_nr)),
-            egui::Sense::click(),
+            egui::Sense::CLICK,
         );
+        if cell.col_nr == 0 && self.selection.cursor() == Some(cell.row_nr) {
+            cursor_node(ui, rect, row, std::mem::take(self.focus_row));
+        }
         match col {
             Col::Time => {
                 ui.add(egui::Label::new(&row.time).truncate())
@@ -1997,18 +2219,8 @@ impl TableDelegate for Grid<'_> {
         if response.secondary_clicked() && !self.selection.contains(cell.row_nr) {
             self.selection.click(cell.row_nr, false);
         }
-        let range = self.selection.range();
-        let many = range
-            .as_ref()
-            .map_or(1, |range| range.end() - range.start() + 1);
-        response.context_menu(|ui| {
-            let held = range.as_ref().map_or(1, |range| {
-                held_in(range, self.timeline.top(), self.timeline.len())
-            });
-            if let Some(action) = row_menu(ui, row, many, held) {
-                *self.action = Some(action);
-            }
-        });
+        let facts = self.menu_facts(cell);
+        row_menu_popup(&response, row, &facts, self.action, self.key_menu);
     }
 
     fn default_row_height(&self) -> f32 {
