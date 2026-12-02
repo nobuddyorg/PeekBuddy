@@ -186,6 +186,11 @@ impl Store {
             })),
             before_attempt: None,
             on_health: Some(Arc::new(move |health| {
+                match health {
+                    Health::Failing => crate::tray_win::store_health(true),
+                    Health::Recovered => crate::tray_win::store_health(false),
+                    Health::WalBlocked | Health::WalReleased => {}
+                }
                 if let Some(producer) = for_health.get() {
                     let mut batch = producer.new_batch();
                     if batch

@@ -172,6 +172,19 @@ pub fn register_provider() -> Provider {
 #[cfg(windows)]
 pub use run::run;
 
+/// Whether an engine start opens the viewer by itself: a start with a tray
+/// on a data folder where nothing was set up yet (#620). `quiet` is a start
+/// that must open nothing: headless, or a measuring run.
+#[cfg(windows)]
+#[must_use]
+pub fn opens_viewer_at_start(
+    quiet: bool,
+    settings: &peekbuddy_core::settings::Settings,
+    state: &settings::State,
+) -> bool {
+    !quiet && settings.general.first_run && settings.watches.is_empty() && !state.is_problem()
+}
+
 /// What the message box of an engine that cannot start says (#623).
 #[must_use]
 pub fn start_failure_text(error: &std::io::Error) -> String {
@@ -890,6 +903,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
         (crashed, options): (bool, &Options),
         milestones: &MilestoneTable,
     ) -> std::io::Result<()> {
+        // The first look; the controller looks again on every change (#621).
         let health = if loaded.state.is_problem() || crashed {
             Health::Problem
         } else {
@@ -917,15 +931,29 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
                 watches,
                 problem: loaded.state.problem(),
             },
-        );
+        )
+        .with_notes(loaded.state.problem(), crashed);
+        crate::tray_win::bind_refresh(hidden.handle());
         // Not fatal when it fails: the engine keeps capturing and the icon is
         // added when the taskbar appears (`TaskbarCreated`).
         if controller.show() {
             mark(milestones, Milestone::TrayShown);
-            if loaded.settings.general.first_run && !loaded.state.is_problem() {
+            controller.reassess();
+            if !loaded.settings.general.tray_hint_shown && !loaded.state.is_problem() {
                 controller.first_run_balloon();
-                let _ = pause.mark_first_run_done();
+                let _ = pause.mark_tray_hint_shown();
             }
+        }
+        // A first start (from Explorer, a new user) opens the window with
+        // the welcome screens; the tray alone says nothing (#620).
+        // A measuring run (`--perf-probe`) opens nothing: the window would
+        // outlive the probe and hold its output open.
+        let quiet = options.headless || options.probe.is_some();
+        if crate::opens_viewer_at_start(quiet, &loaded.settings, &loaded.state) {
+            crate::instrument::spawn_viewer(
+                &std::env::current_exe()?,
+                &crate::instrument::viewer_args(options.data_dir.as_deref()),
+            );
         }
         *cell.borrow_mut() = Some(controller);
         let removal = Rc::clone(cell);

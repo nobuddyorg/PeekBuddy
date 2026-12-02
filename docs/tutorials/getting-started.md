@@ -13,8 +13,10 @@ about an unsigned program the first time (v1 ships unsigned, see
 no network connection.
 
 Two things start: the **engine**, which has no window and lives in the
-notification area, and the **viewer**, the window you are looking at. The
-engine keeps recording when the window is closed.
+notification area, and, on this first start, the **viewer**, the window you
+are looking at. Later starts (with Windows, say) start the engine only; open
+the window from its icon. The engine keeps recording when the window is
+closed.
 
 ## 2. The welcome screens
 

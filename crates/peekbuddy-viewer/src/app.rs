@@ -391,6 +391,8 @@ struct ViewerApp {
     settings: Settings,
     /// Set by the thread that waits for a second launch.
     show_requested: Arc<AtomicBool>,
+    /// A second launch asked for the Settings tab (#629).
+    settings_requested: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
     /// True while the probe counts idle frames.
     idle_window: Arc<AtomicBool>,
@@ -677,6 +679,24 @@ impl ViewerApp {
                     .join("\n");
                 self.settings_screen.on_result(false, &text, None);
             }
+        }
+    }
+
+    /// Starts on the tab of `--tab` (#629); the Settings tab gets its form
+    /// filled.
+    fn start_on(&mut self, tab: Option<Tab>) {
+        match tab {
+            Some(Tab::Settings) => self.go_to_settings(),
+            Some(tab) if self.onboarding.is_none() => self.tab = tab,
+            _ => {}
+        }
+    }
+
+    /// Switches to the Settings tab with its form filled (#629).
+    fn go_to_settings(&mut self) {
+        if self.onboarding.is_none() && self.tab != Tab::Settings {
+            self.tab = Tab::Settings;
+            self.open_settings();
         }
     }
 
@@ -1010,6 +1030,10 @@ impl eframe::App for ViewerApp {
         if let Some(theme) = self.theme_pending.take() {
             ctx.set_theme(theme::preference(theme));
         }
+        if self.settings_requested.swap(false, Ordering::AcqRel) {
+            self.go_to_settings();
+            self.show_requested.store(true, Ordering::Release);
+        }
         if self.show_requested.swap(false, Ordering::AcqRel) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1204,6 +1228,24 @@ fn spawn_probe(
     });
 }
 
+/// Listens for second launches: one that asks for the window, and one that
+/// asks for its Settings tab (#629). Returns their flags.
+fn listen_for_launches(
+    ctx: &egui::Context,
+    show_signal: Signal,
+    show_event: &str,
+) -> std::io::Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
+    let show = Arc::new(AtomicBool::new(false));
+    spawn_show_listener(ctx.clone(), show_signal, Arc::clone(&show))?;
+    let settings = Arc::new(AtomicBool::new(false));
+    spawn_show_listener(
+        ctx.clone(),
+        Signal::open(&crate::settings_event(show_event))?,
+        Arc::clone(&settings),
+    )?;
+    Ok((show, settings))
+}
+
 /// Waits for a second launch of the viewer and asks the window to come to
 /// the front. Blocks in the kernel: an idle viewer has no wakeups from it.
 fn spawn_show_listener(
@@ -1329,12 +1371,8 @@ fn creator(
             idle_seconds: 0,
             ..ProbeReport::default()
         }));
-        let show_requested = Arc::new(AtomicBool::new(false));
-        spawn_show_listener(
-            cc.egui_ctx.clone(),
-            show_signal,
-            Arc::clone(&show_requested),
-        )?;
+        let (show_requested, settings_requested) =
+            listen_for_launches(&cc.egui_ctx, show_signal, &options.show_event)?;
         close_with_own_volumes(cc.egui_ctx.clone(), &options.data_dir);
         if let Some(probe) = &options.probe {
             spawn_probe(
@@ -1378,7 +1416,7 @@ fn creator(
             waker,
             format!("peekbuddy {}", env!("CARGO_PKG_VERSION")),
         )?;
-        Ok(Box::new(ViewerApp {
+        let mut app = ViewerApp {
             options,
             shell: Shell {
                 settings_problem,
@@ -1404,6 +1442,7 @@ fn creator(
             waker: Arc::clone(&app_waker),
             settings,
             show_requested,
+            settings_requested,
             frames,
             idle_window,
             scroll_window,
@@ -1415,7 +1454,9 @@ fn creator(
             title_dark: None,
             first_frame_done: false,
             report,
-        }))
+        };
+        app.start_on(app.options.tab);
+        Ok(Box::new(app))
     })
 }
 
@@ -1506,6 +1547,7 @@ mod tests {
             exe: std::path::PathBuf::from(r"C:\x\peekbuddy.exe"),
             engine_args: Vec::new(),
             show_event: String::from("show"),
+            tab: None,
             title: String::from("PeekBuddy"),
             table: Arc::new(MilestoneTable::new()),
             probe,

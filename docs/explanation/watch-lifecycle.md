@@ -82,6 +82,16 @@ failed query without a query, repeated mounts. A signal that means nothing in
 the current state is ignored without a row. While the user has a watch paused,
 no volume event un-pauses it.
 
+## The tray follows
+
+Every transition posts a refresh to the engine's window (no timer), and the
+tray looks at all watches, the store and the settings again (#621): a lost
+watch, one on a drive being removed or locked, a store that cannot write, a
+settings file the engine cannot use and nothing watched are a problem (red
+icon, the reason in the tooltip and as the first menu line, one balloon when
+it starts); an overflow or a reconcile is a gap; every watch paused is paused.
+A crash of the previous run is shown until the menu was opened once.
+
 ## Not done yet
 
 A `WatchState` message to a connected viewer, and the detach and

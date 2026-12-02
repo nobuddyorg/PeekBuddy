@@ -80,6 +80,80 @@ pub enum IconId {
     Problem,
 }
 
+/// One watch as the tray's health sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchHealth {
+    /// The menu label of the watch.
+    pub label: String,
+    /// Its lifecycle state.
+    pub state: peekbuddy_core::event::WatchState,
+    /// Whether the running capture holds it.
+    pub armed: bool,
+}
+
+/// The health of the engine and, when it needs a look, why (#621):
+/// a settings file the engine cannot use, a store that cannot write, a lost
+/// or locked watch, or nothing watched is a problem; an overflow or a
+/// reconcile is a gap; every watch paused by the user is paused.
+#[must_use]
+pub fn assess(
+    watches: &[WatchHealth],
+    store_failing: bool,
+    settings_problem: Option<&str>,
+) -> (Health, Option<String>) {
+    use peekbuddy_core::event::WatchState;
+
+    if let Some(problem) = settings_problem {
+        return (Health::Problem, Some(problem.to_owned()));
+    }
+    if store_failing {
+        return (
+            Health::Problem,
+            Some(String::from(
+                "The log cannot be written (the disk is full or read-only)",
+            )),
+        );
+    }
+    for watch in watches.iter().filter(|watch| watch.armed) {
+        let why = match watch.state {
+            WatchState::Lost => "is lost",
+            WatchState::SuspendedQueryRemove => "is on a drive that is being removed",
+            WatchState::SuspendedLocked => "is on a locked drive",
+            _ => continue,
+        };
+        return (
+            Health::Problem,
+            Some(format!("Watch {} {why}", watch.label)),
+        );
+    }
+    if watches.is_empty() {
+        return (
+            Health::Problem,
+            Some(String::from(
+                "Nothing is watched: open PeekBuddy to add a folder",
+            )),
+        );
+    }
+    if watches.iter().any(|watch| {
+        watch.armed
+            && matches!(
+                watch.state,
+                WatchState::Overflowed | WatchState::Reconciling
+            )
+    }) {
+        return (Health::Gap, None);
+    }
+    let armed: Vec<&WatchHealth> = watches.iter().filter(|watch| watch.armed).collect();
+    if !armed.is_empty()
+        && armed
+            .iter()
+            .all(|watch| watch.state == WatchState::SuspendedByUser)
+    {
+        return (Health::Paused, None);
+    }
+    (Health::Live, None)
+}
+
 /// The icon for `state`. A gap shows the problem icon: it needs a look.
 #[must_use]
 pub fn icon_id(state: &TrayState) -> IconId {
@@ -167,6 +241,9 @@ pub enum Command {
     MarkNow,
     /// Shut the engine down.
     Quit,
+    /// Look at the engine's health again: posted by the threads that see a
+    /// watch, a pause or the store change (#621). Not on the menu.
+    Refresh,
 }
 
 const ID_OPEN: u32 = 1;
@@ -176,6 +253,7 @@ const ID_DATA: u32 = 4;
 const ID_SETTINGS: u32 = 5;
 const ID_QUIT: u32 = 6;
 const ID_MARK: u32 = 7;
+const ID_REFRESH: u32 = 8;
 const ID_WATCH_BASE: u32 = 100;
 const ID_WATCH_END: u32 = ID_WATCH_BASE + 100;
 /// Most watches the submenu lists.
@@ -193,6 +271,7 @@ impl Command {
             Self::OpenSettings => ID_SETTINGS,
             Self::Quit => ID_QUIT,
             Self::MarkNow => ID_MARK,
+            Self::Refresh => ID_REFRESH,
             Self::ToggleWatch(index) => {
                 ID_WATCH_BASE + u32::try_from(index.min(MAX_MENU_WATCHES)).unwrap_or(0)
             }
@@ -210,6 +289,7 @@ impl Command {
             ID_SETTINGS => Some(Self::OpenSettings),
             ID_QUIT => Some(Self::Quit),
             ID_MARK => Some(Self::MarkNow),
+            ID_REFRESH => Some(Self::Refresh),
             other if (ID_WATCH_BASE..ID_WATCH_END).contains(&other) => {
                 Some(Self::ToggleWatch((other - ID_WATCH_BASE) as usize))
             }
@@ -284,12 +364,16 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
         })
         .collect();
     let mut items = vec![open];
-    // #618: what is wrong, first; it opens the folder with settings.toml.
-    if state.problem.is_some() {
-        items.push(item(
-            Command::OpenDataFolder,
-            "settings.toml has a problem: open the data folder",
-        ));
+    // What is wrong, first (#618, #621): a settings problem and a crash
+    // point to the data folder, the rest to the viewer.
+    if let Some(problem) = &state.problem {
+        let command = if problem.starts_with("settings.toml") || problem.starts_with("The last run")
+        {
+            Command::OpenDataFolder
+        } else {
+            Command::OpenViewer
+        };
+        items.push(item(command, &truncate_units(problem, 60)));
     }
     items.extend([
         MenuItem::Separator,
@@ -314,6 +398,9 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
 pub trait Actions {
     /// Open the viewer, or focus the running one.
     fn open_viewer(&mut self);
+    /// Open the viewer on its Settings tab, or switch the open one to it
+    /// (#629).
+    fn open_settings(&mut self);
     /// Show the data folder in Explorer.
     fn open_data_folder(&mut self);
     /// Shut the engine down.
@@ -336,7 +423,12 @@ pub trait Actions {
 /// tray click and a posted `WM_COMMAND` all come through here.
 pub fn dispatch(state: &mut TrayState, command: Command, actions: &mut dyn Actions) -> bool {
     match command {
-        Command::OpenViewer | Command::OpenSettings => {
+        Command::Refresh => true,
+        Command::OpenSettings => {
+            actions.open_settings();
+            false
+        }
+        Command::OpenViewer => {
             actions.open_viewer();
             false
         }
@@ -691,6 +783,9 @@ mod tests {
         fn open_viewer(&mut self) {
             self.calls.push(String::from("viewer"));
         }
+        fn open_settings(&mut self) {
+            self.calls.push(String::from("settings"));
+        }
         fn open_data_folder(&mut self) {
             self.calls.push(String::from("folder"));
         }
@@ -723,7 +818,7 @@ mod tests {
         }
         assert_eq!(
             actions.calls,
-            ["viewer", "viewer", "folder", "mark", "quit"]
+            ["viewer", "settings", "folder", "mark", "quit"]
         );
     }
 
@@ -793,13 +888,80 @@ mod tests {
         assert!(matches!(
             items.get(1),
             Some(MenuItem::Item { id, label, .. })
-                if *id == Command::OpenDataFolder.id() && label.contains("settings.toml has a problem")
+                if *id == Command::OpenDataFolder.id() && label.starts_with("settings.toml 3:1")
         ));
         // Without a problem the line is not there.
         let fine = state(Health::Live, &[]);
         assert!(!menu(&fine).iter().any(|item| matches!(
             item,
-            MenuItem::Item { label, .. } if label.contains("has a problem")
+            MenuItem::Item { label, .. } if label.contains("settings.toml")
         )));
+    }
+
+    /// #621: health follows the watches, the store and the settings.
+    #[test]
+    fn health_follows_the_watches_the_store_and_the_settings() {
+        use peekbuddy_core::event::WatchState;
+
+        use super::{WatchHealth, assess};
+
+        let watch = |state: WatchState| WatchHealth {
+            label: String::from(r"D:\x"),
+            state,
+            armed: true,
+        };
+        assert_eq!(
+            assess(&[watch(WatchState::Live)], false, None),
+            (Health::Live, None)
+        );
+        assert_eq!(
+            assess(&[watch(WatchState::SuspendedByUser)], false, None),
+            (Health::Paused, None)
+        );
+        assert_eq!(
+            assess(
+                &[watch(WatchState::Live), watch(WatchState::Overflowed)],
+                false,
+                None
+            ),
+            (Health::Gap, None)
+        );
+        let (health, why) = assess(&[watch(WatchState::Lost)], false, None);
+        assert_eq!(health, Health::Problem);
+        assert_eq!(why.as_deref(), Some(r"Watch D:\x is lost"));
+        assert_eq!(
+            assess(&[watch(WatchState::Live)], true, None).0,
+            Health::Problem
+        );
+        assert_eq!(assess(&[], false, None).0, Health::Problem);
+        assert_eq!(
+            assess(
+                &[watch(WatchState::Live)],
+                false,
+                Some("settings.toml 1:1: bad")
+            )
+            .1,
+            Some(String::from("settings.toml 1:1: bad"))
+        );
+        // A watch the capture does not hold yet does not count as lost.
+        let waiting = WatchHealth {
+            armed: false,
+            ..watch(WatchState::Lost)
+        };
+        assert_eq!(
+            assess(&[waiting, watch(WatchState::Live)], false, None),
+            (Health::Live, None)
+        );
+        // A problem other than the settings opens the viewer.
+        let mut lost = state(Health::Problem, &[]);
+        lost.problem = Some(String::from(r"Watch D:\x is lost"));
+        assert!(matches!(
+            menu(&lost).get(1),
+            Some(MenuItem::Item { id, .. }) if *id == Command::OpenViewer.id()
+        ));
+        assert_eq!(
+            Command::from_id(Command::Refresh.id()),
+            Some(Command::Refresh)
+        );
     }
 }
