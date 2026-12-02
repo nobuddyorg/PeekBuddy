@@ -166,6 +166,19 @@ pub fn kind_set(names: &[String]) -> Result<KindSet, String> {
     let mut kinds = Vec::with_capacity(names.len());
     for name in names {
         match Kind::from_name(name) {
+            // Rules see the live stream; the rows a reconcile walk finds do
+            // not go through them (#626).
+            Some(
+                Kind::ReconciledCreated
+                | Kind::ReconciledModified
+                | Kind::ReconciledDeleted
+                | Kind::ReconciledRenamed,
+            ) => {
+                return Err(format!(
+                    "`{name}` comes from a reconcile walk, which rules do not see; rules match \
+                     live changes (`created`, `modified`, `deleted`, `renamed_to`, ...)"
+                ));
+            }
             Some(kind) if is_path_kind(kind) => kinds.push(kind),
             _ => return Err(format!("`{name}` is not a kind of file change")),
         }

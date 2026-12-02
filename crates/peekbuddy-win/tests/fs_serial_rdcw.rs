@@ -150,6 +150,7 @@ fn spec(path: &Path, recursive: bool, buffer_bytes: usize) -> RootSpec {
         buffer_bytes,
         exclude: Vec::new(),
         reject: Vec::new(),
+        dir_names_only: false,
     }
 }
 
@@ -487,4 +488,26 @@ fn a_paused_watch_stores_nothing_and_counts_every_event() {
         probe.names(Kind::Created).iter().any(|n| n == "live.txt")
     });
     let _ = watcher.stop();
+}
+
+/// #674: a watch of directory names only (what a parent watch uses) does
+/// not report the file churn of its folder, and still sees a folder come
+/// and go.
+#[test]
+fn a_watch_of_directory_names_ignores_file_changes() {
+    let tmp = Scratch::new("dirnames");
+    let root = &tmp.0;
+    let mut s = spec(root, false, 64 * 1024);
+    s.dir_names_only = true;
+    let (watcher, probe, _life, _info) = start(1000, s);
+    for index in 0..20 {
+        std::fs::write(root.join(format!("noise{index}.txt")), b"x").unwrap();
+    }
+    std::fs::create_dir(root.join("folder")).unwrap();
+    wait_for("the folder", || {
+        probe.names(Kind::Created).iter().any(|n| n == "folder")
+    });
+    let _ = watcher.stop();
+    let all: Vec<String> = probe.kinds().into_iter().map(|(_, n)| n).collect();
+    assert!(all.iter().all(|n| !n.starts_with("noise")), "{all:?}");
 }

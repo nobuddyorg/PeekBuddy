@@ -576,6 +576,7 @@ fn a_file_changed_through_its_short_name_has_a_name_the_resolver_knows() {
             buffer_bytes: 64 * 1024,
             exclude: Vec::new(),
             reject: Vec::new(),
+            dir_names_only: false,
         })
         .unwrap();
     std::thread::sleep(Duration::from_millis(300));

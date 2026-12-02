@@ -14,7 +14,7 @@ use peekbuddy_core::query::{
     CancelFlag, Direction, Filter, PAGE_SIZE, Page, PageRequest, TimeRange,
 };
 use peekbuddy_store::batch::Batch;
-use peekbuddy_store::read::{HiddenCount, Reader, explain, explain_selective};
+use peekbuddy_store::read::{HiddenCount, Reader, explain, explain_segment_ids, explain_selective};
 use peekbuddy_store::retention::{Caps, NoViewer};
 use peekbuddy_store::segment::{DayFn, DayKey, Rotation};
 use peekbuddy_store::writer::{RootInfo, SegmentsConfig, VolInfo, Writer};
@@ -1392,6 +1392,27 @@ fn a_page_that_holds_exactly_what_is_left_has_nothing_more() {
     assert_eq!((some.rows.len(), some.more), (9, true));
     let more = page(11);
     assert_eq!((more.rows.len(), more.more), (10, false));
+}
+
+/// #654: the bounds of a segment are two searches of the primary key; the
+/// one-statement `min(id), max(id)` scanned a whole index.
+#[test]
+fn the_segment_bounds_need_no_scan() {
+    let dir = Dir::new("bounds-plan");
+    build(&dir, 1, 24);
+    let newest = segment_files(dir.path()).into_iter().max().unwrap();
+    let conn =
+        Connection::open_with_flags(dir.path().join(newest), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let plan = explain_segment_ids(&conn).unwrap();
+    // The outer SELECT of two scalar subqueries is a constant row; the
+    // event table is only searched.
+    assert!(
+        plan.iter()
+            .all(|step| step == "SCAN CONSTANT ROW" || !step.starts_with("SCAN")),
+        "{plan:?}"
+    );
+    insta::assert_snapshot!(plan.join("\n"));
 }
 
 /// #670: a time range alone walks the segment in windows with the scan

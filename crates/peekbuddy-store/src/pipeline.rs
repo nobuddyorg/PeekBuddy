@@ -7,9 +7,11 @@
 //! spill file; from then on everything goes there until the writer has caught
 //! up and replayed it, which keeps the id order. If even the spill cannot be
 //! written (disk full) the batch is dropped and counted in
-//! [`Stats::lost_batches`]; the engine reads the counter after every commit
-//! and records a gap and asks for a reconcile, so a loss is always detected
-//! (F2). Nothing here runs a timer: the writer waits with a
+//! [`Stats::lost_batches`]; the engine's capture sink reads the counter at
+//! the end of every completion and, once the writer commits again
+//! ([`Producer::is_failing`]), raises a `RingFull` gap on every watch, whose
+//! reconcile finds what the batches held, so a loss is always detected (F2,
+//! #622). Nothing here runs a timer: the writer waits with a
 //! timeout only while events are pending, otherwise for ever.
 
 use std::collections::VecDeque;
@@ -352,6 +354,12 @@ impl Producer {
     #[must_use]
     pub fn lost_batches(&self) -> u64 {
         self.shared.lost.load(Ordering::Relaxed)
+    }
+
+    /// Whether the writer cannot commit right now ([`Stats::failing`]).
+    #[must_use]
+    pub fn is_failing(&self) -> bool {
+        self.shared.failing.load(Ordering::Relaxed)
     }
 
     /// Queues a capture cursor to be written with the next commit.

@@ -21,6 +21,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// the keyboard on the tray icon with version-4 callbacks.
 const NIN_SELECT: u32 = 0x400;
 const NIN_KEYSELECT: u32 = 0x401;
+/// A click on the icon's balloon (`NIN_BALLOONUSERCLICK`): opens the viewer
+/// like a click on the icon (#626).
+const NIN_BALLOONUSERCLICK: u32 = 0x405;
 
 /// The registered `TaskbarCreated` message; 0 until the first window exists.
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -248,7 +251,9 @@ unsafe extern "system" fn window_proc(
     match message {
         crate::tray::CALLBACK_MESSAGE => {
             match u32::try_from(lparam & 0xFFFF).unwrap_or(0) {
-                NIN_SELECT | NIN_KEYSELECT => call(WindowEvent::TraySelect),
+                NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => {
+                    call(WindowEvent::TraySelect);
+                }
                 WM_CONTEXTMENU => call(WindowEvent::TrayMenu),
                 _ => {}
             }
