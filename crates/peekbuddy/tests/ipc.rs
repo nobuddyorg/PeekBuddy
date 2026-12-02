@@ -319,3 +319,138 @@ fn watches_are_added_listed_refused_and_removed_through_the_pipe() {
     window.post_close().unwrap();
     assert!(engine.0.wait().unwrap().success());
 }
+
+/// The kinds and names of every row of the log in `data`, oldest first.
+fn rows_of(data: &Path) -> Vec<(peekbuddy_core::event::Kind, String)> {
+    use peekbuddy_core::query::{CancelFlag, Direction, Filter, PageRequest};
+
+    let reader = peekbuddy_store::read::Reader::new(&data.join("segments"));
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = reader
+            .page(
+                &PageRequest {
+                    generation: 1,
+                    filter: Filter::default(),
+                    cursor,
+                    direction: Direction::Newer,
+                    limit: 500,
+                },
+                &CancelFlag::new(),
+            )
+            .unwrap();
+        let mut batch: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| (row.kind, String::from_utf16_lossy(&row.name)))
+            .collect();
+        batch.reverse();
+        cursor = page.rows.first().map(|row| row.id).or(page.resume);
+        rows.extend(batch);
+        if !page.more {
+            return rows;
+        }
+    }
+}
+
+/// #649: `--mark` writes a marker row through the pipe, `--quit` ends the
+/// engine cleanly (exit code 0), and `--export` writes the same bytes as the
+/// viewer's export of the same filter.
+#[test]
+fn mark_quit_and_export_work_from_the_command_line() {
+    use peekbuddy_core::event::Kind;
+
+    let dir = TestDir::new("ipc-cli-verbs").unwrap();
+    let data = dir.path().join("data");
+    let (mut engine, _window) = start(&data);
+    let marked = Command::new(EXE)
+        .args(["--mark", "before install", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(marked.status.success(), "{marked:?}");
+    assert!(
+        String::from_utf8_lossy(&marked.stdout).contains("before install"),
+        "{marked:?}"
+    );
+    let refused = Command::new(EXE)
+        .args(["--pause", "no-such-watch", "--data-dir"])
+        .arg(&data)
+        .status()
+        .unwrap();
+    assert_eq!(refused.code(), Some(2), "a refused command exits with 2");
+    let quit = Command::new(EXE)
+        .args(["--quit", "--data-dir"])
+        .arg(&data)
+        .status()
+        .unwrap();
+    assert!(quit.success(), "{quit:?}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = engine.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the engine did not quit");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success(), "{status:?}");
+    let rows = rows_of(&data);
+    assert!(
+        rows.iter()
+            .any(|(kind, name)| *kind == Kind::Marker && name == "before install"),
+        "{rows:?}"
+    );
+    // A clean end: the engine wrote no crash marker, so nothing reports an
+    // abnormal exit (the engine writes no stop row of its own).
+    assert!(
+        !rows
+            .iter()
+            .any(|(kind, _)| *kind == Kind::EngineAbnormalExit),
+        "{rows:?}"
+    );
+    // No engine runs now: --mark says so with exit code 4.
+    let gone = Command::new(EXE)
+        .args(["--mark", "--data-dir"])
+        .arg(&data)
+        .status()
+        .unwrap();
+    assert_eq!(gone.code(), Some(4));
+
+    // The export needs no engine, and writes what the viewer would.
+    let out = dir.path().join("cli.csv");
+    let exported = Command::new(EXE)
+        .args(["--export", "csv", "--out"])
+        .arg(&out)
+        .arg("--data-dir")
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(exported.status.success(), "{exported:?}");
+    let viewer = dir.path().join("viewer.csv");
+    // FILETIME now; the default filter has no time span, so any instant does.
+    let now = 134_000_000_000_000_000;
+    let offset = peekbuddy_win::localtime::utc_offset_seconds;
+    let job = peekbuddy_store::export::Job {
+        filter: peekbuddy_viewer::filterspec::FilterSpec::default()
+            .to_filter(now, offset(now))
+            .unwrap(),
+        format: peekbuddy_core::export::Format::Csv,
+        options: peekbuddy_viewer::exporter::default_options(),
+    };
+    peekbuddy_store::export::export_file(
+        &peekbuddy_store::read::Reader::new(&data.join("segments")),
+        &job,
+        &viewer,
+        &offset,
+        &peekbuddy_core::query::CancelFlag::new(),
+        &peekbuddy_store::export::Progress::default(),
+    )
+    .unwrap();
+    let (cli, gui) = (
+        std::fs::read(&out).unwrap(),
+        std::fs::read(&viewer).unwrap(),
+    );
+    assert!(cli.len() > 30, "{} bytes", cli.len());
+    assert_eq!(cli, gui, "the CLI export differs from the viewer's");
+}

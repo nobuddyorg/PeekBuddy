@@ -23,6 +23,23 @@ a failed write deletes the partial file. When it is done the bar offers **Show
 in Explorer**. The export runs on a thread of its own and streams: a million
 rows never sit in memory, and the window stays responsive.
 
+## From the command line
+
+`peekbuddy.exe --export csv --out C:\temp\log.csv` writes the same file the
+viewer's export would, without a window and without the engine running.
+`--filter` takes the viewer's filter text, so a filter copied from the
+viewer (**Copy filter**) exports the same rows:
+
+```powershell
+peekbuddy.exe --mark "before install"
+# ... install something ...
+peekbuddy.exe --export jsonl --out C:\temp\install.jsonl --filter 'kind:created,modified'
+```
+
+`--bom` and `--excel-safe` set the CSV options below. The command prints how
+many rows it wrote; see the [command line](../reference/cli.md) for the exit
+codes.
+
 ## Formats
 
 - **CSV** follows RFC 4180: CRLF line ends, fields in quotes when they hold a
