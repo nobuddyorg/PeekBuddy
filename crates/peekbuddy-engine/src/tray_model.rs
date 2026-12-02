@@ -47,6 +47,8 @@ pub struct TrayState {
     /// What is wrong, in a few words, when something the user must fix is
     /// (a settings file the engine cannot use, #618).
     pub problem: Option<String>,
+    /// The local time a timed pause ends, as `14:30` (#648).
+    pub paused_until: Option<String>,
 }
 
 impl Default for TrayState {
@@ -56,6 +58,7 @@ impl Default for TrayState {
             rate: 0.0,
             watches: Vec::new(),
             problem: None,
+            paused_until: None,
         }
     }
 }
@@ -210,6 +213,8 @@ pub fn truncate_units(text: &str, max_units: usize) -> String {
 pub fn tooltip(state: &TrayState) -> String {
     let text = if let Some(problem) = &state.problem {
         format!("PeekBuddy - Problem - {problem}")
+    } else if let (Health::Paused, Some(until)) = (state.health, &state.paused_until) {
+        format!("PeekBuddy - Paused until {until}")
     } else if state.rate >= 0.5 && state.health == Health::Live {
         format!(
             "PeekBuddy - {} - {}",
@@ -227,8 +232,12 @@ pub fn tooltip(state: &TrayState) -> String {
 pub enum Command {
     /// Open or focus the viewer (default item, left click).
     OpenViewer,
-    /// Pause every watch.
+    /// Pause every watch until the user resumes.
     PauseAll,
+    /// Pause every watch for 15 minutes (#648).
+    PauseQuarterHour,
+    /// Pause every watch for an hour (#648).
+    PauseHour,
     /// Resume every watch.
     ResumeAll,
     /// Toggle one watch by its index in the settings.
@@ -254,6 +263,27 @@ const ID_SETTINGS: u32 = 5;
 const ID_QUIT: u32 = 6;
 const ID_MARK: u32 = 7;
 const ID_REFRESH: u32 = 8;
+const ID_PAUSE_QUARTER: u32 = 9;
+const ID_PAUSE_HOUR: u32 = 10;
+
+/// The length of a timed pause in words: `15 minutes`, `1 hour`.
+#[must_use]
+pub fn span(seconds: u32) -> String {
+    let plural = |count: u32, unit: &str| {
+        if count == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{count} {unit}s")
+        }
+    };
+    if seconds.is_multiple_of(3_600) {
+        plural(seconds / 3_600, "hour")
+    } else if seconds.is_multiple_of(60) {
+        plural(seconds / 60, "minute")
+    } else {
+        plural(seconds, "second")
+    }
+}
 const ID_WATCH_BASE: u32 = 100;
 const ID_WATCH_END: u32 = ID_WATCH_BASE + 100;
 /// Most watches the submenu lists.
@@ -266,6 +296,8 @@ impl Command {
         match self {
             Self::OpenViewer => ID_OPEN,
             Self::PauseAll => ID_PAUSE_ALL,
+            Self::PauseQuarterHour => ID_PAUSE_QUARTER,
+            Self::PauseHour => ID_PAUSE_HOUR,
             Self::ResumeAll => ID_RESUME_ALL,
             Self::OpenDataFolder => ID_DATA,
             Self::OpenSettings => ID_SETTINGS,
@@ -284,6 +316,8 @@ impl Command {
         match id {
             ID_OPEN => Some(Self::OpenViewer),
             ID_PAUSE_ALL => Some(Self::PauseAll),
+            ID_PAUSE_QUARTER => Some(Self::PauseQuarterHour),
+            ID_PAUSE_HOUR => Some(Self::PauseHour),
             ID_RESUME_ALL => Some(Self::ResumeAll),
             ID_DATA => Some(Self::OpenDataFolder),
             ID_SETTINGS => Some(Self::OpenSettings),
@@ -345,10 +379,20 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
     if let MenuItem::Item { default, .. } = &mut open {
         *default = true;
     }
+    // A pause for a while resumes by itself: nobody loses hours of history
+    // to a pause they forgot (#648).
     let pause = if state.all_paused() {
         item(Command::ResumeAll, "Resume all")
     } else {
-        item(Command::PauseAll, "Pause all")
+        MenuItem::Submenu {
+            label: String::from("Pause all"),
+            items: vec![
+                item(Command::PauseQuarterHour, "For 15 minutes"),
+                item(Command::PauseHour, "For 1 hour"),
+                item(Command::PauseAll, "Until I resume"),
+            ],
+            enabled: true,
+        }
     };
     let watches: Vec<MenuItem> = state
         .watches
@@ -411,6 +455,11 @@ pub trait Actions {
     fn watch_paused(&mut self, index: usize, paused: bool);
     /// Every watch was paused or resumed at once (not persisted).
     fn all_paused(&mut self, paused: bool);
+    /// Every watch was paused for `seconds`, then to resume by itself.
+    fn all_paused_for(&mut self, seconds: u32) {
+        let _ = seconds;
+        self.all_paused(true);
+    }
     /// Whether watch `index` is paused on its own switch, when the effects
     /// know (a global resume leaves such a watch paused).
     fn own_paused(&self, _index: usize) -> Option<bool> {
@@ -444,9 +493,13 @@ pub fn dispatch(state: &mut TrayState, command: Command, actions: &mut dyn Actio
             actions.mark_now();
             false
         }
-        Command::PauseAll | Command::ResumeAll => {
-            let paused = command == Command::PauseAll;
-            actions.all_paused(paused);
+        Command::PauseAll | Command::ResumeAll | Command::PauseQuarterHour | Command::PauseHour => {
+            let paused = command != Command::ResumeAll;
+            match command {
+                Command::PauseQuarterHour => actions.all_paused_for(15 * 60),
+                Command::PauseHour => actions.all_paused_for(60 * 60),
+                _ => actions.all_paused(paused),
+            }
             for (index, watch) in state.watches.iter_mut().enumerate() {
                 watch.paused = paused || actions.own_paused(index).unwrap_or(false);
             }
@@ -577,6 +630,7 @@ mod tests {
                     paused: *paused,
                 })
                 .collect(),
+            paused_until: None,
         }
     }
 
@@ -632,6 +686,7 @@ mod tests {
             rate: 1.0e12,
             watches: Vec::new(),
             problem: None,
+            paused_until: None,
         };
         assert!(tooltip(&long).encode_utf16().count() < TIP_UNITS);
         assert_eq!(truncate_units("", 0), "");
@@ -664,7 +719,7 @@ mod tests {
             [
                 "Open PeekBuddy",
                 "-",
-                "Pause all",
+                "Pause all >",
                 "Watches >",
                 "Mark now",
                 "-",
@@ -694,7 +749,7 @@ mod tests {
         let paused = state(Health::Live, &[("A", true), ("B", true)]);
         assert_eq!(labels(&menu(&paused))[2], "Resume all");
         let mixed = state(Health::Live, &[("A", true), ("B", false)]);
-        assert_eq!(labels(&menu(&mixed))[2], "Pause all");
+        assert_eq!(labels(&menu(&mixed))[2], "Pause all >");
         let none = state(Health::Live, &[]);
         let items = menu(&none);
         assert!(matches!(
@@ -737,7 +792,7 @@ mod tests {
         let big = state(Health::Live, &[("w", false); 3]);
         let mut found = Vec::new();
         ids(&menu(&big), &mut found);
-        assert_eq!(found.len(), 9);
+        assert_eq!(found.len(), 11);
         assert!(found.iter().all(|id| Command::from_id(*id).is_some()));
     }
 
@@ -800,6 +855,57 @@ mod tests {
         }
         fn all_paused(&mut self, paused: bool) {
             self.calls.push(format!("all paused={paused}"));
+        }
+        fn all_paused_for(&mut self, seconds: u32) {
+            self.calls.push(format!("all paused for {seconds} s"));
+        }
+    }
+
+    /// #648: "Pause all" offers a while, which resumes by itself, and the
+    /// tooltip says until when.
+    #[test]
+    fn pause_all_offers_a_while_and_the_tooltip_says_until_when() {
+        let items = menu(&state(Health::Live, &[("A", false)]));
+        let MenuItem::Submenu { items: pause, .. } = &items[2] else {
+            panic!("no pause submenu: {:?}", labels(&items));
+        };
+        assert_eq!(
+            labels(pause),
+            ["For 15 minutes", "For 1 hour", "Until I resume"]
+        );
+        let mut paused = state(Health::Live, &[("A", false)]);
+        let mut actions = Recorder::default();
+        assert!(super::dispatch(
+            &mut paused,
+            Command::PauseQuarterHour,
+            &mut actions
+        ));
+        assert!(super::dispatch(
+            &mut paused,
+            Command::PauseHour,
+            &mut actions
+        ));
+        assert_eq!(
+            actions.calls,
+            ["all paused for 900 s", "all paused for 3600 s"]
+        );
+        assert_eq!(paused.health, Health::Paused);
+        assert!(paused.watches.iter().all(|watch| watch.paused));
+        paused.paused_until = Some(String::from("14:30"));
+        assert_eq!(tooltip(&paused), "PeekBuddy - Paused until 14:30");
+        paused.paused_until = None;
+        assert_eq!(tooltip(&paused), "PeekBuddy - Paused");
+        for (seconds, words) in [
+            (900, "15 minutes"),
+            (3_600, "1 hour"),
+            (7_200, "2 hours"),
+            (60, "1 minute"),
+            (90, "90 seconds"),
+        ] {
+            assert_eq!(super::span(seconds), words);
+        }
+        for command in [Command::PauseQuarterHour, Command::PauseHour] {
+            assert_eq!(Command::from_id(command.id()), Some(command));
         }
     }
 

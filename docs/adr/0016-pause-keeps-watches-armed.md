@@ -56,6 +56,13 @@ How it works (`peekbuddy_core::pause`, `peekbuddy-engine::pause_ctl`):
   logged as a row at the next start. A global pause is not persisted: a
   restart resumes. A settings file from a newer build is never written; the
   pause then lasts until the engine restarts.
+- A global pause can be for a while (#648): "Pause all" in the tray offers
+  15 minutes, 1 hour, or until resumed, and the pipe has `PauseAllFor`. The
+  engine arms its one-shot window timer for the end and resumes like the
+  user would, with the same `Live` rows and missed counts; the tooltip says
+  "Paused until 14:30". The timer exists only while such a pause runs, so an
+  engine with nothing paused still has no idle timer (F6, ADR 0006). Like
+  any global pause it ends with the engine.
 - An event that races with the resume instant is counted once and shows up
   in the next row of that watch; it is never lost or counted twice.
 

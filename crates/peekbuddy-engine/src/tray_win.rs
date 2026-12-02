@@ -82,6 +82,10 @@ impl Actions for RealActions {
         }
     }
 
+    fn all_paused_for(&mut self, seconds: u32) {
+        self.pause.pause_all_for(seconds);
+    }
+
     fn own_paused(&self, index: usize) -> Option<bool> {
         let position = *self.positions.get(index)?;
         Some(
@@ -246,6 +250,7 @@ impl TrayController {
         }
         let starts = health == Health::Problem && self.state.health != Health::Problem;
         self.state.health = health;
+        self.state.paused_until = self.actions.pause.paused_until().map(local_clock);
         self.state.problem.clone_from(&problem);
         self.refresh();
         if starts
@@ -389,6 +394,14 @@ impl TrayController {
         }
         true
     }
+}
+
+/// FILETIME ticks as the local `HH:MM` of the tooltip.
+fn local_clock(filetime: u64) -> String {
+    let offset = i64::from(peekbuddy_win::localtime::utc_offset_seconds(filetime));
+    let local = i64::try_from(filetime / 10_000_000).unwrap_or(0) + offset;
+    let minutes = u64::try_from(local.rem_euclid(86_400) / 60).unwrap_or(0);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn current_theme() -> Theme {
