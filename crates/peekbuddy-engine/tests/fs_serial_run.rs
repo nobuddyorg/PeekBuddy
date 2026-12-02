@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use peekbuddy_core::event::{Kind, WatchState};
+use peekbuddy_core::event::{Flags, Kind, WatchState};
 use peekbuddy_core::ipc::{Command as IpcCommand, Message, PROTOCOL_VERSION};
 use peekbuddy_core::perf::MilestoneTable;
 use peekbuddy_core::query::{CancelFlag, Direction, Filter, PageRequest};
@@ -226,6 +226,12 @@ impl Running {
     /// `watch` is made relative to the tree; the directories named by
     /// `create` exist before the start.
     fn start(tag: &str, watch: &str, create: &str) -> Self {
+        Self::start_with(tag, watch, create, "", "")
+    }
+
+    /// As [`Running::start`], with `global` (TOML tables) before the watch
+    /// and `own` (keys) in it.
+    fn start_with(tag: &str, watch: &str, create: &str, global: &str, own: &str) -> Self {
         let dir = Dir::new(tag);
         let data = dir.0.join("data");
         let tree = dir.0.join("tree");
@@ -240,7 +246,7 @@ impl Running {
         std::fs::write(
             data.join("settings.toml"),
             format!(
-                "version = 1\n[general]\nfirst_run = false\n[[watch]]\nid = \"w0\"\npath = '{plain}'\n"
+                "version = 1\n[general]\nfirst_run = false\n{global}[[watch]]\nid = \"w0\"\npath = '{plain}'\n{own}"
             ),
         )
         .unwrap();
@@ -493,5 +499,85 @@ fn an_entry_created_live_and_deleted_while_the_engine_was_down_is_reported_delet
     engine.wait("the walk to report the file deleted", || {
         engine.has_row(Kind::ReconciledDeleted, "transient.txt")
     });
+    engine.stop();
+}
+
+/// #614: a preset, a global exclude glob and a watch's own exclude glob hide
+/// their rows in the default view, "N hidden" counts them, and "Show" (no
+/// `hide`) brings them back: they are recorded.
+#[test]
+fn filters_of_the_settings_hide_rows_in_views_and_record_them() {
+    let engine = Running::start_with(
+        "filters",
+        "",
+        "node_modules",
+        "[filters]\npresets = [\"build-dirs\"]\nexclude_globs = [\"*.noisy\"]\n",
+        "exclude_globs = [\"pwexcl/\"]\n",
+    );
+    std::fs::create_dir_all(engine.tree.join("pwexcl")).unwrap();
+    wait_for_armed(&engine, "armed.txt");
+    engine.wait("the baseline of the first walk", || {
+        engine.has_row(Kind::BaselineEstablished, "")
+    });
+    let files = [
+        r"node_modules\a.js",
+        "x.noisy",
+        r"pwexcl\b.txt",
+        "shown.txt",
+    ];
+    for file in files {
+        std::fs::write(engine.tree.join(file), b"x").unwrap();
+    }
+    engine.wait("the rows of every file", || {
+        files.iter().all(|file| engine.has_row(Kind::Created, file))
+    });
+
+    let is_hidden = |row: &peekbuddy_core::query::Row| {
+        let path = String::from_utf16_lossy(&row.path);
+        path.contains("node_modules") || path.contains(".noisy") || path.contains("pwexcl")
+    };
+    let raw = rows(&engine.data);
+    let excluded: Vec<_> = raw.iter().filter(|row| is_hidden(row)).collect();
+    assert!(excluded.len() >= 3, "{excluded:?}");
+    for row in &excluded {
+        assert_ne!(
+            row.flags & Flags::EXCLUDED.bits(),
+            0,
+            "{}",
+            String::from_utf16_lossy(&row.path)
+        );
+    }
+    let shown: Vec<_> = raw
+        .iter()
+        .filter(|row| String::from_utf16_lossy(&row.path).ends_with("shown.txt"))
+        .collect();
+    assert!(
+        shown
+            .iter()
+            .all(|row| row.flags & Flags::EXCLUDED.bits() == 0)
+    );
+
+    let reader = Reader::new(&engine.data.join("segments"));
+    let view = reader
+        .page(
+            &PageRequest {
+                generation: 0,
+                filter: Filter::default_view(),
+                cursor: None,
+                direction: Direction::Older,
+                limit: 5_000,
+            },
+            &CancelFlag::new(),
+        )
+        .unwrap()
+        .rows;
+    assert!(!view.iter().any(is_hidden));
+    assert!(view.iter().any(|row| row.id == shown[0].id));
+    assert_eq!(
+        reader
+            .hidden(&Filter::default_view(), &CancelFlag::new())
+            .unwrap(),
+        Some(u64::try_from(excluded.len()).unwrap())
+    );
     engine.stop();
 }

@@ -95,7 +95,7 @@ fn a_page_names_its_newest_and_oldest_rows() {
 #[test]
 fn the_default_view_hides_cloud_churn_and_nothing_else() {
     let view = Filter::default_view();
-    assert_eq!(view.hide, Flags::CLOUD_CHURN);
+    assert_eq!(view.hide, Flags::HIDDEN_BY_DEFAULT);
     assert_ne!(view.hide, Flags::NONE);
     assert!(!view.is_empty());
     let unhidden = Filter {
