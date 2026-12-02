@@ -231,9 +231,20 @@ pub trait DirSource {
 /// walk learns of such entries.
 pub trait LiveLog: std::fmt::Debug {
     /// Calls `each` with the path (relative to the root, `\` separated) of
-    /// every entry that live rows of `root` created or renamed to since the
-    /// last finished walk of it, oldest first, until `each` returns `false`.
-    fn created_since_last_walk(&self, root: u16, each: &mut dyn FnMut(&[u16]) -> bool);
+    /// every entry that live rows of `root` created, renamed to, deleted or
+    /// renamed away since the last finished walk of it, with which of the
+    /// two it was, oldest first, until `each` returns `false`.
+    fn since_last_walk(&self, root: u16, each: &mut dyn FnMut(&[u16], LiveRow) -> bool);
+}
+
+/// What a live row did to its path, for [`LiveLog::since_last_walk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveRow {
+    /// Created, or renamed to the path.
+    Created,
+    /// Deleted, or renamed away from the path: the live stream reported
+    /// its end, so a walk must not report it again (#675).
+    Gone,
 }
 
 /// The last known state of the trees, kept on disk.

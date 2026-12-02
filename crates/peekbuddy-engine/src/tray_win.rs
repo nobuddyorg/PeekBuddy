@@ -9,8 +9,8 @@ use peekbuddy_win::window::{WindowEvent, WindowHandle};
 use crate::marker_ctl::MarkerCtl;
 use crate::pause_ctl::PauseCtl;
 use crate::tray_model::{
-    Actions, Command, FIRST_RUN_TEXT, FIRST_RUN_TITLE, ICON_SIZES, IconId, MenuItem, Theme,
-    TrayState, WatchEntry, dispatch, icon_id, menu, render_icon, tooltip,
+    Actions, Command, FIRST_RUN_TEXT, FIRST_RUN_TITLE, Health, ICON_SIZES, IconId, MenuItem, Theme,
+    TrayState, WatchEntry, WatchHealth, assess, dispatch, icon_id, menu, render_icon, tooltip,
 };
 
 /// Real effects of the tray commands.
@@ -42,6 +42,15 @@ impl Actions for RealActions {
         crate::instrument::spawn_viewer(&self.exe, &self.viewer_args);
     }
 
+    fn open_settings(&mut self) {
+        let mut args = self.viewer_args.clone();
+        args.extend([
+            std::ffi::OsString::from("--tab"),
+            std::ffi::OsString::from("settings"),
+        ]);
+        crate::instrument::spawn_viewer(&self.exe, &args);
+    }
+
     fn open_data_folder(&mut self) {
         let _ = std::process::Command::new("explorer.exe")
             .arg(plain(&self.data_root))
@@ -71,6 +80,10 @@ impl Actions for RealActions {
         } else {
             self.pause.resume_all();
         }
+    }
+
+    fn all_paused_for(&mut self, seconds: u32) {
+        self.pause.pause_all_for(seconds);
     }
 
     fn own_paused(&self, index: usize) -> Option<bool> {
@@ -113,6 +126,37 @@ fn to_entry(item: &MenuItem) -> Entry {
     }
 }
 
+/// The engine window a refresh is posted to (#621); replaced by every engine
+/// start, so the engines a test process runs one after another each get
+/// theirs.
+static REFRESH_TARGET: std::sync::Mutex<Option<WindowHandle>> = std::sync::Mutex::new(None);
+/// Whether the store reported that it cannot commit.
+static STORE_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes `window` the one [`request_refresh`] posts to.
+pub fn bind_refresh(window: WindowHandle) {
+    *REFRESH_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window);
+}
+
+/// Asks the tray to look at the engine's health again, from any thread: a
+/// posted command, no timer (F6).
+pub fn request_refresh() {
+    let target = *REFRESH_TARGET
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(window) = target {
+        let _ = window.post_command(Command::Refresh.id());
+    }
+}
+
+/// The store says whether it can commit; the tray follows.
+pub fn store_health(failing: bool) {
+    STORE_FAILING.store(failing, std::sync::atomic::Ordering::Relaxed);
+    request_refresh();
+}
+
 /// Where the shutdown path finds the controller.
 pub type SharedTray = std::rc::Rc<std::cell::RefCell<Option<TrayController>>>;
 
@@ -128,6 +172,10 @@ pub struct TrayController {
     present: bool,
     /// How often the icon was added again after the taskbar was recreated.
     pub re_adds: u32,
+    /// What is wrong with the settings, for as long as the engine runs.
+    settings_problem: Option<String>,
+    /// The previous run ended abnormally: shown until the menu was opened.
+    crash_note: Option<String>,
 }
 
 impl TrayController {
@@ -159,6 +207,57 @@ impl TrayController {
             icon: None,
             present: false,
             re_adds: 0,
+            settings_problem: None,
+            crash_note: None,
+        }
+    }
+
+    /// What the tray says about the settings and the last run (#621).
+    #[must_use]
+    pub fn with_notes(mut self, settings_problem: Option<String>, crashed: bool) -> Self {
+        self.settings_problem = settings_problem;
+        self.crash_note = crashed.then(|| {
+            String::from("The last run ended abnormally: the logs folder has its crash log")
+        });
+        self
+    }
+
+    /// Looks at the watches, the store and the settings again and shows
+    /// what it finds; a problem that starts gets one balloon (#621).
+    pub fn reassess(&mut self) {
+        self.reload_watches();
+        let watches: Vec<WatchHealth> = self
+            .actions
+            .pause
+            .list()
+            .into_iter()
+            .map(|watch| WatchHealth {
+                label: label_for(&watch.path),
+                state: watch.state,
+                armed: watch.armed,
+            })
+            .collect();
+        let (mut health, mut problem) = assess(
+            &watches,
+            STORE_FAILING.load(std::sync::atomic::Ordering::Relaxed),
+            self.settings_problem.as_deref(),
+        );
+        if problem.is_none()
+            && let Some(note) = &self.crash_note
+        {
+            health = Health::Problem;
+            problem = Some(note.clone());
+        }
+        let starts = health == Health::Problem && self.state.health != Health::Problem;
+        self.state.health = health;
+        self.state.paused_until = self.actions.pause.paused_until().map(local_clock);
+        self.state.problem.clone_from(&problem);
+        self.refresh();
+        if starts
+            && self.present
+            && let Some(problem) = &problem
+        {
+            let _ = self.tray.balloon("PeekBuddy", problem);
         }
     }
 
@@ -230,6 +329,10 @@ impl TrayController {
     }
 
     fn run(&mut self, command: Command) {
+        if command == Command::Refresh {
+            self.reassess();
+            return;
+        }
         if dispatch(&mut self.state, command, &mut self.actions) {
             self.refresh();
         }
@@ -250,7 +353,7 @@ impl TrayController {
     }
 
     fn show_menu(&mut self, window: WindowHandle) {
-        self.reload_watches();
+        self.reassess();
         let entries: Vec<Entry> = menu(&self.state).iter().map(to_entry).collect();
         let Ok(popup) = Menu::build(&entries) else {
             return;
@@ -260,6 +363,10 @@ impl TrayController {
             .and_then(Command::from_id)
         {
             self.run(command);
+        }
+        // The crash note was seen: it does not keep the icon red.
+        if self.crash_note.take().is_some() {
+            self.reassess();
         }
     }
 
@@ -287,6 +394,14 @@ impl TrayController {
         }
         true
     }
+}
+
+/// FILETIME ticks as the local `HH:MM` of the tooltip.
+fn local_clock(filetime: u64) -> String {
+    let offset = i64::from(peekbuddy_win::localtime::utc_offset_seconds(filetime));
+    let local = i64::try_from(filetime / 10_000_000).unwrap_or(0) + offset;
+    let minutes = u64::try_from(local.rem_euclid(86_400) / 60).unwrap_or(0);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn current_theme() -> Theme {

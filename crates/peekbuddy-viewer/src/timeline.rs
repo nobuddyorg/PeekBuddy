@@ -346,11 +346,15 @@ impl<R: Identified> Timeline<R> {
         self.revision += 1;
     }
 
-    /// Whether `total` is an estimate (a filtered view that is still being
-    /// read, or a view with hidden rows).
+    /// Whether `total` is an estimate: a filtered view, or one with hidden
+    /// rows, that is not held from end to end. A view whose every row is
+    /// held counts exactly what it holds (#644).
     #[must_use]
-    pub const fn is_estimate(&self) -> bool {
-        !self.exact
+    pub fn is_estimate(&self) -> bool {
+        let whole = self.at_newest
+            && self.at_oldest
+            && u64::try_from(self.rows.len()).is_ok_and(|held| held == self.total);
+        !self.exact && !whole
     }
 
     /// Whether the island starts at the newest row.
@@ -715,6 +719,42 @@ impl<R: Identified> Timeline<R> {
             self.unseen = self.unseen.saturating_add(count);
             Tail::Counted(count)
         }
+    }
+
+    /// Takes rows the live tail counted without sending them (#664):
+    /// `count` rows from id `first` to `newest`. The island no longer starts
+    /// at the newest row; the rows are fetched when the view goes there.
+    pub fn ingest_count(&mut self, count: u64, first: i64, newest: i64) -> Tail {
+        if self.pending_seek.is_some() {
+            return Tail::Nothing;
+        }
+        let cursor = match self.tail_cursor() {
+            Some(cursor) => Some(cursor),
+            None if self.at_newest => None,
+            None => return Tail::Nothing,
+        };
+        if count == 0 || cursor.is_some_and(|cursor| newest <= cursor) {
+            return Tail::Nothing;
+        }
+        // A count has no ids to sort out: one that reaches back over rows
+        // seen already (a watch that began before the first page), or one
+        // that skips ids, is refused; the caller asks again from
+        // `tail_cursor`.
+        if let Some(cursor) = cursor
+            && (first <= cursor || (self.exact && first != cursor.saturating_add(1)))
+        {
+            return Tail::Hole;
+        }
+        self.tail_cursor = Some(newest);
+        if self.seekable {
+            self.total = self.total.saturating_add(count);
+            if let Some(extent) = &mut self.extent {
+                extent.newest = newest;
+            }
+        }
+        self.at_newest = false;
+        self.unseen = self.unseen.saturating_add(count);
+        Tail::Counted(count)
     }
 
     fn apply_seek(&mut self, index: u64, cursor: Option<i64>, fetched: Fetched<R>) -> bool {

@@ -760,3 +760,48 @@ fn a_rotating_writer_describes_its_segment_state_in_debug_output() {
     assert!(text.contains("events-2026-10-01.db"), "{text}");
     assert!(text.contains("first_id"), "{text}");
 }
+
+/// #625: caps changed while the pipeline runs are applied at once: the old
+/// segments go and a purge row follows, without a restart.
+#[test]
+fn caps_set_on_a_running_pipeline_purge_without_a_restart() {
+    let dir = Dir::new("live-caps");
+    let mut writer = open(dir.path(), plain_days(), u64::MAX, Caps::default(), 10);
+    for day in 0..6_u64 {
+        writer
+            .write(&[batch(&[day * DAY + 5, day * DAY + 6])], &[])
+            .unwrap();
+        writer.wait_background();
+    }
+    let current = dir.path().join(writer.segment_file().unwrap());
+    let before = files(dir.path()).len();
+    assert_eq!(before, 6);
+    let pipeline = peekbuddy_store::pipeline::Pipeline::start(
+        writer,
+        peekbuddy_store::pipeline::Config::new(dir.path().join("spill")),
+    )
+    .unwrap();
+    let purge_rows = || {
+        count(
+            &current,
+            "SELECT count(*) FROM event WHERE kind = 4608 AND source = 3",
+        )
+    };
+    assert_eq!(purge_rows(), 0);
+    pipeline.producer().set_caps(
+        Caps {
+            max_age_days: Some(2),
+            ..Caps::default()
+        },
+        5 * DAY + 10,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while purge_rows() == 0 {
+        assert!(std::time::Instant::now() < deadline, "no purge row came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let left = files(dir.path());
+    assert!(left.len() < before, "{left:?}");
+    assert!(!left.contains(&String::from("events-2026-10-01.db")));
+    drop(pipeline.close());
+}

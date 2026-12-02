@@ -32,18 +32,19 @@ use egui_table::{
 use peekbuddy_core::event::Flags;
 use peekbuddy_core::query::{CancelFlag, Filter};
 
-use crate::compact::{Fold, Folds};
+use crate::compact::{Fold, Folds, LiveFolds};
 use crate::debounce::{DELAY, Debounce};
 use crate::filterspec::{
     Chip, Field, FilterSpec, PatternKind, Span, SpecError, format_local_time, parse_local_time,
+    today_start,
 };
 use crate::follow::Follow;
 use crate::order::Order;
 use crate::rows::{GridRow, OffsetFn, RowClass};
 use crate::selection::{Selection, Step};
 use crate::source::PageSource;
-use crate::timeline::{Extent, Fetch, Tail, Timeline};
-use crate::worker::{Job, Reply, Worker};
+use crate::timeline::{Extent, Fetch, MAX_ROWS, PAGE, Tail, Timeline};
+use crate::worker::{Job, Reply, TailMode, Worker};
 
 /// Height of a row in points. Fixed, so the scroll maths is O(1).
 pub const ROW_HEIGHT: f32 = 22.0;
@@ -206,6 +207,22 @@ pub enum ViewEvent {
         /// Select the item instead of opening its folder.
         select: bool,
     },
+    /// A filter was saved or removed: the saved filters by name, for
+    /// `[viewer.saved_filters]` (#647).
+    SavedFiltersChanged(BTreeMap<String, String>),
+    /// The CSV options of an export changed, for `[viewer] export_bom` and
+    /// `export_excel_safe` (#650).
+    ExportOptionsChanged(peekbuddy_core::export::Options),
+    /// "Save as": the app asks where, starting in `folder` with `file_name`,
+    /// and hands the answer to [`LogView::export_to`] (#650).
+    SaveAs {
+        /// The format to write.
+        format: peekbuddy_core::export::Format,
+        /// The folder the dialog opens in: the exports folder.
+        folder: std::path::PathBuf,
+        /// The name the dialog suggests.
+        file_name: String,
+    },
 }
 
 /// What a row's context menu asked for.
@@ -316,6 +333,10 @@ pub struct LogView {
     cancel: CancelFlag,
     timeline: Timeline<GridRow>,
     follow: Follow,
+    /// The Log tab is shown (#664).
+    shown: bool,
+    /// What the worker was last told the tail is for.
+    tail_mode: TailMode,
     selection: Selection,
     columns: Vec<Col>,
     phase: Phase,
@@ -323,13 +344,31 @@ pub struct LogView {
     visible: Range<u64>,
     /// Rows scanned so far by a filtered read, while one runs.
     scanned: u64,
-    scroll_to: Option<(u64, egui::Align)>,
+    pub(crate) scroll_to: Option<(u64, egui::Align)>,
     status: Status,
+    /// `[view] coalesce_ms`: the window of a compact group (#645).
+    coalesce_ms: u32,
+    /// Where the grid was drawn last, for the "new events" pill (#631).
+    grid_rect: Option<egui::Rect>,
+    /// What the last copy left out, for the selection size it was made
+    /// for (#636).
+    copy_note: Option<(u64, String)>,
     first_page: bool,
     /// The details pane is open.
     details: bool,
     /// Where exports read from and go to: the segments and the exports folder.
     export_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    /// Why the last export could not start (#646).
+    export_failed: Option<String>,
+    /// The saved filters by name, as text (#647).
+    saved_filters: BTreeMap<String, String>,
+    /// The name being typed for "Save current as...".
+    saving: Option<String>,
+    /// The CSV options of an export (#650).
+    export_options: peekbuddy_core::export::Options,
+    /// What the user should know about the target of the export: one in a
+    /// watched folder shows up in the log.
+    export_note: Option<String>,
     /// The export that runs or has just ended.
     export: Option<crate::exporter::Export>,
     /// How a file is hashed on demand (#85); `None` where nothing can read
@@ -346,6 +385,8 @@ pub struct LogView {
     spec_error: Option<SpecError>,
     debounce: Debounce,
     offset: Arc<OffsetFn>,
+    /// The clock relative time spans are applied with; tests set their own.
+    clock: fn() -> u64,
     /// The watch roots to choose from.
     roots: Vec<String>,
     /// A new filter waits for its extent: the old island is shown but not
@@ -353,6 +394,15 @@ pub struct LogView {
     reloading: bool,
     /// How many rows the view hides, when counted.
     hidden: Option<u64>,
+    /// The hidden count is to be asked for once the first page is on its
+    /// way: it reads the whole log and must not go first (#658).
+    hidden_due: bool,
+    /// A row menu asked for from the keyboard (#632): the menu key or
+    /// Shift+F10 on the cursor row.
+    key_menu: Option<KeyMenu>,
+    /// The cursor moved by key: the row's accessibility node takes the
+    /// focus, so a screen reader announces the row (#633).
+    focus_row: bool,
     /// The advanced row of the bar is open.
     more: bool,
     /// The text form being edited, and what is wrong with it.
@@ -370,6 +420,8 @@ pub struct LogView {
     /// Bumped when `expanded` changes.
     expanded_gen: u64,
     folds: Folds,
+    /// The deriver of the held rows, fed as rows arrive (#659).
+    live_folds: Option<LiveFolds>,
     /// What `folds` was made from: timeline revision, mode, `expanded_gen`.
     folds_key: Option<(u64, bool, u64)>,
     /// Which end of the log the grid starts at (F5).
@@ -392,8 +444,19 @@ pub struct LogView {
 /// The status line, rebuilt only when what it says changes.
 #[derive(Default)]
 struct Status {
-    key: (u64, bool, u64, u64, u64),
+    key: (u64, bool, u64, u64, u64, bool),
     text: String,
+}
+
+/// Space between the "new events" pill and the edge of the grid it sits on.
+const PILL_GAP: f32 = 6.0;
+
+/// How many indexes of `range` lie in the held island `top..top + len`.
+fn held_in(range: &std::ops::RangeInclusive<u64>, top: u64, len: usize) -> u64 {
+    let end = top.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    let low = (*range.start()).max(top);
+    let high = range.end().saturating_add(1).min(end);
+    high.saturating_sub(low)
 }
 
 impl std::fmt::Debug for LogView {
@@ -449,6 +512,8 @@ impl LogView {
             cancel: CancelFlag::new(),
             timeline: Timeline::new(None, true, true),
             follow: Follow::default(),
+            shown: true,
+            tail_mode: TailMode::default(),
             selection: Selection::default(),
             columns: columns_from(columns),
             phase: Phase::Loading,
@@ -457,9 +522,17 @@ impl LogView {
             scanned: 0,
             scroll_to: None,
             status: Status::default(),
+            grid_rect: None,
+            coalesce_ms: peekbuddy_core::settings::DEFAULT_COALESCE_MS,
+            copy_note: None,
             first_page: false,
             details: true,
             export_dirs: None,
+            export_failed: None,
+            saved_filters: BTreeMap::new(),
+            saving: None,
+            export_options: peekbuddy_core::export::Options::default(),
+            export_note: None,
             export: None,
             hasher: None,
             hashing: None,
@@ -470,9 +543,13 @@ impl LogView {
             spec_error,
             debounce: Debounce::new(DELAY),
             offset,
+            clock: filetime_now,
             roots,
             reloading: false,
             hidden: None,
+            hidden_due: false,
+            key_menu: None,
+            focus_row: false,
             more: false,
             text_error: None,
             range_from: String::new(),
@@ -483,6 +560,7 @@ impl LogView {
             expanded: BTreeSet::new(),
             expanded_gen: 0,
             folds: Folds::default(),
+            live_folds: None,
             folds_key: None,
             order: Order::default(),
             pin_follow: false,
@@ -528,6 +606,20 @@ impl LogView {
             .filter_map(|index| self.timeline.row_at(index))
     }
 
+    /// Uses `clock` instead of the system clock for relative time spans
+    /// (tests).
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.clock = clock;
+    }
+
+    /// Takes `[view] coalesce_ms`; the compact view groups again with it.
+    pub fn set_coalesce_ms(&mut self, ms: u32) {
+        if self.coalesce_ms != ms {
+            self.coalesce_ms = ms;
+            self.folds_key = None;
+        }
+    }
+
     /// The order the grid shows its rows in.
     #[must_use]
     pub const fn order(&self) -> Order {
@@ -567,6 +659,7 @@ impl LogView {
         self.watching = false;
         self.scanned = 0;
         self.hidden = None;
+        self.hidden_due = false;
         self.selection.clear();
         self.follow = Follow::default();
         self.reloading = true;
@@ -587,13 +680,13 @@ impl LogView {
     /// The From and To fields show the custom range of the spec, or are empty
     /// when the spec has none.
     fn sync_range_fields(&mut self) {
-        let offset = (self.offset)(filetime_now());
         let (from, to) = match self.spec.span {
             Span::Between { from, to } => (from, to),
             _ => (None, None),
         };
+        let zone = Arc::clone(&self.offset);
         let show = |ticks: Option<u64>| {
-            ticks.map_or_else(String::new, |ticks| format_local_time(ticks, offset))
+            ticks.map_or_else(String::new, |ticks| format_local_time(ticks, zone(ticks)))
         };
         self.range_from = show(from);
         self.range_to = show(to);
@@ -603,12 +696,12 @@ impl LogView {
     /// Reads the From and To fields into the spec. Returns whether the spec
     /// changed; a field that is not a time says so and leaves the spec alone.
     fn range_edited(&mut self) -> bool {
-        let offset = (self.offset)(filetime_now());
+        let zone = Arc::clone(&self.offset);
         let read = |text: &str, end: bool| -> Result<Option<u64>, String> {
             if text.trim().is_empty() {
                 Ok(None)
             } else {
-                parse_local_time(text, offset, end).map(Some)
+                parse_local_time(text, &*zone, end).map(Some)
             }
         };
         let (from, to) = match (read(&self.range_from, false), read(&self.range_to, true)) {
@@ -637,15 +730,22 @@ impl LogView {
 
     /// Shows the raw rows of one path: its file name, below its folder.
     pub fn show_path(&mut self, dir: &str, name: &str) {
-        name.clone_into(&mut self.spec.name);
-        self.spec.subtree = (!dir.is_empty()).then(|| dir.to_owned());
+        // Only the file: kinds, a span or a pattern left from before would
+        // show fewer rows than the link counted (#646).
+        self.spec = FilterSpec {
+            name: name.to_owned(),
+            subtree: (!dir.is_empty()).then(|| dir.to_owned()),
+            ..FilterSpec::default()
+        };
+        self.sync_range_fields();
+        self.text = self.spec.to_text();
         self.apply_spec();
     }
 
     /// Applies the spec: compiles it, and on success reads the new view. An
     /// invalid spec keeps the previous results and says why.
     fn apply_spec(&mut self) {
-        let now = filetime_now();
+        let now = (self.clock)();
         match self.spec.to_filter(now, (self.offset)(now)) {
             Ok(filter) => {
                 self.spec_error = None;
@@ -699,28 +799,82 @@ impl LogView {
     }
 
     /// Starts an export of the current view in `format`.
-    fn start_export(&mut self, format: peekbuddy_core::export::Format) {
-        let Some((segments, exports)) = &self.export_dirs else {
-            return;
-        };
+    /// The name an export of `format` gets now.
+    fn export_name(&self, format: peekbuddy_core::export::Format) -> String {
         let now = filetime_now();
         let stamp = crate::rows::format_time(now, (self.offset)(now));
-        let target =
-            crate::exporter::free_target(exports, &crate::exporter::file_name(&stamp, format));
+        crate::exporter::file_name(&stamp, format)
+    }
+
+    fn start_export(&mut self, format: peekbuddy_core::export::Format) {
+        let Some((_, exports)) = &self.export_dirs else {
+            return;
+        };
+        let target = crate::exporter::free_target(exports, &self.export_name(format));
+        self.export_to(target, format);
+    }
+
+    /// The CSV options an export uses (from `[viewer]`, #650).
+    pub const fn set_export_options(&mut self, options: peekbuddy_core::export::Options) {
+        self.export_options = options;
+    }
+
+    /// Exports the rows of the filter to `target`: the file "Save as" chose,
+    /// or a free name in the exports folder (#650).
+    pub fn export_to(
+        &mut self,
+        target: std::path::PathBuf,
+        format: peekbuddy_core::export::Format,
+    ) {
+        let Some((segments, _)) = &self.export_dirs else {
+            return;
+        };
         let job = peekbuddy_store::export::Job {
             filter: self.filter.clone(),
             format,
-            options: crate::exporter::default_options(),
+            options: self.export_options,
         };
+        // A file in a watched folder is a change like any other.
+        let text = target.to_string_lossy().to_lowercase();
+        let watched = self.roots.iter().any(|root| {
+            let root = root.trim_start_matches(r"\\?\").to_lowercase();
+            !root.is_empty() && text.trim_start_matches(r"\\?\").starts_with(&root)
+        });
+        self.export_note = watched
+            .then(|| String::from("The file is in a watched folder: it shows up in the log."));
         // A folder that cannot be made is shown as a failed export.
-        self.export = crate::exporter::Export::start(
+        match crate::exporter::Export::start(
             segments,
             target,
             job,
             Arc::clone(&self.offset),
             Arc::clone(&self.wake),
-        )
-        .ok();
+        ) {
+            Ok(export) => {
+                self.export = Some(export);
+                self.export_failed = None;
+            }
+            Err(error) => self.export_failed = Some(error.to_string()),
+        }
+    }
+
+    /// Why the last export could not start, with Dismiss (#646). Returns
+    /// whether it is shown.
+    fn export_failure(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.export.is_some() {
+            return false;
+        }
+        let Some(error) = &self.export_failed else {
+            return false;
+        };
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            format!("Export failed: {error}"),
+        );
+        if ui.button("Dismiss").clicked() {
+            self.export_failed = None;
+        }
+        true
     }
 
     /// The export menu, or the state of the export.
@@ -728,9 +882,14 @@ impl LogView {
         use crate::exporter::State;
         use peekbuddy_core::export::Format;
 
+        if self.export_failure(ui) {
+            return;
+        }
         let Some(export) = &self.export else {
             if self.export_dirs.is_some() {
                 let mut chosen = None;
+                let mut save_as = None;
+                let before = self.export_options;
                 ui.menu_button("Export", |ui| {
                     if ui.button("CSV").clicked() {
                         chosen = Some(Format::Csv);
@@ -740,14 +899,45 @@ impl LogView {
                         chosen = Some(Format::JsonLines);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Save CSV as...").clicked() {
+                        save_as = Some(Format::Csv);
+                        ui.close();
+                    }
+                    if ui.button("Save JSON Lines as...").clicked() {
+                        save_as = Some(Format::JsonLines);
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.export_options.bom,
+                        "CSV: byte order mark (for Excel)",
+                    );
+                    ui.checkbox(
+                        &mut self.export_options.excel_safe,
+                        "CSV: Excel-safe (prefix formula-like cells)",
+                    );
                 });
+                if self.export_options != before {
+                    events.push(ViewEvent::ExportOptionsChanged(self.export_options));
+                }
                 if let Some(format) = chosen {
                     self.start_export(format);
+                }
+                if let (Some(format), Some((_, exports))) = (save_as, &self.export_dirs) {
+                    events.push(ViewEvent::SaveAs {
+                        format,
+                        folder: exports.clone(),
+                        file_name: self.export_name(format),
+                    });
                 }
             }
             return;
         };
         let mut dismiss = false;
+        if let Some(note) = &self.export_note {
+            ui.label(note);
+        }
         match export.state() {
             State::Running => {
                 ui.label(format!(
@@ -817,10 +1007,21 @@ impl LogView {
         self.widths = Widths::new(saved);
     }
 
+    /// The watch roots the Watch filter offers: the engine's list, which
+    /// changes when a folder is added or removed (#643).
+    pub fn set_roots(&mut self, roots: Vec<String>) {
+        self.roots = roots;
+    }
+
     /// Whether the details pane is open.
     #[must_use]
     pub const fn details_open(&self) -> bool {
         self.details
+    }
+
+    /// The saved filters, from `[viewer.saved_filters]` (#647).
+    pub fn set_saved_filters(&mut self, saved: BTreeMap<String, String>) {
+        self.saved_filters = saved;
     }
 
     /// The text form of the filter, for `[viewer] filter`.
@@ -848,8 +1049,27 @@ impl LogView {
         while let Some(reply) = self.worker.poll() {
             self.take(reply);
         }
+        // Rows only for a shown view at the newest rows (#664).
+        let mode = if !self.shown {
+            TailMode::Hidden
+        } else if self.follow.is_following() {
+            TailMode::Rows
+        } else {
+            TailMode::Count
+        };
+        if mode != self.tail_mode {
+            self.tail_mode = mode;
+            self.worker.send(Job::TailMode(mode));
+        }
         if self.debounce.due(Instant::now()) {
             self.apply_spec();
+        } else if self.spec.span == Span::Today {
+            // "Today" moves on at local midnight (#639).
+            let now = (self.clock)();
+            let start = today_start(now, (self.offset)(now));
+            if self.filter.time.from.is_some_and(|from| from != start) {
+                self.apply_spec();
+            }
         }
         // A view with no row yet asks for its first page without waiting for
         // the table to be laid out (a streaming view has zero rows to lay out).
@@ -858,6 +1078,14 @@ impl LogView {
             for fetch in self.timeline.plan(&self.visible) {
                 self.send_page(fetch);
             }
+        }
+        if self.hidden_due {
+            self.hidden_due = false;
+            self.worker.send(Job::Hidden {
+                generation: self.generation,
+                filter: self.filter.clone(),
+                cancel: self.cancel.clone(),
+            });
         }
     }
 
@@ -910,12 +1138,28 @@ impl LogView {
                 Tail::Hole => self.watching = false,
                 Tail::Nothing => {}
             },
+            Reply::TailCount {
+                generation,
+                count,
+                first,
+                newest,
+            } if generation == self.generation => {
+                match self.timeline.ingest_count(count, first, newest) {
+                    // Counted while another tab was shown: a view that
+                    // follows goes to the newest rows (#664).
+                    Tail::Counted(_) if self.follow.is_following() => self.resume(),
+                    Tail::Counted(count) => self.follow.arrived(count),
+                    Tail::Hole => self.watching = false,
+                    Tail::Merged(_) | Tail::Nothing => {}
+                }
+            }
             // Replies of an older generation.
             Reply::Extent { .. }
             | Reply::Page { .. }
             | Reply::Hidden { .. }
             | Reply::Progress { .. }
-            | Reply::Tail { .. } => {}
+            | Reply::Tail { .. }
+            | Reply::TailCount { .. } => {}
         }
         if !self.watching && self.first_page {
             self.watch_tail();
@@ -962,11 +1206,8 @@ impl LogView {
             self.timeline.empty_log();
             self.first_page = true;
         } else if self.filter.hide != Flags::NONE {
-            self.worker.send(Job::Hidden {
-                generation: self.generation,
-                filter: self.filter.clone(),
-                cancel: self.cancel.clone(),
-            });
+            // Sent by `logic` after the first page.
+            self.hidden_due = true;
         }
         self.watch_tail();
     }
@@ -983,6 +1224,27 @@ impl LogView {
         });
     }
 
+    /// Copies the selected rows that are held (#636). Nothing happens
+    /// without a selection; a selection larger than the held rows copies
+    /// those and the status line says how many, pointing to Export.
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let Some(range) = self.selection.range() else {
+            return;
+        };
+        let selected = range.end() - range.start() + 1;
+        let held = held_in(&range, self.timeline.top(), self.timeline.len());
+        ctx.copy_text(crate::rows::tsv(self.selected_rows()));
+        self.copy_note = (held < selected).then(|| {
+            (
+                selected,
+                format!(
+                    "copied {} of them, the loaded rows only; Export writes the whole range",
+                    group_digits(held)
+                ),
+            )
+        });
+    }
+
     /// The status text, rebuilt when it changes.
     fn status_text(&mut self) -> &str {
         let selected = self
@@ -990,12 +1252,17 @@ impl LogView {
             .range()
             .map_or(0, |r| r.end() - r.start() + 1);
         let folded = self.folds.folded();
+        let note = self
+            .copy_note
+            .as_ref()
+            .filter(|(for_selected, _)| *for_selected == selected);
         let key = (
             self.timeline.total(),
             self.timeline.is_estimate() || self.compact,
             selected,
             self.scanned,
             folded,
+            note.is_some(),
         );
         if self.status.key != key || self.status.text.is_empty() {
             self.status.key = key;
@@ -1011,6 +1278,9 @@ impl LogView {
             if selected > 0 {
                 let _ = write!(text, ", {} selected", group_digits(selected));
             }
+            if let Some((_, note)) = note {
+                let _ = write!(text, ", {note}");
+            }
             self.status.text = text;
         }
         &self.status.text
@@ -1019,7 +1289,8 @@ impl LogView {
     /// Handles the keys of the grid: arrows, pages, Home and End, with Shift
     /// to extend the selection.
     fn keys(&mut self, ctx: &egui::Context) {
-        // Ctrl+F focuses the search box and Esc clears it, wherever the focus is.
+        // Ctrl+F focuses the search box and Esc clears it, wherever the focus
+        // is, unless the Esc closes a menu or popup that is open (#638).
         let (find, escape) = ctx.input(|input| {
             (
                 input.modifiers.command && input.key_pressed(egui::Key::F),
@@ -1029,12 +1300,27 @@ impl LogView {
         if find {
             self.focus_search = true;
         }
-        if escape && !self.spec.name.is_empty() {
+        if escape && !egui::Popup::is_any_open(ctx) && !self.spec.name.is_empty() {
             self.spec.name.clear();
             self.spec_changed();
         }
-        if ctx.egui_wants_keyboard_input() {
+        // A text field or another control has the keys; the grid's own
+        // cursor node does not count (#633).
+        if ctx.egui_wants_keyboard_input() && !ctx.memory(|memory| memory.has_focus(cursor_id())) {
             return;
+        }
+        // The menu key or Shift+F10 opens the cursor row's menu, as the
+        // right mouse button does (#632).
+        let menu = ctx.input(|input| {
+            input.key_pressed(egui::Key::Menu)
+                || (input.modifiers.shift && input.key_pressed(egui::Key::F10))
+        });
+        if menu && let Some(row) = self.selection.cursor() {
+            self.key_menu = Some(KeyMenu {
+                row,
+                at: None,
+                fresh: true,
+            });
         }
         if ctx.input(|input| {
             input
@@ -1042,7 +1328,7 @@ impl LogView {
                 .iter()
                 .any(|event| matches!(event, egui::Event::Copy))
         }) {
-            ctx.copy_text(crate::rows::tsv(self.selected_rows()));
+            self.copy_selection(ctx);
         }
         let page = self
             .visible
@@ -1068,6 +1354,9 @@ impl LogView {
             (step, input.modifiers.shift)
         });
         let Some(step) = step else { return };
+        // The grid takes the key: egui must not also move the focus to the
+        // next control in that direction (#633).
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
         let total = self.timeline.total();
         let Some(mut cursor) = self.selection.step(step, total, shift) else {
             return;
@@ -1089,6 +1378,7 @@ impl LogView {
             }
         }
         self.settle_cursor = self.compact;
+        self.focus_row = true;
         if cursor < self.visible.start {
             self.scroll_to = Some((cursor, egui::Align::TOP));
         } else if cursor + 1 >= self.visible.end {
@@ -1110,9 +1400,18 @@ impl LogView {
 
         match &self.phase {
             Phase::Failed(error) => {
-                ui.centered_and_justified(|ui| {
-                    ui.label(format!("The log could not be read: {error}"));
+                let text = format!("The log could not be read: {error}");
+                let mut retry = false;
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() / 3.0);
+                    ui.label(text);
+                    retry = ui.button("Retry").clicked();
                 });
+                if retry {
+                    // The same filter, read again from the start (#646).
+                    self.phase = Phase::Loading;
+                    self.set_filter(self.filter.clone());
+                }
                 return events;
             }
             Phase::Loading => {
@@ -1173,7 +1472,7 @@ impl LogView {
     fn act(&mut self, ctx: &egui::Context, action: RowAction, events: &mut Vec<ViewEvent>) {
         match action {
             RowAction::CopyPath(path) => ctx.copy_text(path),
-            RowAction::CopyRows => ctx.copy_text(crate::rows::tsv(self.selected_rows())),
+            RowAction::CopyRows => self.copy_selection(ctx),
             RowAction::FilterFolder(folder) => {
                 self.spec.subtree = Some(folder);
                 self.spec_changed();
@@ -1209,7 +1508,7 @@ impl LogView {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.spec.name)
                     .id(egui::Id::unique("search"))
-                    .hint_text("name contains...")
+                    .hint_text("name contains... (Ctrl+F)")
                     .desired_width(200.0),
             );
             let search = search.labelled_by(label.id);
@@ -1220,7 +1519,9 @@ impl LogView {
             changed |= search.changed();
             for chip in Chip::ALL {
                 let on = self.spec.kinds.contains(&chip);
-                if ui.selectable_label(on, chip.label()).clicked() {
+                let response = ui.selectable_label(on, chip.label());
+                crate::theme::mark_on(ui, &response, on);
+                if response.clicked() {
                     if on {
                         self.spec.kinds.remove(&chip);
                     } else {
@@ -1233,6 +1534,15 @@ impl LogView {
             if span_menu(ui, &mut self.spec.span, &mut custom) {
                 self.sync_range_fields();
                 changed = true;
+            }
+            // A relative span starts where it was applied: say where (#639).
+            if let (Span::Last5Minutes | Span::LastHour | Span::Today, Some(from)) =
+                (self.spec.span, self.filter.time.from)
+            {
+                ui.label(format!(
+                    "since {}",
+                    crate::rows::format_time(from, (self.offset)(from))
+                ));
             }
             if custom {
                 self.more = true;
@@ -1260,24 +1570,16 @@ impl LogView {
         });
         if self.more {
             changed |= self.advanced(ui);
+        } else {
+            changed |= self.summary(ui);
         }
         ui.horizontal_wrapped(|ui| {
             events.extend(self.columns_menu(ui));
+            changed |= self.saved_menu(ui, events);
             self.export_ui(ui, events);
             let status = self.status_text().to_owned();
             ui.label(status);
-            if let Some(hidden) = self.hidden.filter(|hidden| *hidden > 0) {
-                let verb = if self.spec.show_hidden {
-                    "Hide"
-                } else {
-                    "Show"
-                };
-                ui.label(format!("{} hidden by the view.", group_digits(hidden)));
-                if ui.button(verb).clicked() {
-                    self.spec.show_hidden = !self.spec.show_hidden;
-                    changed = true;
-                }
-            }
+            changed |= self.hidden_counter(ui);
             if self.timeline.busy() && self.scanned > 0 {
                 let of = self.timeline.extent().map_or(String::new(), |extent| {
                     format!(" of {}", group_digits(extent.span()))
@@ -1290,6 +1592,108 @@ impl LogView {
         });
         if changed {
             self.spec_changed();
+        }
+    }
+
+    /// "N hidden by the view" with Show or Hide. Returns whether the spec
+    /// changed.
+    fn hidden_counter(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(hidden) = self.hidden.filter(|hidden| *hidden > 0) else {
+            return false;
+        };
+        let verb = if self.spec.show_hidden {
+            "Hide"
+        } else {
+            "Show"
+        };
+        ui.label(format!("{} hidden by the view.", group_digits(hidden)));
+        if ui.button(verb).clicked() {
+            self.spec.show_hidden = !self.spec.show_hidden;
+            return true;
+        }
+        false
+    }
+
+    /// The saved filters (#647): one applies with a click, "Save current
+    /// as..." asks for a name, "Remove" lets go of one. A saved line the
+    /// viewer cannot read is listed as such and kept. Returns whether the
+    /// spec changed.
+    fn saved_menu(&mut self, ui: &mut egui::Ui, events: &mut Vec<ViewEvent>) -> bool {
+        let mut picked = None;
+        let mut remove = None;
+        let mut save = false;
+        ui.menu_button("Saved filters", |ui| {
+            for (name, text) in &self.saved_filters {
+                match FilterSpec::parse(text) {
+                    Ok(spec) => {
+                        if ui.button(name).clicked() {
+                            picked = Some(spec);
+                            ui.close();
+                        }
+                    }
+                    Err(error) => {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(format!("{name} (cannot be read)")),
+                        )
+                        .on_disabled_hover_text(error.to_string());
+                    }
+                }
+            }
+            if !self.saved_filters.is_empty() {
+                ui.separator();
+            }
+            if ui.button("Save current as...").clicked() {
+                save = true;
+                ui.close();
+            }
+            if !self.saved_filters.is_empty() {
+                ui.menu_button("Remove", |ui| {
+                    for name in self.saved_filters.keys() {
+                        if ui.button(format!("Remove {name}")).clicked() {
+                            remove = Some(name.clone());
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        if save {
+            self.saving = Some(String::new());
+        }
+        if let Some(name) = remove {
+            self.saved_filters.remove(&name);
+            events.push(ViewEvent::SavedFiltersChanged(self.saved_filters.clone()));
+        }
+        self.saving_row(ui, events);
+        let Some(spec) = picked else {
+            return false;
+        };
+        self.spec = spec;
+        self.sync_range_fields();
+        true
+    }
+
+    /// The name of the filter being saved, with Save and Cancel.
+    fn saving_row(&mut self, ui: &mut egui::Ui, events: &mut Vec<ViewEvent>) {
+        let Some(name) = &mut self.saving else {
+            return;
+        };
+        let label = ui.label("Name of the saved filter");
+        let field = ui
+            .add(egui::TextEdit::singleline(name).desired_width(160.0))
+            .labelled_by(label.id);
+        let named = name.trim().to_owned();
+        let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let clicked = ui
+            .add_enabled(!named.is_empty(), egui::Button::new("Save filter"))
+            .clicked();
+        if (clicked || entered) && !named.is_empty() {
+            self.saved_filters.insert(named, self.spec.to_text());
+            events.push(ViewEvent::SavedFiltersChanged(self.saved_filters.clone()));
+            self.saving = None;
+        } else if ui.button("Cancel").clicked() {
+            self.saving = None;
         }
     }
 
@@ -1372,6 +1776,50 @@ impl LogView {
     }
 
     /// The text form of the filter. Returns whether the spec changed.
+    /// While "More" is closed, the fields it holds that are set, each with a
+    /// button that removes it, and **Clear filter** whenever any filter is
+    /// set (#634): a filtered view never looks like the whole log. Returns
+    /// whether the spec changed.
+    fn summary(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.spec.is_default() {
+            return false;
+        }
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(root) = self.spec.root.clone()
+                && removable(ui, &format!("Watch: {root}"))
+            {
+                self.spec.root = None;
+                changed = true;
+            }
+            if let Some(folder) = self.spec.subtree.clone()
+                && removable(ui, &format!("In {folder}"))
+            {
+                self.spec.subtree = None;
+                changed = true;
+            }
+            if let Some((kind, text)) = self.spec.pattern.clone() {
+                let shown = match kind {
+                    PatternKind::Glob => format!("glob: {text}"),
+                    PatternKind::Regex => format!("re: {text}"),
+                };
+                if removable(ui, &shown) {
+                    self.spec.pattern = None;
+                    changed = true;
+                }
+            }
+            if ui.button("Clear filter").clicked() {
+                self.spec = FilterSpec::default();
+                self.sync_range_fields();
+                changed = true;
+            }
+        });
+        if changed {
+            self.text = self.spec.to_text();
+        }
+        changed
+    }
+
     fn text_row(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -1478,13 +1926,23 @@ impl LogView {
             return;
         }
         self.folds = if self.compact {
-            Folds::build_ordered(
+            LiveFolds::update(
+                &mut self.live_folds,
                 self.timeline.iter(),
-                self.timeline.display_top(),
-                &self.expanded,
-                self.timeline.order(),
-            )
+                (self.generation, self.coalesce_ms),
+            );
+            self.live_folds
+                .as_ref()
+                .map_or_else(Folds::default, |live| {
+                    live.folds(
+                        self.timeline.iter(),
+                        self.timeline.display_top(),
+                        &self.expanded,
+                        self.timeline.order(),
+                    )
+                })
         } else {
+            self.live_folds = None;
             Folds::default()
         };
         // Only the heads that are still there stay opened.
@@ -1541,14 +1999,16 @@ impl LogView {
                     .range(48.0..=col.max_width())
             })
             .collect();
+        // The table is given the shown rows only: a folded row would still
+        // cost it a row and a cell `Ui` each frame (#655).
         let mut table = Table::new()
             .id_salt("events")
-            .num_rows(self.timeline.total())
+            .num_rows(self.timeline.total().saturating_sub(self.folds.folded()))
             .columns(columns)
             .headers(vec![HeaderRow::new(HEADER_HEIGHT)])
             .auto_size_mode(AutoSizeMode::Always);
         if let Some((row, align)) = self.scroll_to.take() {
-            table = table.scroll_to_row(row, Some(align));
+            table = table.scroll_to_row(self.folds.raw_to_shown(row), Some(align));
         }
         let table_id = table.get_id(ui);
         if !self.widths.is_empty() && TableState::load(ui.ctx(), table_id).is_none() {
@@ -1566,6 +2026,7 @@ impl LogView {
             }
             .store(ui.ctx(), table_id);
         }
+        self.grid_rect = Some(ui.available_rect_before_wrap());
         let mut toggle = None;
         let mut flip_order = false;
         let mut grid = Grid {
@@ -1580,6 +2041,8 @@ impl LogView {
             visible: &mut self.visible,
             frozen: self.reloading,
             action: &mut self.action,
+            key_menu: &mut self.key_menu,
+            focus_row: &mut self.focus_row,
             folds: &self.folds,
             toggle: &mut toggle,
             order: self.order,
@@ -1613,6 +2076,19 @@ impl LogView {
     /// Takes over the widths the user dragged to and reports them once they
     /// have been still for a moment (#347).
     fn note_widths(&mut self, ui: &egui::Ui, table_id: egui::Id, events: &mut Vec<ViewEvent>) {
+        // egui_table's column edges take the focus and have no name: give
+        // them one (#633).
+        for col in &self.columns {
+            if let Some(edge) = ui.read_response(table_id.with(col.id()).with("resize")) {
+                edge.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Splitter,
+                        true,
+                        format!("Resize the {} column", col.title()),
+                    )
+                });
+            }
+        }
         let now = Instant::now();
         // Only a drag of a column edge (or a double click that fits it) is
         // the user's doing; egui_table also moves widths with the window.
@@ -1640,9 +2116,26 @@ impl LogView {
         let Some(text) = self.follow.pill() else {
             return;
         };
+        let Some(grid) = self.grid_rect else {
+            return;
+        };
+        // Inside the grid, at the end the new rows arrive at: below the
+        // header when the newest are on top, at the bottom in oldest-first
+        // order; never over the filter bar (#631).
+        let (pivot, at) = match self.order {
+            Order::Descending => (
+                egui::Align2::CENTER_TOP,
+                grid.center_top() + egui::vec2(0.0, HEADER_HEIGHT + PILL_GAP),
+            ),
+            Order::Ascending => (
+                egui::Align2::CENTER_BOTTOM,
+                grid.center_bottom() - egui::vec2(0.0, PILL_GAP),
+            ),
+        };
         let mut clicked = false;
         egui::Area::new(egui::Id::unique("new-events"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+            .pivot(pivot)
+            .fixed_pos(at)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 clicked = ui.button(text).clicked();
@@ -1650,6 +2143,12 @@ impl LogView {
         if clicked {
             self.resume();
         }
+    }
+
+    /// Whether the Log tab is shown. While it is not, the tail only counts
+    /// and wakes nobody (#664).
+    pub const fn set_shown(&mut self, shown: bool) {
+        self.shown = shown;
     }
 
     /// Back to the newest rows, following again.
@@ -1703,6 +2202,15 @@ fn span_menu(ui: &mut egui::Ui, span: &mut Span, custom: &mut bool) -> bool {
 }
 
 /// The table's delegate: borrows what a frame needs from the view.
+/// A row menu opened from the keyboard: for which row, where (fixed when it
+/// is first drawn), and whether it still has to be opened.
+#[derive(Debug, Clone, Copy)]
+struct KeyMenu {
+    row: u64,
+    at: Option<egui::Pos2>,
+    fresh: bool,
+}
+
 struct Grid<'a> {
     timeline: &'a mut Timeline<GridRow>,
     worker: &'a Worker,
@@ -1717,6 +2225,10 @@ struct Grid<'a> {
     frozen: bool,
     /// Where a context menu leaves what the user asked for.
     action: &'a mut Option<RowAction>,
+    /// A row menu opened from the keyboard.
+    key_menu: &'a mut Option<KeyMenu>,
+    /// The cursor row is to take the keyboard focus.
+    focus_row: &'a mut bool,
     /// The groups folded in the held rows (none in the raw view).
     folds: &'a Folds,
     /// The head whose group the user opened or closed.
@@ -1730,6 +2242,113 @@ struct Grid<'a> {
     pinned: bool,
 }
 
+impl Grid<'_> {
+    /// What the row menu of `cell` needs: whether the keyboard opened it,
+    /// and how many rows are selected and held.
+    fn menu_facts(&self, cell: &CellInfo, row_nr: u64) -> MenuFacts {
+        let range = self.selection.range();
+        MenuFacts {
+            keyed: cell.col_nr == 0
+                && self
+                    .key_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.row == row_nr),
+            many: range
+                .as_ref()
+                .map_or(1, |range| range.end() - range.start() + 1),
+            held: range.as_ref().map_or(1, |range| {
+                held_in(range, self.timeline.top(), self.timeline.len())
+            }),
+        }
+    }
+}
+
+/// What a row menu needs to know about the selection.
+struct MenuFacts {
+    /// The cell is in the first column of the cursor row.
+    keyed: bool,
+    /// Rows selected, and of them held in memory.
+    many: u64,
+    held: u64,
+}
+
+/// The row menu of a cell: on the right mouse button, or from the keyboard
+/// on the cursor row (#632), at the row since there is no pointer position
+/// to open it at.
+fn row_menu_popup(
+    response: &egui::Response,
+    row: &GridRow,
+    facts: &MenuFacts,
+    action: &mut Option<RowAction>,
+    key_menu: &mut Option<KeyMenu>,
+) {
+    let mut popup = egui::Popup::context_menu(response);
+    if facts.keyed
+        && let Some(menu) = key_menu.as_mut()
+    {
+        popup = popup.at_position(*menu.at.get_or_insert(response.rect.left_bottom()));
+        if std::mem::take(&mut menu.fresh) {
+            popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
+        }
+    }
+    let shown = popup.show(|ui| {
+        if let Some(chosen) = row_menu(ui, row, facts.many, facts.held) {
+            *action = Some(chosen);
+        }
+    });
+    if facts.keyed && shown.is_none() {
+        *key_menu = None;
+    }
+}
+
+/// The id of the grid's cursor node.
+fn cursor_id() -> egui::Id {
+    egui::Id::unique("peekbuddy-grid-cursor")
+}
+
+/// The grid's one Tab stop (#633): the cursor row, named by its time, kind
+/// and path and marked selected, so a screen reader says which row the
+/// arrow keys reached. The arrow keys stay with the grid while it has the
+/// focus.
+fn cursor_node(ui: &egui::Ui, rect: egui::Rect, row: &GridRow, take_focus: bool) {
+    let id = cursor_id();
+    let node = ui.interact(rect, id, egui::Sense::FOCUSABLE);
+    let label = format!("{}, {}, {}", row.time, row.kind, row.path);
+    node.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Row, true, &label));
+    // egui would say "toggled"; a row is "selected".
+    ui.ctx()
+        .accesskit_node_builder(id, |builder| builder.set_selected(true));
+    if take_focus {
+        node.request_focus();
+    }
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..egui::EventFilter::default()
+            },
+        );
+    });
+    // egui takes the lock only from the second frame with the focus; until
+    // then an arrow key would move the focus to the next control. Two quick
+    // frames get there before the next key.
+    if take_focus || (node.has_focus() && !ui.memory(|memory| memory.had_focus_last_frame(id))) {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A set filter field with a button that removes it; true when clicked.
+fn removable(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.label(text);
+    let remove = ui.small_button("x");
+    remove.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {text}"))
+    });
+    remove.on_hover_text("Remove this filter").clicked()
+}
+
 fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {
     let visuals = ui.visuals();
     match class {
@@ -1740,14 +2359,34 @@ fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {
     }
 }
 
+impl Grid<'_> {
+    /// The virtual rows behind a range of shown rows of the table (#655).
+    fn raw_range(&self, shown: &Range<u64>) -> Range<u64> {
+        let start = self.folds.shown_to_raw(shown.start);
+        let end = if shown.end > shown.start {
+            self.folds.shown_to_raw(shown.end - 1).saturating_add(1)
+        } else {
+            start
+        };
+        start..end
+    }
+}
+
 impl TableDelegate for Grid<'_> {
     fn prepare(&mut self, info: &PrefetchInfo) {
-        *self.visible = info.visible_rows.clone();
+        let mut visible = self.raw_range(&info.visible_rows);
+        // A folded group can stand for more rows than the island holds: then
+        // it holds what fits from the top of the view, and the rows after it
+        // wait, instead of fetching one end and trimming the other every
+        // frame (#655).
+        let fits = u64::try_from(MAX_ROWS.saturating_sub(2 * PAGE)).unwrap_or(u64::MAX);
+        visible.end = visible.end.min(visible.start.saturating_add(fits));
+        *self.visible = visible.clone();
         if self.frozen {
             return;
         }
-        self.timeline.keep_near(&info.visible_rows);
-        for fetch in self.timeline.plan(&info.visible_rows) {
+        self.timeline.keep_near(&visible);
+        for fetch in self.timeline.plan(&visible) {
             self.worker.send(Job::Page {
                 generation: self.generation,
                 fetch,
@@ -1756,7 +2395,7 @@ impl TableDelegate for Grid<'_> {
             });
         }
         if !self.timeline.is_empty() && !self.pinned {
-            let at_edge = self.timeline.at_follow_edge(&info.visible_rows);
+            let at_edge = self.timeline.at_follow_edge(&visible);
             self.follow.moved(at_edge);
         }
     }
@@ -1771,6 +2410,10 @@ impl TableDelegate for Grid<'_> {
                 .horizontal(|ui| {
                     let title = egui::Label::new(egui::RichText::new(col.title()).strong());
                     let title = ui.add(title.sense(egui::Sense::click()));
+                    // A focusable title is a control with a name (#633).
+                    title.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, col.title())
+                    });
                     let mut hit = title;
                     if !self.order.mark().is_empty() {
                         let mark = egui::Label::new(self.order.mark());
@@ -1793,49 +2436,61 @@ impl TableDelegate for Grid<'_> {
         let Some(col) = self.columns.get(cell.col_nr).copied() else {
             return;
         };
+        // The table counts shown rows; the rest of the view, virtual rows.
+        let row_nr = self.folds.shown_to_raw(cell.row_nr);
         let rect = ui.max_rect();
         if self
             .timeline
-            .row_at(cell.row_nr)
+            .row_at(row_nr)
             .is_some_and(|row| self.folds.of(row.id) == Fold::Folded)
         {
             // Folded away: no height, nothing to draw.
             return;
         }
-        if self.selection.contains(cell.row_nr) {
+        if self.selection.contains(row_nr) {
             ui.painter()
                 .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
+            // The default text colour is 2.2:1 on the dark selection (#637).
+            let text = crate::theme::selected_text(ui.visuals());
+            ui.visuals_mut().override_text_color = Some(text);
         }
-        let Some(row) = self.timeline.row_at(cell.row_nr) else {
+        let Some(row) = self.timeline.row_at(row_nr) else {
             if col == Col::Path || cell.col_nr == 0 {
                 ui.weak("...");
             }
             return;
         };
-        if !self.selection.contains(cell.row_nr)
+        if !self.selection.contains(row_nr)
             && let Some(tint) = row_tint(ui, row.class)
         {
             ui.painter().rect_filled(rect, 0.0, tint);
         }
-        // Before the content, so a button in the cell is on top of it.
+        // Before the content, so a button in the cell is on top of it. A
+        // cell is no Tab stop of its own: the grid has one, the cursor row
+        // (#633).
         let response = ui.interact(
             rect,
-            ui.scope_id().with(("row", cell.row_nr)),
-            egui::Sense::click(),
+            ui.scope_id().with(("row", row_nr)),
+            egui::Sense::CLICK,
         );
+        if cell.col_nr == 0 && self.selection.cursor() == Some(row_nr) {
+            cursor_node(ui, rect, row, std::mem::take(self.focus_row));
+        }
         match col {
             Col::Time => {
                 ui.add(egui::Label::new(&row.time).truncate())
-                    .on_hover_text(&row.time_utc);
+                    .on_hover_ui(|ui| {
+                        ui.label(row.time_utc());
+                    });
             }
             Col::Kind => match self.folds.of(row.id) {
                 Fold::Plain | Fold::Folded => {
-                    ui.add(egui::Label::new(&row.kind).truncate());
+                    ui.add(egui::Label::new(row.kind).truncate());
                 }
                 Fold::Inside => {
                     ui.horizontal(|ui| {
                         ui.add_space(14.0);
-                        ui.add(egui::Label::new(&row.kind).truncate());
+                        ui.add(egui::Label::new(row.kind).truncate());
                     });
                 }
                 Fold::Head {
@@ -1853,7 +2508,7 @@ impl TableDelegate for Grid<'_> {
                         if badge.clicked() {
                             *self.toggle = Some(row.id);
                         }
-                        ui.add(egui::Label::new(&row.kind).truncate());
+                        ui.add(egui::Label::new(row.kind).truncate());
                     });
                 }
             },
@@ -1872,45 +2527,35 @@ impl TableDelegate for Grid<'_> {
         }
         if response.clicked() {
             let shift = ui.input(|input| input.modifiers.shift);
-            self.selection.click(cell.row_nr, shift);
+            self.selection.click(row_nr, shift);
         }
-        if response.secondary_clicked() && !self.selection.contains(cell.row_nr) {
-            self.selection.click(cell.row_nr, false);
+        if response.secondary_clicked() && !self.selection.contains(row_nr) {
+            self.selection.click(row_nr, false);
         }
-        let many = self
-            .selection
-            .range()
-            .map_or(1, |range| range.end() - range.start() + 1);
-        response.context_menu(|ui| {
-            if let Some(action) = row_menu(ui, row, many) {
-                *self.action = Some(action);
-            }
-        });
+        let facts = self.menu_facts(cell, row_nr);
+        row_menu_popup(&response, row, &facts, self.action, self.key_menu);
     }
 
     fn default_row_height(&self) -> f32 {
         ROW_HEIGHT
     }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a scroll offset; the default of egui_table rounds the same way"
-    )]
-    fn row_top_offset(&self, _ctx: &egui::Context, _table_id: egui::Id, row_nr: u64) -> f32 {
-        // Folded rows have no height. Past the held rows the count stops, so
-        // the offset stays a multiple of the row height.
-        self.folds.shown_before(row_nr) as f32 * ROW_HEIGHT
-    }
 }
 
 /// The context menu of a row. Every entry has a name; none opens, reads or
 /// runs the file: only its folder is shown.
-fn row_menu(ui: &mut egui::Ui, row: &GridRow, many: u64) -> Option<RowAction> {
+fn row_menu(ui: &mut egui::Ui, row: &GridRow, many: u64, held: u64) -> Option<RowAction> {
     let mut chosen = None;
     if ui.button("Copy path").clicked() {
         chosen = Some(RowAction::CopyPath(row.path.clone()));
     }
-    let label = if many > 1 {
+    // The label says what is copied: the held rows of the selection (#636).
+    let label = if held < many {
+        format!(
+            "Copy {} loaded of {} rows",
+            group_digits(held),
+            group_digits(many)
+        )
+    } else if many > 1 {
         format!("Copy {} rows", group_digits(many))
     } else {
         String::from("Copy row")

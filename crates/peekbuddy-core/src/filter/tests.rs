@@ -1003,3 +1003,32 @@ fn the_set_of_all_kinds_has_one_bit_per_kind_class() {
     assert_eq!(KindSet::ALL.0 >> 26, 0);
     assert_eq!(KindSet::EMPTY.0, 0);
 }
+
+/// #614: a hidden event is recorded with `EXCLUDED`, a re-included or
+/// unmatched one is left alone, and a dropped one says so.
+#[test]
+fn mark_flags_what_views_hide_and_keeps_the_other_flags() {
+    let set = FilterSet::compile(&[
+        Rule::exclude(Pattern::Glob("node_modules/".into())),
+        Rule::include(Pattern::Glob("node_modules/keep.js".into())),
+        Rule {
+            action: Action::NeverRecord,
+            ..Rule::exclude(Pattern::Glob("*.drop".into()))
+        },
+    ])
+    .unwrap();
+    let mut scratch = Scratch::new();
+    let mut marked = |path: &str| {
+        let mut ev = event(0, Kind::Created, false, Flags::TEMP);
+        let units = w(path);
+        let record = set.mark(&mut ev, WideStr::new(&units), &mut scratch);
+        (record, ev.flags)
+    };
+    assert_eq!(
+        marked(r"node_modules\a.js"),
+        (true, Flags::TEMP.union(Flags::EXCLUDED))
+    );
+    assert_eq!(marked(r"node_modules\keep.js"), (true, Flags::TEMP));
+    assert_eq!(marked(r"src\a.js"), (true, Flags::TEMP));
+    assert!(!marked("x.drop").0);
+}

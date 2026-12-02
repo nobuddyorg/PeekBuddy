@@ -300,21 +300,54 @@ pub struct Stats {
     pub dropped: u64,
 }
 
-/// Per-thread working memory for [`FilterSet::eval`], allocated once.
+/// Per-thread working memory for [`FilterSet::eval`]. It starts empty and
+/// grows to the longest name evaluated, then stays: no allocation after the
+/// first long name, and no 160 KiB for a sink whose names are short or that
+/// has no filter at all (#676).
 #[derive(Debug)]
 pub struct Scratch {
-    units: Box<[u16]>,
-    bytes: Box<[u8]>,
+    units: Vec<u16>,
+    bytes: Vec<u8>,
+    /// The candidate whose folded units and UTF-8 bytes are in the buffers,
+    /// while several sets evaluate one name (#673): its address, length and
+    /// case mode, and the length of the bytes. `None` outside of
+    /// [`Scratch::share_one_name`].
+    prepared: Option<(usize, usize, CaseMode, usize)>,
+    sharing: bool,
 }
 
 impl Scratch {
-    /// Working memory for the longest name.
+    /// Empty working memory.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            units: vec![0; MAX_NAME_UNITS].into_boxed_slice(),
-            bytes: vec![0; max_utf8_len(MAX_NAME_UNITS)].into_boxed_slice(),
+            units: Vec::new(),
+            bytes: Vec::new(),
+            prepared: None,
+            sharing: false,
         }
+    }
+
+    /// Room for a name of `len` units, at most the longest name.
+    fn reserve(&mut self, len: usize) {
+        let len = len.min(MAX_NAME_UNITS);
+        if self.units.len() < len {
+            self.units.resize(len, 0);
+        }
+        let bytes = max_utf8_len(len);
+        if self.bytes.len() < bytes {
+            self.bytes.resize(bytes, 0);
+        }
+    }
+
+    /// Starts the evaluations of one event by several sets: the name is
+    /// folded and converted to UTF-8 once, by the first set, and the others
+    /// match on the same bytes (#673). The caller must call this again for
+    /// the next event, since the name buffer may be reused at the same
+    /// address.
+    pub fn share_one_name(&mut self) {
+        self.sharing = true;
+        self.prepared = None;
     }
 }
 
@@ -695,6 +728,17 @@ impl FilterSet {
             .map_or(self.options.default_case, |&(_, mode)| mode)
     }
 
+    /// Evaluates `ev` as [`FilterSet::eval`] does and marks it: an event a
+    /// rule hides in views gets [`Flags::EXCLUDED`], which the default view
+    /// hides (#614). `false` when the event is never recorded.
+    pub fn mark(&self, ev: &mut Event, name: WideStr<'_>, scratch: &mut Scratch) -> bool {
+        let verdict = self.eval(ev, name, scratch);
+        if verdict.record && !verdict.visible {
+            ev.flags = ev.flags.union(Flags::EXCLUDED);
+        }
+        verdict.record
+    }
+
     /// Evaluates one event whose delivered name is `name`.
     pub fn eval(&self, ev: &Event, name: WideStr<'_>, scratch: &mut Scratch) -> Verdict {
         self.eval_with_resolved(ev, name, None, scratch)
@@ -830,22 +874,41 @@ fn match_candidate(
     best: &mut Option<usize>,
 ) {
     let len = candidate.len();
-    let Some(units) = scratch.units.get_mut(..len) else {
-        return;
-    };
-    match mode {
-        CaseMode::Insensitive => {
-            if fold_upper_into(candidate.units(), units).is_none() {
-                return;
+    let key = (candidate.units().as_ptr().addr(), len, mode);
+    let reuse = scratch.sharing
+        && scratch
+            .prepared
+            .is_some_and(|(at, n, m, _)| (at, n, m) == key);
+    let written = if reuse {
+        scratch.prepared.map_or(0, |(.., written)| written)
+    } else {
+        scratch.prepared = None;
+        scratch.reserve(len);
+        let Some(units) = scratch.units.get_mut(..len) else {
+            return;
+        };
+        match mode {
+            CaseMode::Insensitive => {
+                if fold_upper_into(candidate.units(), units).is_none() {
+                    return;
+                }
             }
+            CaseMode::Sensitive => units.copy_from_slice(candidate.units()),
         }
-        CaseMode::Sensitive => units.copy_from_slice(candidate.units()),
-    }
-    let units: &[u16] = units;
-    let Some(text) = to_lossy_utf8(WideStr::new(units), &mut scratch.bytes) else {
+        let units: &[u16] = units;
+        let Some(text) = to_lossy_utf8(WideStr::new(units), &mut scratch.bytes) else {
+            return;
+        };
+        let written = text.text.len();
+        if scratch.sharing {
+            scratch.prepared = Some((key.0, key.1, key.2, written));
+        }
+        written
+    };
+    let (Some(units), Some(haystack)) = (scratch.units.get(..len), scratch.bytes.get(..written))
+    else {
         return;
     };
-    let haystack = text.text.as_bytes();
     for matcher in [Some(&variant.global), variant.root(ev.root)]
         .into_iter()
         .flatten()

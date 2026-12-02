@@ -122,12 +122,19 @@ pub fn spark_points(values: &[u64], width: f32, height: f32) -> Vec<(f32, f32)> 
         .collect()
 }
 
-/// `HH:00` of an hour, shifted by `offset` seconds from UTC.
+/// `HH:00` of an hour, shifted by `offset` seconds from UTC, with its date
+/// (`2026-10-24 23:00`) when it is not on the local day of `now` (#641).
 #[must_use]
-pub fn hour_label(hour_ts: i64, offset: i32) -> String {
-    let seconds = hour_ts.div_euclid(10_000_000) + i64::from(offset);
+pub fn hour_label(hour_ts: i64, offset: i32, now: i64) -> String {
+    let local = |ts: i64| ts.div_euclid(10_000_000) + i64::from(offset);
+    let seconds = local(hour_ts);
     let hour = seconds.div_euclid(3_600).rem_euclid(24);
-    format!("{hour:02}:00")
+    if seconds.div_euclid(86_400) == local(now).div_euclid(86_400) {
+        format!("{hour:02}:00")
+    } else {
+        let iso = peekbuddy_core::export::iso_local(u64::try_from(hour_ts).unwrap_or(0), offset);
+        format!("{} {hour:02}:00", iso.get(..10).unwrap_or_default())
+    }
 }
 
 /// What the loading thread leaves.
@@ -137,6 +144,9 @@ struct Shared {
     churn: Vec<HourChurn>,
     /// The hour `churn` is for.
     churn_hour: Option<i64>,
+    /// The hour of the oldest event the catalog knows: **Earlier hour** stops
+    /// there (#641).
+    oldest_hour: Option<i64>,
     loading: bool,
     error: Option<String>,
 }
@@ -199,6 +209,7 @@ impl StatsPanel {
         );
         std::thread::spawn(move || {
             let reader = Reader::new(&dir);
+            let oldest_hour = reader.oldest_hour().ok().flatten();
             let counts = reader.hourly_counts(first_hour(now));
             // The latest hour that has anything to show.
             let latest = counts
@@ -209,6 +220,7 @@ impl StatsPanel {
             let churn = hour.map(|hour| reader.hour_churn(hour, TOP));
             let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
             shared.loading = false;
+            shared.oldest_hour = oldest_hour;
             match (counts, churn) {
                 (Ok(counts), Some(Ok(churn))) => {
                     shared.counts = counts;
@@ -237,12 +249,13 @@ impl StatsPanel {
             self.asked = true;
             self.refresh();
         }
-        let (counts, churn, churn_hour, error) = {
+        let (counts, churn, churn_hour, oldest, error) = {
             let shared = self.lock();
             (
                 shared.counts.clone(),
                 shared.churn.clone(),
                 shared.churn_hour,
+                shared.oldest_hour,
                 shared.error.clone(),
             )
         };
@@ -256,14 +269,19 @@ impl StatsPanel {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         let all = series(&counts, self.now());
-        if all.is_empty() {
-            ui.label("No events recorded in the last 24 hours.");
-        }
-        for one in &all {
-            self.spark_row(ui, one);
-        }
-        ui.separator();
-        self.top_lists(ui, &churn, churn_hour);
+        // A few roots push the lists below the window: they scroll (#641).
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if all.is_empty() {
+                    ui.label("No events recorded in the last 24 hours.");
+                }
+                for one in &all {
+                    self.spark_row(ui, one);
+                }
+                ui.separator();
+                self.top_lists(ui, &churn, churn_hour, oldest);
+            });
     }
 
     fn spark_row(&self, ui: &mut egui::Ui, one: &RootSeries) {
@@ -273,6 +291,7 @@ impl StatsPanel {
         let hour = hour_label(
             peak_hour,
             (self.offset)(u64::try_from(peak_hour).unwrap_or(0)),
+            self.now(),
         );
         let root = one.root.strip_prefix(r"\\?\").unwrap_or(&one.root);
         let summary = format!(
@@ -307,7 +326,13 @@ impl StatsPanel {
         });
     }
 
-    fn top_lists(&mut self, ui: &mut egui::Ui, churn: &[HourChurn], hour: Option<i64>) {
+    fn top_lists(
+        &mut self,
+        ui: &mut egui::Ui,
+        churn: &[HourChurn],
+        hour: Option<i64>,
+        oldest: Option<i64>,
+    ) {
         let Some(hour) = hour else {
             ui.label("Nothing to rank yet.");
             return;
@@ -315,14 +340,27 @@ impl StatsPanel {
         ui.horizontal(|ui| {
             ui.strong(format!(
                 "Busiest in the hour from {}",
-                hour_label(hour, (self.offset)(u64::try_from(hour).unwrap_or(0)))
+                hour_label(
+                    hour,
+                    (self.offset)(u64::try_from(hour).unwrap_or(0)),
+                    self.now()
+                )
             ));
-            if ui.button("Earlier hour").clicked() {
+            // The steps stop at the oldest hour with data and at this hour.
+            let earlier = oldest.is_none_or(|oldest| hour > oldest);
+            if ui
+                .add_enabled(earlier, egui::Button::new("Earlier hour"))
+                .clicked()
+            {
                 self.chosen = Some(hour - TICKS_PER_HOUR);
                 self.refresh();
             }
-            if ui.button("Later hour").clicked() {
-                self.chosen = Some(hour + TICKS_PER_HOUR).filter(|h| *h <= hour_of(self.now()));
+            let later = hour < hour_of(self.now());
+            if ui
+                .add_enabled(later, egui::Button::new("Later hour"))
+                .clicked()
+            {
+                self.chosen = Some(hour + TICKS_PER_HOUR);
                 self.refresh();
             }
         });
@@ -332,7 +370,7 @@ impl StatsPanel {
         }
         for one in churn {
             let root = one.root.strip_prefix(r"\\?\").unwrap_or(&one.root);
-            ui.label(egui::RichText::new(root).strong());
+            ui.label(egui::RichText::new(crate::rows::shown_text(root)).strong());
             ui.columns(2, |columns| {
                 if let [paths, exts] = columns {
                     list(paths, "Paths", &one.paths);
@@ -352,7 +390,11 @@ fn list(ui: &mut egui::Ui, title: &str, hits: &[peekbuddy_store::read::stats::Hi
         } else {
             String::new()
         };
-        ui.label(format!("{}  {}{error}", hit.count, hit.label));
+        ui.label(format!(
+            "{}  {}{error}",
+            crate::view::group_digits(hit.count),
+            crate::rows::shown_text(&hit.label)
+        ));
     }
 }
 

@@ -361,6 +361,28 @@ fn viewer_issues(viewer: &super::Viewer) -> Vec<Issue> {
             format!("is longer than {} bytes", super::MAX_FILTER_TEXT),
         ));
     }
+    if viewer.saved_filters.len() > super::MAX_SAVED_FILTERS {
+        out.push(Issue::new(
+            "viewer.saved_filters",
+            format!("at most {} saved filters", super::MAX_SAVED_FILTERS),
+        ));
+    }
+    for (name, text) in &viewer.saved_filters {
+        let key = format!("viewer.saved_filters.{name}");
+        let chars = name.trim().chars().count();
+        if chars == 0 || chars > super::MAX_SAVED_FILTER_NAME {
+            out.push(Issue::new(
+                key.clone(),
+                format!("a name of 1 to {} characters", super::MAX_SAVED_FILTER_NAME),
+            ));
+        }
+        if text.len() > super::MAX_FILTER_TEXT {
+            out.push(Issue::new(
+                key,
+                format!("is longer than {} bytes", super::MAX_FILTER_TEXT),
+            ));
+        }
+    }
     out
 }
 

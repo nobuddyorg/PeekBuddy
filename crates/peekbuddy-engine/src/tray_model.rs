@@ -44,6 +44,11 @@ pub struct TrayState {
     pub rate: f64,
     /// The watches, in settings order.
     pub watches: Vec<WatchEntry>,
+    /// What is wrong, in a few words, when something the user must fix is
+    /// (a settings file the engine cannot use, #618).
+    pub problem: Option<String>,
+    /// The local time a timed pause ends, as `14:30` (#648).
+    pub paused_until: Option<String>,
 }
 
 impl Default for TrayState {
@@ -52,6 +57,8 @@ impl Default for TrayState {
             health: Health::Live,
             rate: 0.0,
             watches: Vec::new(),
+            problem: None,
+            paused_until: None,
         }
     }
 }
@@ -74,6 +81,80 @@ pub enum IconId {
     Paused,
     /// Needs attention.
     Problem,
+}
+
+/// One watch as the tray's health sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchHealth {
+    /// The menu label of the watch.
+    pub label: String,
+    /// Its lifecycle state.
+    pub state: peekbuddy_core::event::WatchState,
+    /// Whether the running capture holds it.
+    pub armed: bool,
+}
+
+/// The health of the engine and, when it needs a look, why (#621):
+/// a settings file the engine cannot use, a store that cannot write, a lost
+/// or locked watch, or nothing watched is a problem; an overflow or a
+/// reconcile is a gap; every watch paused by the user is paused.
+#[must_use]
+pub fn assess(
+    watches: &[WatchHealth],
+    store_failing: bool,
+    settings_problem: Option<&str>,
+) -> (Health, Option<String>) {
+    use peekbuddy_core::event::WatchState;
+
+    if let Some(problem) = settings_problem {
+        return (Health::Problem, Some(problem.to_owned()));
+    }
+    if store_failing {
+        return (
+            Health::Problem,
+            Some(String::from(
+                "The log cannot be written (the disk is full or read-only)",
+            )),
+        );
+    }
+    for watch in watches.iter().filter(|watch| watch.armed) {
+        let why = match watch.state {
+            WatchState::Lost => "is lost",
+            WatchState::SuspendedQueryRemove => "is on a drive that is being removed",
+            WatchState::SuspendedLocked => "is on a locked drive",
+            _ => continue,
+        };
+        return (
+            Health::Problem,
+            Some(format!("Watch {} {why}", watch.label)),
+        );
+    }
+    if watches.is_empty() {
+        return (
+            Health::Problem,
+            Some(String::from(
+                "Nothing is watched: open PeekBuddy to add a folder",
+            )),
+        );
+    }
+    if watches.iter().any(|watch| {
+        watch.armed
+            && matches!(
+                watch.state,
+                WatchState::Overflowed | WatchState::Reconciling
+            )
+    }) {
+        return (Health::Gap, None);
+    }
+    let armed: Vec<&WatchHealth> = watches.iter().filter(|watch| watch.armed).collect();
+    if !armed.is_empty()
+        && armed
+            .iter()
+            .all(|watch| watch.state == WatchState::SuspendedByUser)
+    {
+        return (Health::Paused, None);
+    }
+    (Health::Live, None)
 }
 
 /// The icon for `state`. A gap shows the problem icon: it needs a look.
@@ -126,10 +207,15 @@ pub fn truncate_units(text: &str, max_units: usize) -> String {
 }
 
 /// The tooltip: `PeekBuddy - Live - 1.2k ev/s` while events flow, `PeekBuddy -
-/// Live` when idle. Fits `szTip`.
+/// Live` when idle, `PeekBuddy - Problem - <what>` when the user must fix
+/// something. Fits `szTip`.
 #[must_use]
 pub fn tooltip(state: &TrayState) -> String {
-    let text = if state.rate >= 0.5 && state.health == Health::Live {
+    let text = if let Some(problem) = &state.problem {
+        format!("PeekBuddy - Problem - {problem}")
+    } else if let (Health::Paused, Some(until)) = (state.health, &state.paused_until) {
+        format!("PeekBuddy - Paused until {until}")
+    } else if state.rate >= 0.5 && state.health == Health::Live {
         format!(
             "PeekBuddy - {} - {}",
             state.health.word(),
@@ -146,8 +232,12 @@ pub fn tooltip(state: &TrayState) -> String {
 pub enum Command {
     /// Open or focus the viewer (default item, left click).
     OpenViewer,
-    /// Pause every watch.
+    /// Pause every watch until the user resumes.
     PauseAll,
+    /// Pause every watch for 15 minutes (#648).
+    PauseQuarterHour,
+    /// Pause every watch for an hour (#648).
+    PauseHour,
     /// Resume every watch.
     ResumeAll,
     /// Toggle one watch by its index in the settings.
@@ -160,6 +250,9 @@ pub enum Command {
     MarkNow,
     /// Shut the engine down.
     Quit,
+    /// Look at the engine's health again: posted by the threads that see a
+    /// watch, a pause or the store change (#621). Not on the menu.
+    Refresh,
 }
 
 const ID_OPEN: u32 = 1;
@@ -169,6 +262,28 @@ const ID_DATA: u32 = 4;
 const ID_SETTINGS: u32 = 5;
 const ID_QUIT: u32 = 6;
 const ID_MARK: u32 = 7;
+const ID_REFRESH: u32 = 8;
+const ID_PAUSE_QUARTER: u32 = 9;
+const ID_PAUSE_HOUR: u32 = 10;
+
+/// The length of a timed pause in words: `15 minutes`, `1 hour`.
+#[must_use]
+pub fn span(seconds: u32) -> String {
+    let plural = |count: u32, unit: &str| {
+        if count == 1 {
+            format!("1 {unit}")
+        } else {
+            format!("{count} {unit}s")
+        }
+    };
+    if seconds.is_multiple_of(3_600) {
+        plural(seconds / 3_600, "hour")
+    } else if seconds.is_multiple_of(60) {
+        plural(seconds / 60, "minute")
+    } else {
+        plural(seconds, "second")
+    }
+}
 const ID_WATCH_BASE: u32 = 100;
 const ID_WATCH_END: u32 = ID_WATCH_BASE + 100;
 /// Most watches the submenu lists.
@@ -181,11 +296,14 @@ impl Command {
         match self {
             Self::OpenViewer => ID_OPEN,
             Self::PauseAll => ID_PAUSE_ALL,
+            Self::PauseQuarterHour => ID_PAUSE_QUARTER,
+            Self::PauseHour => ID_PAUSE_HOUR,
             Self::ResumeAll => ID_RESUME_ALL,
             Self::OpenDataFolder => ID_DATA,
             Self::OpenSettings => ID_SETTINGS,
             Self::Quit => ID_QUIT,
             Self::MarkNow => ID_MARK,
+            Self::Refresh => ID_REFRESH,
             Self::ToggleWatch(index) => {
                 ID_WATCH_BASE + u32::try_from(index.min(MAX_MENU_WATCHES)).unwrap_or(0)
             }
@@ -198,11 +316,14 @@ impl Command {
         match id {
             ID_OPEN => Some(Self::OpenViewer),
             ID_PAUSE_ALL => Some(Self::PauseAll),
+            ID_PAUSE_QUARTER => Some(Self::PauseQuarterHour),
+            ID_PAUSE_HOUR => Some(Self::PauseHour),
             ID_RESUME_ALL => Some(Self::ResumeAll),
             ID_DATA => Some(Self::OpenDataFolder),
             ID_SETTINGS => Some(Self::OpenSettings),
             ID_QUIT => Some(Self::Quit),
             ID_MARK => Some(Self::MarkNow),
+            ID_REFRESH => Some(Self::Refresh),
             other if (ID_WATCH_BASE..ID_WATCH_END).contains(&other) => {
                 Some(Self::ToggleWatch((other - ID_WATCH_BASE) as usize))
             }
@@ -258,10 +379,20 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
     if let MenuItem::Item { default, .. } = &mut open {
         *default = true;
     }
+    // A pause for a while resumes by itself: nobody loses hours of history
+    // to a pause they forgot (#648).
     let pause = if state.all_paused() {
         item(Command::ResumeAll, "Resume all")
     } else {
-        item(Command::PauseAll, "Pause all")
+        MenuItem::Submenu {
+            label: String::from("Pause all"),
+            items: vec![
+                item(Command::PauseQuarterHour, "For 15 minutes"),
+                item(Command::PauseHour, "For 1 hour"),
+                item(Command::PauseAll, "Until I resume"),
+            ],
+            enabled: true,
+        }
     };
     let watches: Vec<MenuItem> = state
         .watches
@@ -276,8 +407,19 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
             enabled: true,
         })
         .collect();
-    vec![
-        open,
+    let mut items = vec![open];
+    // What is wrong, first (#618, #621): a settings problem and a crash
+    // point to the data folder, the rest to the viewer.
+    if let Some(problem) = &state.problem {
+        let command = if problem.starts_with("settings.toml") || problem.starts_with("The last run")
+        {
+            Command::OpenDataFolder
+        } else {
+            Command::OpenViewer
+        };
+        items.push(item(command, &truncate_units(problem, 60)));
+    }
+    items.extend([
         MenuItem::Separator,
         pause,
         MenuItem::Submenu {
@@ -291,7 +433,8 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
         item(Command::OpenSettings, "Settings"),
         MenuItem::Separator,
         item(Command::Quit, "Quit"),
-    ]
+    ]);
+    items
 }
 
 /// The effects a tray command can have. The engine implements it with real
@@ -299,6 +442,9 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
 pub trait Actions {
     /// Open the viewer, or focus the running one.
     fn open_viewer(&mut self);
+    /// Open the viewer on its Settings tab, or switch the open one to it
+    /// (#629).
+    fn open_settings(&mut self);
     /// Show the data folder in Explorer.
     fn open_data_folder(&mut self);
     /// Shut the engine down.
@@ -309,6 +455,11 @@ pub trait Actions {
     fn watch_paused(&mut self, index: usize, paused: bool);
     /// Every watch was paused or resumed at once (not persisted).
     fn all_paused(&mut self, paused: bool);
+    /// Every watch was paused for `seconds`, then to resume by itself.
+    fn all_paused_for(&mut self, seconds: u32) {
+        let _ = seconds;
+        self.all_paused(true);
+    }
     /// Whether watch `index` is paused on its own switch, when the effects
     /// know (a global resume leaves such a watch paused).
     fn own_paused(&self, _index: usize) -> Option<bool> {
@@ -321,7 +472,12 @@ pub trait Actions {
 /// tray click and a posted `WM_COMMAND` all come through here.
 pub fn dispatch(state: &mut TrayState, command: Command, actions: &mut dyn Actions) -> bool {
     match command {
-        Command::OpenViewer | Command::OpenSettings => {
+        Command::Refresh => true,
+        Command::OpenSettings => {
+            actions.open_settings();
+            false
+        }
+        Command::OpenViewer => {
             actions.open_viewer();
             false
         }
@@ -337,9 +493,13 @@ pub fn dispatch(state: &mut TrayState, command: Command, actions: &mut dyn Actio
             actions.mark_now();
             false
         }
-        Command::PauseAll | Command::ResumeAll => {
-            let paused = command == Command::PauseAll;
-            actions.all_paused(paused);
+        Command::PauseAll | Command::ResumeAll | Command::PauseQuarterHour | Command::PauseHour => {
+            let paused = command != Command::ResumeAll;
+            match command {
+                Command::PauseQuarterHour => actions.all_paused_for(15 * 60),
+                Command::PauseHour => actions.all_paused_for(60 * 60),
+                _ => actions.all_paused(paused),
+            }
             for (index, watch) in state.watches.iter_mut().enumerate() {
                 watch.paused = paused || actions.own_paused(index).unwrap_or(false);
             }
@@ -461,6 +621,7 @@ mod tests {
     fn state(health: Health, watches: &[(&str, bool)]) -> TrayState {
         TrayState {
             health,
+            problem: None,
             rate: 0.0,
             watches: watches
                 .iter()
@@ -469,6 +630,7 @@ mod tests {
                     paused: *paused,
                 })
                 .collect(),
+            paused_until: None,
         }
     }
 
@@ -523,6 +685,8 @@ mod tests {
             health: Health::Live,
             rate: 1.0e12,
             watches: Vec::new(),
+            problem: None,
+            paused_until: None,
         };
         assert!(tooltip(&long).encode_utf16().count() < TIP_UNITS);
         assert_eq!(truncate_units("", 0), "");
@@ -555,7 +719,7 @@ mod tests {
             [
                 "Open PeekBuddy",
                 "-",
-                "Pause all",
+                "Pause all >",
                 "Watches >",
                 "Mark now",
                 "-",
@@ -585,7 +749,7 @@ mod tests {
         let paused = state(Health::Live, &[("A", true), ("B", true)]);
         assert_eq!(labels(&menu(&paused))[2], "Resume all");
         let mixed = state(Health::Live, &[("A", true), ("B", false)]);
-        assert_eq!(labels(&menu(&mixed))[2], "Pause all");
+        assert_eq!(labels(&menu(&mixed))[2], "Pause all >");
         let none = state(Health::Live, &[]);
         let items = menu(&none);
         assert!(matches!(
@@ -628,7 +792,7 @@ mod tests {
         let big = state(Health::Live, &[("w", false); 3]);
         let mut found = Vec::new();
         ids(&menu(&big), &mut found);
-        assert_eq!(found.len(), 9);
+        assert_eq!(found.len(), 11);
         assert!(found.iter().all(|id| Command::from_id(*id).is_some()));
     }
 
@@ -674,6 +838,9 @@ mod tests {
         fn open_viewer(&mut self) {
             self.calls.push(String::from("viewer"));
         }
+        fn open_settings(&mut self) {
+            self.calls.push(String::from("settings"));
+        }
         fn open_data_folder(&mut self) {
             self.calls.push(String::from("folder"));
         }
@@ -688,6 +855,57 @@ mod tests {
         }
         fn all_paused(&mut self, paused: bool) {
             self.calls.push(format!("all paused={paused}"));
+        }
+        fn all_paused_for(&mut self, seconds: u32) {
+            self.calls.push(format!("all paused for {seconds} s"));
+        }
+    }
+
+    /// #648: "Pause all" offers a while, which resumes by itself, and the
+    /// tooltip says until when.
+    #[test]
+    fn pause_all_offers_a_while_and_the_tooltip_says_until_when() {
+        let items = menu(&state(Health::Live, &[("A", false)]));
+        let MenuItem::Submenu { items: pause, .. } = &items[2] else {
+            panic!("no pause submenu: {:?}", labels(&items));
+        };
+        assert_eq!(
+            labels(pause),
+            ["For 15 minutes", "For 1 hour", "Until I resume"]
+        );
+        let mut paused = state(Health::Live, &[("A", false)]);
+        let mut actions = Recorder::default();
+        assert!(super::dispatch(
+            &mut paused,
+            Command::PauseQuarterHour,
+            &mut actions
+        ));
+        assert!(super::dispatch(
+            &mut paused,
+            Command::PauseHour,
+            &mut actions
+        ));
+        assert_eq!(
+            actions.calls,
+            ["all paused for 900 s", "all paused for 3600 s"]
+        );
+        assert_eq!(paused.health, Health::Paused);
+        assert!(paused.watches.iter().all(|watch| watch.paused));
+        paused.paused_until = Some(String::from("14:30"));
+        assert_eq!(tooltip(&paused), "PeekBuddy - Paused until 14:30");
+        paused.paused_until = None;
+        assert_eq!(tooltip(&paused), "PeekBuddy - Paused");
+        for (seconds, words) in [
+            (900, "15 minutes"),
+            (3_600, "1 hour"),
+            (7_200, "2 hours"),
+            (60, "1 minute"),
+            (90, "90 seconds"),
+        ] {
+            assert_eq!(super::span(seconds), words);
+        }
+        for command in [Command::PauseQuarterHour, Command::PauseHour] {
+            assert_eq!(Command::from_id(command.id()), Some(command));
         }
     }
 
@@ -706,7 +924,7 @@ mod tests {
         }
         assert_eq!(
             actions.calls,
-            ["viewer", "viewer", "folder", "mark", "quit"]
+            ["viewer", "settings", "folder", "mark", "quit"]
         );
     }
 
@@ -756,5 +974,100 @@ mod tests {
         let mut problem = self::state(Health::Problem, &[("A", false)]);
         super::dispatch(&mut problem, Command::PauseAll, &mut actions);
         assert_eq!(problem.health, Health::Problem);
+    }
+
+    /// #618: a settings problem is in the tooltip and on a menu line of its
+    /// own that opens the data folder.
+    #[test]
+    fn a_settings_problem_is_named_in_the_tooltip_and_the_menu() {
+        let mut broken = state(Health::Problem, &[]);
+        broken.problem = Some(String::from(
+            "settings.toml 3:1: unknown key `autostrat`, did you mean `autostart`?",
+        ));
+        let tip = tooltip(&broken);
+        assert!(
+            tip.starts_with("PeekBuddy - Problem - settings.toml 3:1"),
+            "{tip}"
+        );
+        assert!(tip.encode_utf16().count() < TIP_UNITS);
+        let items = menu(&broken);
+        assert!(matches!(
+            items.get(1),
+            Some(MenuItem::Item { id, label, .. })
+                if *id == Command::OpenDataFolder.id() && label.starts_with("settings.toml 3:1")
+        ));
+        // Without a problem the line is not there.
+        let fine = state(Health::Live, &[]);
+        assert!(!menu(&fine).iter().any(|item| matches!(
+            item,
+            MenuItem::Item { label, .. } if label.contains("settings.toml")
+        )));
+    }
+
+    /// #621: health follows the watches, the store and the settings.
+    #[test]
+    fn health_follows_the_watches_the_store_and_the_settings() {
+        use peekbuddy_core::event::WatchState;
+
+        use super::{WatchHealth, assess};
+
+        let watch = |state: WatchState| WatchHealth {
+            label: String::from(r"D:\x"),
+            state,
+            armed: true,
+        };
+        assert_eq!(
+            assess(&[watch(WatchState::Live)], false, None),
+            (Health::Live, None)
+        );
+        assert_eq!(
+            assess(&[watch(WatchState::SuspendedByUser)], false, None),
+            (Health::Paused, None)
+        );
+        assert_eq!(
+            assess(
+                &[watch(WatchState::Live), watch(WatchState::Overflowed)],
+                false,
+                None
+            ),
+            (Health::Gap, None)
+        );
+        let (health, why) = assess(&[watch(WatchState::Lost)], false, None);
+        assert_eq!(health, Health::Problem);
+        assert_eq!(why.as_deref(), Some(r"Watch D:\x is lost"));
+        assert_eq!(
+            assess(&[watch(WatchState::Live)], true, None).0,
+            Health::Problem
+        );
+        assert_eq!(assess(&[], false, None).0, Health::Problem);
+        assert_eq!(
+            assess(
+                &[watch(WatchState::Live)],
+                false,
+                Some("settings.toml 1:1: bad")
+            )
+            .1,
+            Some(String::from("settings.toml 1:1: bad"))
+        );
+        // A watch the capture does not hold yet does not count as lost.
+        let waiting = WatchHealth {
+            armed: false,
+            ..watch(WatchState::Lost)
+        };
+        assert_eq!(
+            assess(&[waiting, watch(WatchState::Live)], false, None),
+            (Health::Live, None)
+        );
+        // A problem other than the settings opens the viewer.
+        let mut lost = state(Health::Problem, &[]);
+        lost.problem = Some(String::from(r"Watch D:\x is lost"));
+        assert!(matches!(
+            menu(&lost).get(1),
+            Some(MenuItem::Item { id, .. }) if *id == Command::OpenViewer.id()
+        ));
+        assert_eq!(
+            Command::from_id(Command::Refresh.id()),
+            Some(Command::Refresh)
+        );
     }
 }

@@ -82,9 +82,21 @@ failed query without a query, repeated mounts. A signal that means nothing in
 the current state is ignored without a row. While the user has a watch paused,
 no volume event un-pauses it.
 
+## The tray follows
+
+Every transition posts a refresh to the engine's window (no timer), and the
+tray looks at all watches, the store and the settings again (#621): a lost
+watch, one on a drive being removed or locked, a store that cannot write, a
+settings file the engine cannot use and nothing watched are a problem (red
+icon, the reason in the tooltip and as the first menu line, one balloon when
+it starts); an overflow or a reconcile is a gap; every watch paused is paused.
+A crash of the previous run is shown until the menu was opened once.
+
 ## Not done yet
 
-A slow health timer for UNC roots (the one periodic timer the wake budget
-allows), a `WatchState` message to a connected viewer, and the detach and
+A `WatchState` message to a connected viewer, and the detach and
 attach test on a virtual disk running on a schedule (it exists and is skipped
 unless `PEEKBUDDY_VHD_TESTS=1` on an elevated machine).
+
+Network folders (UNC paths) are not supported, so there is no health timer
+for them either.

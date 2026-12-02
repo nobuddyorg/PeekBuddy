@@ -74,11 +74,36 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   backing off to 1 s when nothing happens, one small keyset query each. It
   wakes the UI only when rows arrive, so an idle viewer paints no frame. A
   batch that skips ids (a dropped frame, once the engine pushes) is refused and
-  asked for again from the newest id seen.
+  asked for again from the newest id seen. Rows are formatted only for a Log
+  tab that follows the newest rows (#664). Scrolled away, the worker reads
+  only the ids and tells their count at most once a second. While another
+  tab is shown it keeps the count and wakes nothing, and back on the Log tab a
+  view that followed jumps to the newest rows.
 - **Follow mode.** At the newest row new rows appear at the top. Scrolling away
   stops following; new rows are then only counted ("5 new events"), so the view
-  never moves under the pointer. Clicking the pill, or scrolling back to the
-  top, follows again.
+  never moves under the pointer. The pill sits inside the grid at the end new
+  rows arrive at: below the header, or at the bottom in oldest-first order.
+  Clicking it, or scrolling back to the newest row, follows again.
+- **Time spans.** "Last 5 minutes", "Last hour" and "Today" start where they
+  were applied, and the filter bar says where ("since 2026-10-26 14:05:12").
+  "Today" moves on by itself at local midnight. A From or To is read with the UTC offset of its own date, so a
+  date across a daylight-saving change matches the Time column.
+- **Saved filters.** The menu next to **Columns** lists the filters saved by
+  name; a click applies one. **Save current as...** asks for a name and saves
+  the filter as its text form; **Remove** lets go of one. They are kept in
+  `[viewer.saved_filters]`. A saved line this build cannot read is listed as
+  "(cannot be read)", with the reason on hover, and kept (#647).
+- **Esc** clears the search, unless it closes an open menu or popup.
+- **Keys.** Ctrl+F puts the cursor in the search box (its hint says so),
+  Ctrl+M makes a marker from every tab, and its answer stands in the status
+  line at the bottom wherever you are. **Ctrl +** and **Ctrl -** zoom the whole
+  window, **Ctrl 0** goes back to 100 %; the zoom is not remembered between
+  runs (#646).
+- **A failed read** says why and offers **Retry**, which reads the same view
+  again; an export that cannot start says why in the bar (#646).
+- **Units.** Sizes count in 1024s everywhere: the grid's KB and MB, the disk
+  use in Settings and the `[store] max_total_mb` cap. Counts are grouped by
+  thousands in the Log, Changes and Stats (#646).
 - **Rows.** Names are display-escaped (F17): a right-to-left override or a lone
   surrogate shows as `\u{202E}` or `\u{D800}`, and the row carries a `!`
   badge. The kind is a symbol plus a word, gap rows are tinted and say "Gap:",
@@ -93,18 +118,28 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   derived-view rules of `peekbuddy-core` and are found among the rows the grid
   holds, at most 12,800, so a group at the edge of that window can be folded
   only as far as the window sees it. The scrollbar keeps counting raw rows, so
-  the total says "about". Folded rows have no height; the arrow keys skip
-  them. The toggle is not saved between runs.
+  the total says "about". Folded rows are not drawn at all (the table is
+  given the shown rows only, #655); the arrow keys skip them. New rows at
+  the newest end are fed to the grouping as they arrive instead of grouping
+  every held row again (#659); rows that land at the old end, a jump or a
+  new filter group the held rows again. The toggle is saved in
+  `[viewer] compact`.
+- **Order and widths.** A click on the Time header flips between newest first
+  and oldest first (saved in `[viewer] oldest_first`). Dragging a column edge
+  resizes it; the widths are saved in `[viewer.column_widths]`.
 - **Keys.** Arrows, Page Up/Down, Home and End move the selection; Shift
   extends it; the view follows the cursor. The column chooser (Columns menu)
   is saved in `[view] columns`.
 
 ## Row actions and the details pane
 
-Right-click a row (or select it and press the menu key) for its actions:
+Right-click a row (or select it and press the menu key or Shift+F10) for its actions:
 
 - **Copy path**, **Copy row** (or **Copy N rows**): the rows as tab-separated
-  text with a header; `Ctrl+C` does the same. Tabs, line ends and control
+  text with a header; `Ctrl+C` does the same, and does nothing without a
+  selection. Only the rows the viewer holds can be copied: for a selection
+  larger than that the menu says **Copy N loaded of M rows** and the status line
+  says how many were copied; **Export** writes a whole range. Tabs, line ends and control
   characters in a name are written as `\t`, `\n`, `\u{..}`, so every row has
   exactly the columns of the header; backslashes are left alone, so a copied
   path still pastes as a path.
@@ -136,9 +171,6 @@ blocked) and **Cancel hash** stops it at the next block. A cloud placeholder
 so asking for a hash never downloads a file; the pane says so instead. The
 digest is shown in lowercase hex and **Copy hash** puts it on the clipboard;
 `Get-FileHash` prints the same digits in uppercase. Folders have no button.
-
-Not in this version: the compact view (derived groups, #41; the grid shows one
-row per stored record), ascending order, and saved column widths.
 
 ## Changes
 
@@ -186,7 +218,8 @@ only sends the path; the engine decides (see [IPC](ipc.md)): the data
 directory, the exports folder and anything in them are refused with a message,
 a whole drive asks for a second click ("Add anyway"), a network folder or a
 folder inside another watch is added with a word about it. **Remove** asks
-first and says that the rows already recorded stay.
+first and says that the rows already recorded stay, and which notification
+rules it deletes (those that name only this watch) or changes.
 
 A new watch is saved and armed at once: it is listed **Live** within seconds
 and records from then on, while its first scan (the baseline) runs in the
@@ -204,8 +237,11 @@ note when a picked folder is itself a junction.
 ## Settings and the first-run screens
 
 The **Settings** tab has the retention caps (days, megabytes, rows; empty means
-no cap), the coalescing window of the compact view (50 to 500 ms; it only
-changes how rows are grouped, never what is stored), the view presets (all of
+no cap; a save that sets a cap or lowers one first asks **Delete history?**,
+naming what each such cap deletes and how much the log uses now, and Cancel
+keeps the form), the coalescing window of the compact view (50 to 500 ms, 150 by
+default: changes of one file closer together than that fold into one group; a
+save regroups the open view; it never changes what is stored), the view presets (all of
 them "hidden in view (recorded)"), the theme (applied at once after a save),
 the autostart switch (off unless ticked; the engine's answer says when Task
 Manager has switched the entry off), the data folder with **Open folder**, the
@@ -217,8 +253,9 @@ validates, writes it atomically and answers; a refusal is shown under the form
 and next to the field it names, and nothing changes. Without an engine the
 viewer validates with the same code and writes the file itself. **Copy
 diagnostics...** runs `peekbuddy --diagnostics` and shows the text in a
-preview before anything can be copied, because it contains the watched paths;
-nothing is sent anywhere.
+preview before anything can be copied, so you see what you would share (the
+watches' states and the store's size, without the watched paths, which only
+`--full` prints); nothing is sent anywhere.
 
 The first-run screens (welcome and the privacy statement, folders and
 presets, where the tray icon went, autostart, done) are shown when nothing is
@@ -228,7 +265,7 @@ them. **Settings, Show the welcome screens again** brings them back with the
 current choices.
 
 Not in this version: the number of segments a lowered cap would delete (the
-confirmation says that older segments go, without a count), the licence texts
+question says which segments go, without a count), the licence texts
 inside the app (they ship as `THIRD_PARTY_LICENSES.html` in the release
 download), a StartupApproved hint beyond the engine's message, and the
 Windows 10 wording of the tray hint (not checked on both systems).

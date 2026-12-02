@@ -12,7 +12,12 @@ notifications as Windows toasts" in Settings (or set
 for a program that is not installed; switching it off removes the shortcut.
 The change takes effect the next time the engine starts. If a toast cannot be
 shown, the balloon is used. Edit rules in Settings, under Notifications, or
-in `settings.toml`.
+in `settings.toml`. Rules are read when the engine starts: a rule you add or
+change takes effect the next time PeekBuddy starts, and Settings says so when
+you save. In Settings a rule's watches are ticked by their folders and its
+kinds picked as chips; ticking none means every watch or every kind. A form
+with unsaved changes stays as it is when you switch tabs; **Discard** next to
+**Save** goes back to what is saved.
 
 Rules live in `settings.toml` as `[[rule]]` tables (all keys are in the
 [settings reference](../reference/settings.md)).
@@ -33,7 +38,12 @@ cooldown_s = 60             # quiet time after the rule fired
 A rule fires when `threshold` matching changes fall within `window_s`
 seconds. After it fires it stays quiet for `cooldown_s`; the matches that
 come meanwhile are only counted, and the next notification says "N more
-matches". A rule never changes or hides the events it looks at, and a slow
+matches". The notification says what happened to which file ("modified:
+config\app.toml", a long path with its middle left out) and how many matches
+it stands for; clicking the tray balloon opens PeekBuddy. Rules see the live
+stream of changes: the rows a reconcile walk finds after a gap
+(`reconciled_*` kinds) do not go through them, and a rule that names such a
+kind is refused (#626). A rule never changes or hides the events it looks at, and a slow
 notifier never slows capture: when the queue to it is full the notification is
 dropped and counted as suppressed.
 

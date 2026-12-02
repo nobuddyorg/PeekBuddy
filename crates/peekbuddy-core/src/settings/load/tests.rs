@@ -200,6 +200,20 @@ fn problems_are_listed_together() {
     assert!(problems(text).len() >= 3);
 }
 
+/// A saved filter for every column name of `widths` (#647).
+fn saved_of<'a, K: ToString + 'a, V: 'a>(
+    widths: impl IntoIterator<Item = (&'a K, &'a V)>,
+) -> std::collections::BTreeMap<String, String> {
+    widths
+        .into_iter()
+        .map(|(name, _)| (name.to_string(), String::from("kind:gap")))
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one strategy that sets every key of the file"
+)]
 fn arb_settings() -> impl Strategy<Value = Settings> {
     let presets = [
         "browser-caches",
@@ -271,6 +285,9 @@ fn arb_settings() -> impl Strategy<Value = Settings> {
                 details_hidden: !viewer.4,
                 compact: viewer.4,
                 oldest_first: viewer.6,
+                saved_filters: saved_of(&viewer.5),
+                export_bom: viewer.6,
+                export_excel_safe: viewer.4,
                 column_widths: viewer
                     .5
                     .into_iter()

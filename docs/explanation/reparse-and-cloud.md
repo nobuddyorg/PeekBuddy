@@ -109,8 +109,9 @@ a link created later is followed at the next start.
 
 ## The default view hides churn and counts it
 
-`Filter::default_view()` hides rows with `Flags::CLOUD_CHURN` (`flags & 1 = 0`
-in the page query) and `Reader::hidden` counts what a filter hides, for the
+`Filter::default_view()` hides rows with `Flags::CLOUD_CHURN` and those the
+settings' filters exclude, `Flags::EXCLUDED` (`flags & 0x41 = 0` in the page
+query) and `Reader::hidden` counts what a filter hides, for the
 "N hidden" line. The rows stay in the log; the page query without a `hide`
 flag, the export and a raw read return them.
 

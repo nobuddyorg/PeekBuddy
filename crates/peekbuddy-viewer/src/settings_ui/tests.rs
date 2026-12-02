@@ -2,7 +2,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use peekbuddy_core::settings::{Settings, Theme, to_toml};
 
-use super::{About, SettingsAction, SettingsEdit, SettingsScreen, megabytes};
+use super::{About, NO_CAP, SettingsAction, SettingsEdit, SettingsScreen, megabytes};
 
 type State = (SettingsScreen, Vec<SettingsAction>);
 
@@ -112,6 +112,9 @@ fn typed_values_are_sent_and_empty_caps_mean_no_cap() {
     focus_and_type(&mut harness, "Keep at most (MB)", "500");
     harness.get_by_label("Save").click();
     harness.run();
+    // New caps delete history that was kept: asked first (#635).
+    harness.get_by_label("Delete and save").click();
+    harness.run();
     let [SettingsAction::Apply(edit)] = harness.state().1.as_slice() else {
         unreachable!("one apply is sent");
     };
@@ -200,7 +203,7 @@ fn the_screen_says_where_the_data_is_what_it_uses_and_what_the_build_is() {
     let mut harness = harness(&Settings::default());
     harness.state_mut().0.set_usage(1_234_567_890);
     harness.run();
-    harness.get_by_label_contains("The log uses 1234.5 MB on disk now.");
+    harness.get_by_label_contains("The log uses 1177.3 MB on disk now.");
     harness.get_by_label(r"C:\Users\me\AppData\Local\nobuddy\PeekBuddy");
     harness.get_by_label_contains("Commit abc1234 - x64 - renderer not started yet");
     harness.get_by_label("1.2.3");
@@ -251,11 +254,12 @@ fn diagnostics_are_previewed_before_anything_can_be_copied() {
 }
 
 #[test]
-fn megabytes_are_decimal_with_one_digit() {
+fn megabytes_are_binary_with_one_digit() {
+    // The unit of `[store] max_total_mb` and of the grid (#646).
     assert_eq!(megabytes(0), "0.0 MB");
-    assert_eq!(megabytes(99_999), "0.0 MB");
-    assert_eq!(megabytes(1_500_000), "1.5 MB");
-    assert_eq!(megabytes(2_048_000_000), "2048.0 MB");
+    assert_eq!(megabytes(104_857), "0.0 MB");
+    assert_eq!(megabytes(1_572_864), "1.5 MB");
+    assert_eq!(megabytes(2_048 * 1_024 * 1_024), "2048.0 MB");
 }
 
 #[test]
@@ -386,4 +390,168 @@ fn every_control_of_the_rule_editor_has_a_name() {
     let mut harness = harness(&settings);
     harness.run();
     crate::a11y::assert_every_control_is_named(&harness);
+}
+
+/// #644: the wrapped labels read as one sentence, without a run of spaces.
+#[test]
+fn the_notification_labels_have_no_runs_of_spaces() {
+    let harness = harness(&Settings::default());
+    harness.get_by_label_contains("Windows needs to show toasts");
+    harness.get_by_label_contains("for example three deleted files");
+}
+
+/// #615: an install without any cap is told so; one cap is enough to drop
+/// the note.
+#[test]
+fn the_retention_section_says_when_no_cap_is_set() {
+    let mut uncapped = harness(&Settings::default());
+    uncapped.run();
+    uncapped.get_by_label(NO_CAP);
+
+    let mut settings = Settings::default();
+    settings.store.max_total_mb = Some(2048);
+    let mut capped = harness(&settings);
+    capped.run();
+    assert!(capped.query_by_label(NO_CAP).is_none());
+}
+
+/// Replaces the text of the field `label` with `text`.
+fn replace_text(harness: &mut Harness<'static, State>, label: &str, text: &str) {
+    harness.get_by_label(label).focus();
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.get_by_label(label).type_text(text);
+    harness.run();
+}
+
+/// #635: a lower cap is asked about before anything is applied; Cancel keeps
+/// the form, the yes sends it.
+#[test]
+fn a_lower_cap_asks_before_it_deletes_history() {
+    let mut settings = Settings::default();
+    settings.store.max_age_days = Some(30);
+    let mut harness = harness(&settings);
+    harness.run();
+    replace_text(&mut harness, "Keep at most (days)", "3");
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert!(harness.state().1.is_empty(), "applied before the question");
+    harness.get_by_label_contains("Days: 30 days to 3 days");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(harness.state().1, []);
+    assert!(harness.query_by_label_contains("Days: 30 days").is_none());
+    harness.get_by_label("Save").click();
+    harness.run();
+    harness.get_by_label("Delete and save").click();
+    harness.run();
+    match harness.state().1.as_slice() {
+        [SettingsAction::Apply(edit)] => assert_eq!(edit.max_age_days, Some(3)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// #635: raising or clearing a cap keeps more, so Save applies at once.
+#[test]
+fn raising_or_clearing_a_cap_does_not_ask() {
+    use super::lowered_caps;
+
+    assert_eq!(
+        lowered_caps((Some(30), Some(2048), None), (Some(60), None, None)),
+        Vec::<String>::new()
+    );
+    let lines = lowered_caps((None, Some(2048), None), (Some(7), Some(100), Some(5)));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("no cap to 7 days"), "{lines:?}");
+    assert!(lines[1].contains("2048 MB to 100 MB"), "{lines:?}");
+
+    let mut settings = Settings::default();
+    settings.store.max_age_days = Some(30);
+    let mut harness = harness(&settings);
+    harness.run();
+    replace_text(&mut harness, "Keep at most (days)", "60");
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert_eq!(harness.state().1.len(), 1);
+    assert!(harness.query_by_label("Delete and save").is_none());
+}
+
+fn with_watches() -> Settings {
+    let mut settings = one_rule();
+    for (id, path) in [("docs", r"C:\Users\me\Documents"), ("src", r"D:\src")] {
+        settings.watches.push(peekbuddy_core::settings::Watch {
+            id: id.to_owned(),
+            path: path.to_owned(),
+            ..peekbuddy_core::settings::Watch::default()
+        });
+    }
+    settings
+}
+
+/// #640: the rule offers the watches by path and the kinds as chips; what
+/// is ticked is saved as ids and kind names, and the rule validates.
+#[test]
+fn a_rule_picks_watches_by_path_and_kinds_by_chip() {
+    let settings = with_watches();
+    let mut harness = harness(&settings);
+    harness.run();
+    harness.get_by_label(r"Rule 1: D:\src").click();
+    harness.run();
+    harness.get_by_label("Rule 1: kind deleted").click();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    let mut back = settings.clone();
+    sent(&harness).apply_to(&mut back);
+    let rule = &back.rules[0];
+    assert_eq!(rule.watches, ["src"]);
+    assert_eq!(rule.kinds, ["modified", "deleted"]);
+    let ids: Vec<&str> = back.watches.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(peekbuddy_core::rules::check(rule, &ids), []);
+}
+
+/// #640: a rule that names a watch that is gone says so.
+#[test]
+fn a_watch_id_without_a_watch_is_named() {
+    let mut settings = one_rule();
+    settings.rules[0].watches = vec![String::from("gone")];
+    let harness = harness(&settings);
+    harness.get_by_label("Rule 1: watch id gone (no such watch)");
+}
+
+/// #640: switching tabs does not empty a form with unsaved changes;
+/// Discard goes back to what was saved.
+#[test]
+fn unsaved_changes_survive_the_tab_and_discard_drops_them() {
+    let settings = with_watches();
+    let mut harness = harness(&settings);
+    harness.run();
+    assert!(harness.query_by_label("Unsaved changes").is_none());
+    focus_and_type(&mut harness, "Rule 1: name", " now");
+    harness.get_by_label("Unsaved changes");
+    // The app opens the tab again.
+    harness.state_mut().0.open(&settings);
+    harness.run();
+    assert!(harness.state().0.is_dirty());
+    assert_eq!(
+        harness.get_by_label("Rule 1: name").value().as_deref(),
+        Some("Config changed now")
+    );
+    harness.get_by_label("Discard").click();
+    harness.run();
+    assert!(!harness.state().0.is_dirty());
+    assert_eq!(
+        harness.get_by_label("Rule 1: name").value().as_deref(),
+        Some("Config changed")
+    );
+    // A clean form is filled again when the tab opens.
+    let mut changed = settings.clone();
+    changed.rules[0].name = String::from("Renamed by hand");
+    harness.state_mut().0.open(&changed);
+    harness.run();
+    assert_eq!(
+        harness.get_by_label("Rule 1: name").value().as_deref(),
+        Some("Renamed by hand")
+    );
 }

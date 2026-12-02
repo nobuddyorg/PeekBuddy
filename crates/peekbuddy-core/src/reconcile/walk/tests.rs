@@ -707,9 +707,11 @@ fn a_path_created_live_and_deleted_in_the_gap_is_reported_deleted() {
     // it (no walk since), and it was deleted during the gap: the walk sees it
     // neither on disk nor in the snapshot (#290).
     let (mut t, mut snapshot) = baselined(&[("a", dir(1)), ("a\\kept.txt", file(2, 1, 1, 1))]);
-    let live = crate::reconcile::memory::MemoryLive {
-        paths: vec![u("a\\kept.txt"), u("a\\gone.txt"), u("b")],
-    };
+    let live = crate::reconcile::memory::MemoryLive::created(vec![
+        u("a\\kept.txt"),
+        u("a\\gone.txt"),
+        u("b"),
+    ]);
     let (summary, rows) = reconcile_with_live(&mut t, &mut snapshot, &live);
     let deleted: Vec<String> = rows
         .rows
@@ -729,9 +731,7 @@ fn a_path_created_live_and_deleted_in_the_gap_is_reported_deleted() {
 #[test]
 fn paths_that_still_exist_are_not_reported_and_no_live_log_is_no_change() {
     let (mut t, mut snapshot) = baselined(&[("a", dir(1)), ("a\\x", file(2, 1, 1, 1))]);
-    let live = crate::reconcile::memory::MemoryLive {
-        paths: vec![u("a"), u("a\\x")],
-    };
+    let live = crate::reconcile::memory::MemoryLive::created(vec![u("a"), u("a\\x")]);
     let (summary, rows) = reconcile_with_live(&mut t, &mut snapshot, &live);
     assert_eq!(summary.changed, 0);
     assert!(!kinds(&rows).contains(&Kind::ReconciledDeleted));
@@ -743,9 +743,7 @@ fn paths_that_still_exist_are_not_reported_and_no_live_log_is_no_change() {
 fn a_cancel_while_reading_the_live_log_rolls_the_walk_back() {
     let (mut t, mut snapshot) = baselined(&[("a", dir(1))]);
     let cancel = AtomicBool::new(true);
-    let live = crate::reconcile::memory::MemoryLive {
-        paths: vec![u("a\\gone.txt")],
-    };
+    let live = crate::reconcile::memory::MemoryLive::created(vec![u("a\\gone.txt")]);
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
@@ -758,4 +756,56 @@ fn a_cancel_while_reading_the_live_log_rolls_the_walk_back() {
     let summary = run(&cfg, &mut t, &mut snapshot, &mut rows).unwrap();
     assert!(summary.cancelled);
     assert!(!kinds(&rows).contains(&Kind::ReconciledDeleted));
+}
+
+/// #675: a path the live stream reported as deleted gets no row of the
+/// walk; one created a hundred thousand times is probed and reported once.
+#[test]
+fn live_deletes_are_not_reported_again_and_repeats_once() {
+    use crate::reconcile::LiveRow;
+
+    let (mut t, mut snapshot) = baselined(&[("a", dir(1))]);
+    let mut rows = vec![(u("a\\logged.txt"), LiveRow::Created)];
+    rows.push((u("a\\logged.txt"), LiveRow::Gone));
+    for _ in 0..100_000 {
+        rows.push((u("a\\tmp.txt"), LiveRow::Created));
+    }
+    let live = crate::reconcile::memory::MemoryLive { rows };
+    let (_, rows) = reconcile_with_live(&mut t, &mut snapshot, &live);
+    let deleted: Vec<String> = rows
+        .rows
+        .iter()
+        .filter(|(kind, ..)| *kind == Kind::ReconciledDeleted)
+        .map(|(_, path, _)| path_text(path))
+        .collect();
+    assert_eq!(deleted, ["a\\tmp.txt"]);
+}
+
+/// #676: a walk over an unchanged tree writes nothing to the snapshot; a
+/// changed entry, and a name that only changed its case, are written.
+#[test]
+fn an_unchanged_entry_is_not_written_again() {
+    let (mut t, mut snapshot) = baselined(&[
+        ("a", dir(1)),
+        ("a\\x.txt", file(2, 10, 5, 6)),
+        ("b.txt", file(3, 20, 5, 6)),
+    ]);
+    let after_baseline = snapshot.upserts();
+    assert_eq!(after_baseline, 3);
+    let (summary, rows) = reconcile(&mut t, &mut snapshot, None);
+    assert_eq!(summary.scanned, 3);
+    assert_eq!(kinds(&rows).len(), 2, "only the state rows");
+    assert_eq!(snapshot.upserts(), after_baseline);
+    t.set(&u("b.txt"), file(3, 21, 7, 8));
+    let (_, rows) = reconcile(&mut t, &mut snapshot, None);
+    assert!(kinds(&rows).contains(&Kind::ReconciledModified));
+    assert_eq!(snapshot.upserts(), after_baseline + 1);
+    t.unset(&u("b.txt"));
+    t.set(&u("B.txt"), file(3, 21, 7, 8));
+    reconcile(&mut t, &mut snapshot, None);
+    assert!(snapshot.paths(1).contains_key(&u("B.txt")));
+    assert_eq!(
+        snapshot.paths(1).get(&u("a\\x.txt")),
+        Some(&file(2, 10, 5, 6))
+    );
 }

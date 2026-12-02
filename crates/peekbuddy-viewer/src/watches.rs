@@ -9,6 +9,8 @@
 
 use peekbuddy_core::event::WatchState;
 use peekbuddy_core::ipc::WatchInfo;
+use peekbuddy_core::rules::Rule;
+use peekbuddy_core::settings::edit::Affected;
 
 /// Which screen is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,6 +26,22 @@ pub enum Tab {
     Stats,
     /// The settings and About.
     Settings,
+}
+
+impl Tab {
+    /// The tab of a `--tab` name (`log`, `watches`, `changes`, `stats`,
+    /// `settings`), for the command line and the tray (#629).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "log" => Some(Self::Log),
+            "watches" => Some(Self::Watches),
+            "changes" => Some(Self::Changes),
+            "stats" => Some(Self::Stats),
+            "settings" => Some(Self::Settings),
+            _ => None,
+        }
+    }
 }
 
 /// The shape in front of a state's label.
@@ -135,6 +153,25 @@ pub const fn present(info: &WatchInfo) -> Presentation {
     }
 }
 
+/// How a saved watch shows while no engine runs (#643).
+pub const OFFLINE: Presentation = Presentation {
+    label: "Not recording",
+    icon: Icon::Cross,
+    tooltip: "PeekBuddy's engine is not running, so nothing is recorded. The watch is saved \
+              and records again when the engine starts.",
+};
+
+/// A path in the space a row has left, cut with an ellipsis when it does not
+/// fit (#642). The whole path is in the tooltip and is the accessible name, so
+/// nothing is lost to the cut.
+pub fn path_label(ui: &mut egui::Ui, path: &str) -> egui::Response {
+    let response = ui
+        .add(egui::Label::new(path).truncate())
+        .on_hover_text(path);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, path));
+    response
+}
+
 /// A path for people: the verbatim prefix is not shown.
 #[must_use]
 pub fn display_path(stored: &str) -> String {
@@ -176,7 +213,12 @@ enum Ask {
     /// A whole drive, or whatever else the engine wants confirmed.
     Confirm { path: String, text: String },
     /// Remove this watch?
-    Remove { id: String, path: String },
+    Remove {
+        id: String,
+        path: String,
+        /// What the removal does to the rules that name the watch (#617).
+        rules: String,
+    },
 }
 
 /// The watches screen.
@@ -186,21 +228,60 @@ pub struct WatchPanel {
     pub watches: Vec<WatchInfo>,
     /// The path being typed.
     input: String,
-    /// The path of the add the engine has not answered yet.
-    last_add: Option<String>,
-    /// The outcome of the last command: whether it worked, and what the
-    /// engine said.
-    status: Option<(bool, String)>,
-    /// The open question.
-    ask: Option<Ask>,
+    /// The paths of the adds the engine has not answered yet, in the order
+    /// they were sent: several folders can be picked at once (#646).
+    adds: std::collections::VecDeque<String>,
+    /// The outcomes of the last commands: whether each worked, and what
+    /// the engine said; one line per folder of a pick.
+    status: Vec<(bool, String)>,
+    /// The open questions, the first one shown.
+    asks: std::collections::VecDeque<Ask>,
     /// The engine is restarting.
     pub restarting: bool,
+    /// The rules of the settings, for the Remove question (#617).
+    pub rules: Vec<Rule>,
+    /// No engine runs: the list is the saved watches, none recording (#643).
+    offline: bool,
 }
 
 impl WatchPanel {
+    /// A screen that knows the rules of the settings.
+    #[must_use]
+    pub fn with_rules(rules: Vec<Rule>) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
     /// Takes a fresh list from the engine.
     pub fn set_watches(&mut self, watches: Vec<WatchInfo>) {
         self.watches = watches;
+        self.offline = false;
+    }
+
+    /// The engine is gone (#643): the watches of the settings file are
+    /// listed as not recording, instead of an empty list that looks as if
+    /// they were lost, and no row says Live.
+    pub fn set_offline(&mut self, saved: &[peekbuddy_core::settings::Watch]) {
+        self.offline = true;
+        self.watches = saved
+            .iter()
+            .map(|watch| WatchInfo {
+                id: watch.id.clone(),
+                path: watch.path.clone(),
+                recursive: watch.recursive,
+                state: WatchState::Arming,
+                armed: false,
+                missed_while_paused: 0,
+            })
+            .collect();
+    }
+
+    /// Whether the list is the saved one, with no engine running.
+    #[must_use]
+    pub const fn is_offline(&self) -> bool {
+        self.offline
     }
 
     /// How many watches need a look: lost, overflowed or not recording.
@@ -218,35 +299,46 @@ impl WatchPanel {
             .count()
     }
 
-    /// How many saved watches wait for an engine start.
+    /// How many saved watches wait for an engine start; none while there
+    /// is no engine at all.
     #[must_use]
     pub fn waiting(&self) -> usize {
+        if self.offline {
+            return 0;
+        }
         self.watches.iter().filter(|watch| !watch.armed).count()
     }
 
     /// Shows the engine's answer to the last add or remove.
     pub fn on_result(&mut self, ok: bool, message: &str) {
-        if let (false, Some(text), Some(path)) =
-            (ok, message.strip_prefix("confirm: "), self.last_add.take())
-        {
-            self.ask = Some(Ask::Confirm {
+        // The answers come in the order the adds went out.
+        let path = self.adds.pop_front();
+        if let (false, Some(text), Some(path)) = (ok, message.strip_prefix("confirm: "), path) {
+            self.asks.push_back(Ask::Confirm {
                 path,
                 text: text.to_owned(),
             });
-            self.status = None;
             return;
         }
         if ok && message.starts_with("added") {
             self.input.clear();
         }
-        self.last_add = None;
-        self.status = Some((ok, message.to_owned()));
+        self.status.push((ok, message.to_owned()));
+    }
+
+    /// Notes an add before it is sent: a new one after the last answer
+    /// starts a new list of outcomes.
+    fn sending(&mut self, path: &str) {
+        if self.adds.is_empty() {
+            self.status.clear();
+        }
+        self.adds.push_back(path.to_owned());
     }
 
     /// Adds a path the folder picker returned; the engine decides.
     #[must_use]
     pub fn picked(&mut self, path: String) -> WatchAction {
-        self.last_add = Some(path.clone());
+        self.sending(&path);
         WatchAction::Add {
             path,
             confirmed: false,
@@ -265,7 +357,7 @@ impl WatchPanel {
     }
 
     fn result_line(&self, ui: &mut egui::Ui) {
-        if let Some((ok, text)) = &self.status {
+        for (ok, text) in &self.status {
             ui.horizontal_wrapped(|ui| {
                 let color = if *ok {
                     ui.visuals().text_color()
@@ -318,10 +410,10 @@ impl WatchPanel {
             let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
             let can_add = !self.input.trim().is_empty();
             if (ui.add_enabled(can_add, egui::Button::new("Add")).clicked() || (enter && can_add))
-                && self.ask.is_none()
+                && self.asks.is_empty()
             {
                 let path = self.input.trim().to_owned();
-                self.last_add = Some(path.clone());
+                self.sending(&path);
                 actions.push(WatchAction::Add {
                     path,
                     confirmed: false,
@@ -345,28 +437,31 @@ impl WatchPanel {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for watch in &self.watches {
-                    let shown = present(watch);
+                    let shown = if self.offline {
+                        OFFLINE
+                    } else {
+                        present(watch)
+                    };
                     ui.horizontal(|ui| {
                         let mark = paint_icon(ui, shown.icon, 14.0);
                         mark.on_hover_text(shown.tooltip);
                         ui.label(shown.label).on_hover_text(shown.tooltip);
-                        ui.label(display_path(&watch.path));
-                        if !watch.recursive {
-                            ui.label("(this folder only)");
-                        }
-                        if watch.armed
-                            && watch.state == WatchState::SuspendedByUser
-                            && watch.missed_while_paused > 0
-                        {
-                            ui.label(format!(
-                                "{} changes missed while paused",
-                                crate::view::group_digits(watch.missed_while_paused)
-                            ));
-                        }
                         let shown_path = display_path(&watch.path);
+                        // The buttons and notes first, from the right; the
+                        // path gets what is left (#642).
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             // Every row has the same words on its buttons; a
                             // screen reader hears which folder each is for.
+                            if self.offline {
+                                // Commands need the engine.
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        path_label(ui, &shown_path);
+                                    },
+                                );
+                                return;
+                            }
                             let remove = ui.button("Remove");
                             remove.widget_info(|| {
                                 egui::WidgetInfo::labeled(
@@ -376,9 +471,10 @@ impl WatchPanel {
                                 )
                             });
                             if remove.clicked() {
-                                self.ask = Some(Ask::Remove {
+                                self.asks.push_back(Ask::Remove {
                                     id: watch.id.clone(),
                                     path: shown_path.clone(),
+                                    rules: Affected::of(&self.rules, &watch.id).describe(),
                                 });
                             }
                             if watch.armed {
@@ -399,6 +495,24 @@ impl WatchPanel {
                                     });
                                 }
                             }
+                            if watch.armed
+                                && watch.state == WatchState::SuspendedByUser
+                                && watch.missed_while_paused > 0
+                            {
+                                ui.label(format!(
+                                    "{} changes missed while paused",
+                                    crate::view::group_digits(watch.missed_while_paused)
+                                ));
+                            }
+                            if !watch.recursive {
+                                ui.label("(this folder only)");
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    path_label(ui, &shown_path);
+                                },
+                            );
                         });
                     });
                 }
@@ -406,17 +520,27 @@ impl WatchPanel {
     }
 
     fn question(&mut self, ui: &mut egui::Ui, actions: &mut Vec<WatchAction>) {
-        let Some(ask) = self.ask.clone() else {
+        let Some(ask) = self.asks.front().cloned() else {
             return;
         };
         let mut close = false;
         let (title, text, yes, path_or_id) = match &ask {
             Ask::Confirm { path, text } => ("Watch this folder?", text.clone(), "Add anyway", path),
-            Ask::Remove { path, .. } => (
+            // The path is shown once, above the text, and nothing is said
+            // to have happened before the user confirms (#644).
+            Ask::Remove { path, rules, .. } => (
                 "Remove this watch?",
-                format!(
-                    "{path} is no longer watched. The changes already recorded stay in the log."
-                ),
+                if rules.is_empty() {
+                    String::from(
+                        "Stop watching this folder? The changes already recorded stay in the \
+                         log.",
+                    )
+                } else {
+                    format!(
+                        "Stop watching this folder? The changes already recorded stay in the \
+                         log. Removing it also {rules}."
+                    )
+                },
                 "Remove",
                 path,
             ),
@@ -433,7 +557,7 @@ impl WatchPanel {
                     if ui.button(yes).clicked() {
                         match &ask {
                             Ask::Confirm { path, .. } => {
-                                self.last_add = Some(path.clone());
+                                self.sending(path);
                                 actions.push(WatchAction::Add {
                                     path: path.clone(),
                                     confirmed: true,
@@ -451,7 +575,7 @@ impl WatchPanel {
                 });
             });
         if close || ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.ask = None;
+            self.asks.pop_front();
         }
     }
 }

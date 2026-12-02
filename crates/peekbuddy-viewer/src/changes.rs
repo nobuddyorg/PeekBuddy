@@ -76,6 +76,9 @@ impl Since {
         match self {
             Self::Marker(_, name) => format!("since marker \u{201c}{name}\u{201d}"),
             Self::Minutes(60) => String::from("in the last hour"),
+            Self::Minutes(minutes) if minutes % 60 == 0 => {
+                format!("in the last {} hours", minutes / 60)
+            }
             Self::Minutes(minutes) => format!("in the last {minutes} minutes"),
         }
     }
@@ -105,8 +108,8 @@ impl Line {
         format!(
             "{}\t{}\t{}\t{}",
             self.label,
-            self.path,
-            self.from.as_deref().unwrap_or(""),
+            tsv_field(&self.path),
+            tsv_field(self.from.as_deref().unwrap_or("")),
             self.raw_events
         )
     }
@@ -119,6 +122,23 @@ const fn words(kind: NetKind) -> (&'static str, &'static str) {
         NetKind::Modified => ("~", "Modified"),
         NetKind::Renamed => (">", "Renamed"),
     }
+}
+
+/// A field of Copy list: a tab, a line end or another control character in
+/// a name would break the line, so it is written as `\u{0009}` (#646).
+fn tsv_field(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if c.is_control() {
+            let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// What a path that is not resolved yet is drawn as.
@@ -176,14 +196,16 @@ pub fn totals(set: &ChangeSet) -> String {
             *count += 1;
         }
     }
-    let [created, deleted, modified, renamed] = counts;
+    // Grouped like the counts of the Log (#646).
+    let [created, deleted, modified, renamed] =
+        counts.map(|count| crate::view::group_digits(u64::try_from(count).unwrap_or(u64::MAX)));
     let mut text =
         format!("{created} created, {deleted} deleted, {modified} modified, {renamed} renamed");
     if set.summary.transient > 0 {
         let _ = write!(
             text,
             "; {} created and removed again (transient, hidden)",
-            set.summary.transient
+            crate::view::group_digits(u64::from(set.summary.transient))
         );
     }
     text
@@ -217,11 +239,36 @@ struct Shared {
     running: bool,
     /// Which request the state belongs to; a newer one replaces it.
     generation: u64,
-    result: Option<(Since, Arc<ChangeSet>)>,
+    result: Option<Diff>,
     /// Paths resolved after the diff came back (see `EAGER` in the store).
-    names: HashMap<u64, String>,
+    /// Shared with the frame, which takes it without a copy (#661).
+    names: Arc<HashMap<u64, String>>,
     /// A thread is resolving paths.
     resolving: bool,
+    /// Copy list (#661).
+    copy: CopyState,
+}
+
+/// Where Copy list is.
+#[derive(Default)]
+enum CopyState {
+    /// Not asked for.
+    #[default]
+    Idle,
+    /// A thread builds the text.
+    Running,
+    /// The text, for the clipboard at the next frame.
+    Ready(String),
+}
+
+/// A finished diff with what the frame shows of it every time, computed
+/// once on the diff's thread (#661).
+#[derive(Clone)]
+struct Diff {
+    since: Since,
+    set: Arc<ChangeSet>,
+    totals: String,
+    gaps: Vec<String>,
 }
 
 /// The panel.
@@ -365,8 +412,14 @@ impl ChangesPanel {
                 shared.running = false;
                 match outcome {
                     Ok(set) => {
-                        shared.names.clear();
-                        shared.result = Some((since, Arc::new(set)));
+                        shared.names = Arc::default();
+                        shared.copy = CopyState::Idle;
+                        shared.result = Some(Diff {
+                            totals: totals(&set),
+                            gaps: gap_lines(&set),
+                            since,
+                            set: Arc::new(set),
+                        });
                     }
                     Err(error) => shared.error = Some(format!("changes: {error}")),
                 }
@@ -393,7 +446,19 @@ impl ChangesPanel {
     /// The finished diff, if any.
     #[must_use]
     pub fn result(&self) -> Option<(Since, Arc<ChangeSet>)> {
-        self.lock().result.clone()
+        self.lock()
+            .result
+            .as_ref()
+            .map(|diff| (diff.since.clone(), Arc::clone(&diff.set)))
+    }
+
+    /// Lets go of the finished diff and the paths resolved for it: a long
+    /// one holds a lot of memory (#661).
+    pub fn clear(&self) {
+        let mut shared = self.lock();
+        shared.result = None;
+        shared.names = Arc::default();
+        shared.copy = CopyState::Idle;
     }
 
     /// Resolves the paths of `keys` on a thread, unless one is running.
@@ -419,9 +484,10 @@ impl ChangesPanel {
             if shared
                 .result
                 .as_ref()
-                .is_some_and(|(_, current)| Arc::ptr_eq(current, &set))
+                .is_some_and(|current| Arc::ptr_eq(&current.set, &set))
             {
-                shared.names.extend(found);
+                // In place, unless a frame holds the map right now.
+                Arc::make_mut(&mut shared.names).extend(found);
             }
             drop(shared);
             waker();
@@ -589,15 +655,26 @@ impl ChangesPanel {
     }
 
     fn result_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<ChangesAction>) {
-        let (running, progress, result, names) = {
-            let shared = self.lock();
+        let (running, progress, result, names, copying, copied) = {
+            let mut shared = self.lock();
             (
                 shared.running,
                 shared.progress,
                 shared.result.clone(),
-                shared.names.clone(),
+                Arc::clone(&shared.names),
+                matches!(shared.copy, CopyState::Running),
+                match std::mem::take(&mut shared.copy) {
+                    CopyState::Ready(text) => Some(text),
+                    other => {
+                        shared.copy = other;
+                        None
+                    }
+                },
             )
         };
+        if let Some(text) = copied {
+            ui.ctx().copy_text(text);
+        }
         if running {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -618,71 +695,95 @@ impl ChangesPanel {
                 }
             });
         }
-        let Some((since, set)) = result else {
+        let Some(diff) = result else {
             if !running {
                 ui.label("Pick a marker, or a time span, to see what changed.");
             }
             return;
         };
-        Self::heading(ui, &since, &set);
-        if let Some(copy) = self.copy_button(ui, &set, &names) {
-            ui.ctx().copy_text(copy);
-        }
-        self.list(ui, &set, &names, actions);
+        Self::heading(ui, &diff);
+        ui.horizontal(|ui| {
+            self.copy_button(ui, &diff.set, copying);
+            if ui
+                .button("Clear")
+                .on_hover_text("Close this list and free its memory")
+                .clicked()
+            {
+                self.clear();
+            }
+        });
+        self.list(ui, &diff.set, &names, actions);
     }
 
-    fn heading(ui: &mut egui::Ui, since: &Since, set: &ChangeSet) {
-        ui.strong(format!("What changed {}", since.describe()));
+    fn heading(ui: &mut egui::Ui, diff: &Diff) {
+        let set = &diff.set;
+        ui.strong(format!("What changed {}", diff.since.describe()));
         if set.cancelled {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 "! Stopped early: this list is partial.",
             );
         }
-        let gaps = gap_lines(set);
         if set.summary.incomplete() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 "! Incomplete: the log has holes in this range.",
             );
         }
-        for line in &gaps {
+        for line in &diff.gaps {
             ui.label(line);
         }
-        ui.label(totals(set));
+        ui.label(&diff.totals);
         if set.summary.transient > 0 {
             ui.small("Files that only existed inside the range are counted, not listed.");
         }
     }
 
-    /// The Copy list button; the text to copy when it was pressed.
-    fn copy_button(
-        &self,
-        ui: &mut egui::Ui,
-        set: &Arc<ChangeSet>,
-        names: &HashMap<u64, String>,
-    ) -> Option<String> {
+    /// The Copy list button. The paths are resolved and the text built on a
+    /// thread (#661); the next frame puts it on the clipboard.
+    fn copy_button(&self, ui: &mut egui::Ui, set: &Arc<ChangeSet>, copying: bool) {
         if set.summary.rows.len() > COPY_LIMIT {
             ui.small(format!(
                 "The list is long: Copy list takes the first {COPY_LIMIT}."
             ));
         }
-        if ui.button("Copy list").clicked() {
-            let first: Vec<&Net<u64>> = set.summary.rows.iter().take(COPY_LIMIT).collect();
-            let keys: Vec<u64> = first
-                .iter()
-                .flat_map(|row| std::iter::once(row.key).chain(row.from))
-                .collect();
-            let mut all = names.clone();
-            all.extend(Reader::new(&self.segments).resolve(set, &keys));
-            let mut text = String::from("change\tpath\tfrom\traw events\n");
-            for row in first {
-                text.push_str(&line_of(set, &all, row).tsv());
-                text.push('\n');
-            }
-            return Some(text);
+        let label = if copying { "Copying..." } else { "Copy list" };
+        if ui.add_enabled(!copying, egui::Button::new(label)).clicked() {
+            self.copy(set);
         }
-        None
+    }
+
+    /// Builds the text of Copy list on a thread.
+    fn copy(&self, set: &Arc<ChangeSet>) {
+        let names = {
+            let mut shared = self.lock();
+            if matches!(shared.copy, CopyState::Running) {
+                return;
+            }
+            shared.copy = CopyState::Running;
+            Arc::clone(&shared.names)
+        };
+        let (dir, shared, waker, set) = (
+            self.segments.clone(),
+            Arc::clone(&self.shared),
+            Arc::clone(&self.waker),
+            Arc::clone(set),
+        );
+        std::thread::spawn(move || {
+            let text = copy_text(&set, &names, |keys| Reader::new(&dir).resolve(&set, keys));
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = shared
+                .result
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.set, &set));
+            shared.copy = if current {
+                CopyState::Ready(text)
+            } else {
+                CopyState::Idle
+            };
+            drop(shared);
+            waker();
+        });
     }
 
     /// The virtualized list of lines.
@@ -723,30 +824,83 @@ impl ChangesPanel {
                     ui.horizontal(|ui| {
                         ui.monospace(line.glyph);
                         ui.label(line.label);
-                        let shown = match &line.from {
-                            Some(from) => format!("{from}  ->  {}", line.path),
-                            None => line.path.clone(),
-                        };
-                        ui.label(shown);
-                        if line.modified {
-                            ui.label("(also changed)");
-                        }
-                        let raw = ui.link(format!("raw events: {}", line.raw_events));
-                        raw.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Link,
-                                true,
-                                format!("Show the {} raw rows of {}", line.raw_events, line.path),
-                            )
+                        // The link first, from the right; the path gets what
+                        // is left and is cut, never the link (#642).
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let raw = ui.link(format!(
+                                "raw events: {}",
+                                crate::view::group_digits(u64::from(line.raw_events))
+                            ));
+                            raw.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Link,
+                                    true,
+                                    format!(
+                                        "Show the {} raw rows of {}",
+                                        line.raw_events, line.path
+                                    ),
+                                )
+                            });
+                            if raw.clicked() {
+                                let (dir, name) = split_path(&line.path);
+                                actions.push(ChangesAction::ShowRows { dir, name });
+                            }
+                            if line.modified {
+                                ui.label("(also changed)");
+                            }
+                            let shown = match &line.from {
+                                Some(from) => format!("{from}  ->  {}", line.path),
+                                None => line.path.clone(),
+                            };
+                            let shown = crate::rows::shown_text(&shown);
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    crate::watches::path_label(ui, &shown);
+                                },
+                            );
                         });
-                        if raw.clicked() {
-                            let (dir, name) = split_path(&line.path);
-                            actions.push(ChangesAction::ShowRows { dir, name });
-                        }
                     });
                 }
             });
     }
+}
+
+/// The text of Copy list: the first [`COPY_LIMIT`] lines as TSV, the paths
+/// that are not known yet resolved with `resolve`.
+fn copy_text(
+    set: &ChangeSet,
+    names: &HashMap<u64, String>,
+    resolve: impl FnOnce(&[u64]) -> HashMap<u64, String>,
+) -> String {
+    let first: Vec<&Net<u64>> = set.summary.rows.iter().take(COPY_LIMIT).collect();
+    let keys: Vec<u64> = first
+        .iter()
+        .flat_map(|row| std::iter::once(row.key).chain(row.from))
+        .filter(|key| path_of(set, names, *key) == PENDING)
+        .collect();
+    let found = resolve(&keys);
+    let mut text = String::from("change\tpath\tfrom\traw events\n");
+    for row in first {
+        let path = |key: u64| {
+            found
+                .get(&key)
+                .map_or_else(|| path_of(set, names, key), String::as_str)
+                .to_owned()
+        };
+        let (glyph, label) = words(row.kind);
+        let line = Line {
+            glyph,
+            label,
+            path: path(row.key),
+            from: row.from.map(path),
+            modified: row.modified,
+            raw_events: row.raw_events,
+        };
+        text.push_str(&line.tsv());
+        text.push('\n');
+    }
+    text
 }
 
 /// The folder and the file name of a path.

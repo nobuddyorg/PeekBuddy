@@ -42,7 +42,9 @@ in as a creation: Windows reports no rename across the border of a watch,
 and PeekBuddy does not claim one.
 
 The scan shows its progress and can be stopped with **Stop**; a stopped
-scan says its list is partial. **Copy list** copies the lines as tab-separated text.
+scan says its list is partial. **Copy list** copies the lines as tab-separated text (the first 100,000;
+the paths are looked up in the background, so a long list takes a moment).
+**Clear** closes the list and frees the memory it holds.
 
 ## When the answer is incomplete
 

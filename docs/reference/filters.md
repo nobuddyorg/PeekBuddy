@@ -24,11 +24,31 @@ visible.
 | `Exclude` + `HideInView` | yes | no |
 | `Exclude` + `NeverRecord` | **no** | no |
 
-`HideInView` is store-then-hide: the event is in the log and a view can show
-it again. `NeverRecord` is a counted loss that only a user chooses: it drops
-the event at ingest and counts it per rule (`FilterSet::dropped_by_rule`,
-`FilterSet::stats`). The UI and exports must label those counts. No preset
-uses it. An `Include` rule cannot use it.
+`HideInView` is store-then-hide: the event is in the log with
+`Flags::EXCLUDED` (`0x40`) set, the default view hides it (`flags & 0x41 = 0`,
+together with cloud churn), "N hidden" counts it and **Show** brings it back.
+Exports and raw reads return it. `NeverRecord` drops the event at ingest and
+counts it per rule (`FilterSet::dropped_by_rule`, `FilterSet::stats`). It
+exists in the API only: no settings key and no preset produces it, so nothing
+the settings can express loses an event. An `Include` rule cannot use it.
+
+## From the settings
+
+The engine compiles these keys of `settings.toml` once at start
+(`filters_from_settings`), global rules first, then each watch's:
+
+| Key | Rules |
+| --- | --- |
+| `[filters] presets` | the preset's rules, `Global`, `HideInView` |
+| `[filters] exclude_globs` | one `Exclude` + `HideInView` glob rule each (`!x` re-includes) |
+| `[filters] exclude_regex` | one `Exclude` + `HideInView` regex rule each |
+| `[[watch]] presets` | as above, scoped to that watch |
+| `[[watch]] exclude_globs` | as above, scoped to that watch |
+
+So every rule from the settings hides in views and nothing is dropped.
+Hiding happens when the row is written: changing the filters does not change
+the flag of rows already stored, and the viewer always hides cloud churn,
+whether or not the `cloud-churn` preset is on.
 
 ## Glob dialect
 

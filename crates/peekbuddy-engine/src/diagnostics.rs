@@ -51,8 +51,18 @@ pub struct Diagnostics {
     pub settings: String,
     /// Whether an engine runs in this session.
     pub engine: String,
-    /// Watch states, from the engine pipe (#61) when it exists.
+    /// Watch states, from the running engine's pipe: the count and each
+    /// state in settings order (#628).
     pub watches: String,
+    /// One line per watch with its id, path and state; only with `--full`,
+    /// since paths name the user's folders.
+    pub watch_paths: Vec<String>,
+    /// The segments from the catalog: count, size, rows.
+    pub store: String,
+    /// The retention caps of the settings.
+    pub retention: String,
+    /// Crash logs and the segment-skip log in `logs\`.
+    pub logs: String,
     /// Defender real-time protection, when the registry says.
     pub defender: String,
 }
@@ -85,6 +95,12 @@ impl Diagnostics {
         line("settings", &self.settings);
         line("engine", &self.engine);
         line("watches", &self.watches);
+        for watch in &self.watch_paths {
+            line("watch", watch);
+        }
+        line("store", &self.store);
+        line("retention", &self.retention);
+        line("logs", &self.logs);
         line("Defender real-time protection", &self.defender);
         out
     }
@@ -102,7 +118,7 @@ mod tests {
                 rustc: String::from("rustc 1.100.0"),
                 dependencies: vec![(String::from("windows-sys"), String::from("0.61.2"))],
             },
-            sqlite: String::from("not linked into this build yet"),
+            sqlite: String::from("3.50.4"),
             os: String::from("10.0.26100.5039"),
             arch: String::from("x86_64 (native)"),
             renderer: None,
@@ -111,6 +127,10 @@ mod tests {
             settings: String::from("ok, 0 watch(es)"),
             engine: String::from("not running"),
             watches: String::from("engine not running"),
+            watch_paths: Vec::new(),
+            store: String::from("2 segment(s), 12.3 MB, 104857 row(s)"),
+            retention: String::from("30 days, 2048 MB, no row cap"),
+            logs: String::from("0 crash log(s), no segments.log"),
             defender: String::from("on"),
         }
     }

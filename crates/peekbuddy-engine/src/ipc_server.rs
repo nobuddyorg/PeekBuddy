@@ -152,13 +152,17 @@ fn add_watch(ctx: &Shared, path: &str, confirmed: bool) -> Message {
 
 fn remove_watch(ctx: &Shared, id: &str) -> Message {
     match ctx.pause.remove_watch(id) {
-        Ok(removed) => command_result(
-            true,
-            format!(
+        Ok(removed) => {
+            let mut message = format!(
                 "removed `{}`; the rows already recorded stay in the log",
                 removed.watch.id
-            ),
-        ),
+            );
+            if !removed.rules.is_empty() {
+                message.push_str("; this ");
+                message.push_str(&removed.rules.describe());
+            }
+            command_result(true, message)
+        }
         Err(error) => command_result(false, error.to_string()),
     }
 }
@@ -167,6 +171,15 @@ fn list_watches(ctx: &Shared) -> Vec<WatchInfo> {
     ctx.pause.list()
 }
 
+/// What a save says while the saved rules differ from the running ones.
+pub const RULES_AT_RESTART: &str = "the rules take effect when PeekBuddy starts again";
+
+/// What a save says when the filters changed (#625).
+pub const FILTERS_AT_RESTART: &str = "the filters take effect when PeekBuddy starts again";
+
+/// What a save says when the retention caps changed (#625).
+pub const CAPS_NOW: &str = "the retention caps apply now";
+
 fn apply_settings(ctx: &Shared, text: &str) -> Message {
     let validation = Context {
         data_dir: ctx.data_dir.clone(),
@@ -174,8 +187,19 @@ fn apply_settings(ctx: &Shared, text: &str) -> Message {
     };
     match settings::load(text, &validation) {
         Loaded::Ok { settings, .. } => match ctx.pause.apply_settings(&settings) {
-            Ok(()) => {
+            Ok(applied) => {
+                // What applies now and what waits for a restart (#625).
                 let mut message = String::from("saved");
+                for (changed, what) in [
+                    (applied.caps_now, CAPS_NOW),
+                    (applied.rules_at_restart, RULES_AT_RESTART),
+                    (applied.filters_at_restart, FILTERS_AT_RESTART),
+                ] {
+                    if changed {
+                        message.push_str("; ");
+                        message.push_str(what);
+                    }
+                }
                 if let Some(ctl) = &ctx.autostart {
                     message.push_str("; ");
                     message.push_str(&ctl.apply(settings.general.autostart).map_or_else(
@@ -254,6 +278,16 @@ pub fn handle(ctx: &Shared, message: &Message, reply: &mut Reply) {
             ctx.pause.resume_all();
             reply.send(&command_result(true, "resumed"));
         }
+        Message::Command(Command::PauseAllFor { seconds }) => {
+            ctx.pause.pause_all_for(*seconds);
+            // The window thread arms the timer that resumes (#648).
+            #[cfg(windows)]
+            crate::tray_win::request_refresh();
+            reply.send(&command_result(
+                true,
+                format!("paused for {}", crate::tray_model::span(*seconds)),
+            ));
+        }
         Message::Command(Command::SetWatchPaused { id, paused }) => {
             reply.send(&match ctx.pause.set_watch(id, *paused) {
                 Ok(()) => command_result(true, if *paused { "paused" } else { "resumed" }),
@@ -307,6 +341,51 @@ pub fn forward_show_viewer(name: &str, exe: &Path) -> std::io::Result<()> {
         Some(Message::Hello { .. }) => client.send(&Message::ShowViewer),
         // A version mismatch or a closed pipe: nothing more to do.
         _ => Ok(()),
+    }
+}
+
+/// Asks the engine on pipe `name` for its watches (`--diagnostics`, #628).
+///
+/// # Errors
+///
+/// The pipe error, or an unexpected answer.
+pub fn list_watches_of(name: &str, exe: &Path) -> std::io::Result<Vec<WatchInfo>> {
+    let mut client = PipeClient::connect(name, Some(exe), Duration::from_secs(3))?;
+    client.send(&hello())?;
+    let _ = client.receive()?;
+    client.send(&Message::ListWatches)?;
+    match client.receive()? {
+        Some(Message::WatchList(list)) => Ok(list),
+        other => Err(std::io::Error::other(format!(
+            "unexpected answer {other:?}"
+        ))),
+    }
+}
+
+/// Sends `message` to the engine on pipe `name` and returns its answer: for a
+/// [`Message::Command`] whether it was done and what the engine said; for
+/// [`Message::Shutdown`] it waits until the engine has closed the pipe
+/// (`peekbuddy --mark`, `--pause`, `--resume`, `--quit`, #649).
+///
+/// # Errors
+///
+/// The pipe error, or an unexpected answer.
+pub fn command_of(name: &str, exe: &Path, message: &Message) -> std::io::Result<(bool, String)> {
+    let mut client = PipeClient::connect(name, Some(exe), Duration::from_secs(3))?;
+    client.send(&hello())?;
+    let _ = client.receive()?;
+    client.send(message)?;
+    if matches!(message, Message::Shutdown) {
+        // The engine says it stops and closes the pipe when its shutdown is
+        // done: read until then.
+        while let Ok(Some(_)) = client.receive() {}
+        return Ok((true, String::from("the engine has stopped")));
+    }
+    match client.receive()? {
+        Some(Message::CommandResult { ok, message }) => Ok((ok, message)),
+        other => Err(std::io::Error::other(format!(
+            "unexpected answer {other:?}"
+        ))),
     }
 }
 
@@ -365,7 +444,7 @@ mod tests {
                     ..peekbuddy_core::settings::Settings::default()
                 },
                 dir.join("settings.toml"),
-                true,
+                None,
                 Box::new(Rows),
                 crate::pause_ctl::now_ticks,
             ),
@@ -548,6 +627,27 @@ mod tests {
         }
         // The refused text did not replace the good file.
         assert_eq!(std::fs::read_to_string(&ctx.settings_path).unwrap(), after);
+
+        // #616: a rule from the settings screen is saved, so the form the
+        // viewer reloads from the file still lists it, and the answer says
+        // when it takes effect.
+        let with_rule = "version = 1\n[[rule]]\nname = \"bursts\"\nthreshold = 5\n";
+        match answer(
+            &ctx,
+            &Message::Command(Command::ApplySettings {
+                toml: with_rule.to_owned(),
+            }),
+        )
+        .as_slice()
+        {
+            [Message::CommandResult { ok: true, message }] => {
+                assert!(message.contains(super::RULES_AT_RESTART), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let saved = std::fs::read_to_string(&ctx.settings_path).unwrap();
+        assert!(saved.contains("name = \"bursts\""), "{saved}");
+        assert!(saved.contains("threshold = 5"), "{saved}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

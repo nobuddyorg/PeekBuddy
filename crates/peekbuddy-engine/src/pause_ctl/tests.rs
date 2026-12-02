@@ -45,19 +45,39 @@ fn temp(tag: &str) -> PathBuf {
 }
 
 fn ctl(tag: &str, watches: Vec<Watch>, writable: bool) -> (Arc<PauseCtl>, Rows, PathBuf) {
-    let settings = Settings {
-        watches,
-        ..Settings::default()
-    };
+    ctl_of(
+        tag,
+        Settings {
+            watches,
+            ..Settings::default()
+        },
+        writable,
+    )
+}
+
+fn ctl_of(tag: &str, settings: Settings, writable: bool) -> (Arc<PauseCtl>, Rows, PathBuf) {
+    ctl_at(tag, settings, writable, || (1, 2))
+}
+
+fn ctl_at(
+    tag: &str,
+    settings: Settings,
+    writable: bool,
+    clock: Clock,
+) -> (Arc<PauseCtl>, Rows, PathBuf) {
     let path = temp(tag);
     std::fs::write(&path, to_toml(&settings).unwrap()).unwrap();
     let rows = Rows::default();
     let ctl = PauseCtl::new(
         settings,
         path.clone(),
-        writable,
+        if writable {
+            None
+        } else {
+            crate::settings::State::TooNew { version: 2 }.refusal()
+        },
         Box::new(rows.clone()),
-        || (1, 2),
+        clock,
     );
     (ctl, rows, path)
 }
@@ -97,6 +117,46 @@ fn pause_all_and_resume_all_write_one_row_per_watch_with_the_missed_count() {
     assert!(reload(&path).watches.iter().all(|w| w.enabled));
 }
 
+/// The clock of the timed pause test, in FILETIME ticks.
+static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+fn test_clock() -> (u64, u64) {
+    (NOW.load(std::sync::atomic::Ordering::SeqCst), 0)
+}
+
+/// #648: a timed pause resumes once its time is up, with the usual `Live`
+/// rows and what was missed meanwhile; a pause until resumed has no end.
+#[test]
+fn a_timed_pause_resumes_when_the_time_is_up_with_the_missed_count() {
+    let settings = Settings {
+        watches: vec![watch("a", true), watch("b", true)],
+        ..Settings::default()
+    };
+    let (ctl, rows, _) = ctl_at("timed", settings, true, test_clock);
+    ctl.pause_all_for(60);
+    let until = 1_000 + 60 * 10_000_000;
+    assert_eq!(ctl.paused_until(), Some(until));
+    ctl.pause().note_missed(RootIdx(1));
+    ctl.pause().note_missed(RootIdx(1));
+    NOW.store(until - 1, std::sync::atomic::Ordering::SeqCst);
+    assert!(!ctl.resume_if_due(), "not yet");
+    assert_eq!(rows.states().len(), 2, "only the two pause rows");
+    NOW.store(until, std::sync::atomic::Ordering::SeqCst);
+    assert!(ctl.resume_if_due());
+    let states = rows.states();
+    assert_eq!(states.get(2), Some(&(0, WatchState::Live, 0)));
+    assert_eq!(states.get(3), Some(&(1, WatchState::Live, 2)));
+    assert_eq!(ctl.paused_until(), None);
+    assert!(!ctl.resume_if_due(), "once");
+    // A pause until resumed has no end, and a resume clears a timed one.
+    ctl.pause_all();
+    assert_eq!(ctl.paused_until(), None);
+    ctl.pause_all_for(1);
+    assert!(ctl.paused_until().is_some());
+    ctl.resume_all();
+    assert_eq!(ctl.paused_until(), None);
+}
+
 #[test]
 fn a_single_watch_pause_is_persisted_and_logged_on_start() {
     let (ctl, rows, path) = ctl("one", vec![watch("a", true), watch("b", true)], true);
@@ -107,7 +167,7 @@ fn a_single_watch_pause_is_persisted_and_logged_on_start() {
     // The next start: the watch comes up paused and says so.
     let settings = reload(&path);
     let rows = Rows::default();
-    let restarted = PauseCtl::new(settings, path.clone(), true, Box::new(rows.clone()), || {
+    let restarted = PauseCtl::new(settings, path.clone(), None, Box::new(rows.clone()), || {
         (1, 2)
     });
     assert!(restarted.pause().is_paused(RootIdx(1)));
@@ -173,7 +233,7 @@ fn the_pause_control_describes_itself_in_debug_output() {
     let ctl = PauseCtl::new(
         Settings::default(),
         std::env::temp_dir().join("pb-pausectl-debug.toml"),
-        false,
+        Some(String::from("locked")),
         Box::new(Rows::default()),
         now_ticks,
     );
@@ -402,6 +462,43 @@ fn applied_settings_keep_the_watches_and_a_later_pause_does_not_undo_them() {
     assert!(!again.watches[0].enabled);
 }
 
+/// #616: rules from the settings screen are saved, and the answer says
+/// they wait for the next start; one that names a watch the engine does not
+/// have is refused and nothing is written.
+#[test]
+fn applied_rules_are_saved_and_wait_for_the_next_start() {
+    use peekbuddy_core::rules::Rule;
+
+    let (ctl, _rows, path) = ctl("apply-rules", vec![watch("a", true)], true);
+    let rule = Rule {
+        name: String::from("new"),
+        watches: vec![String::from("a")],
+        ..Rule::default()
+    };
+    let mut new = Settings {
+        rules: vec![rule.clone()],
+        ..Settings::default()
+    };
+    assert!(ctl.apply_settings(&new).unwrap().rules_at_restart);
+    assert_eq!(reload(&path).rules, std::slice::from_ref(&rule));
+    // A pause writes the file from the control's state, which has the rule.
+    ctl.set_watch("a", true).unwrap();
+    assert_eq!(reload(&path).rules, [rule]);
+    // Back to the rules the engine runs: nothing waits.
+    assert!(
+        !ctl.apply_settings(&Settings::default())
+            .unwrap()
+            .rules_at_restart
+    );
+    assert_eq!(reload(&path).rules, []);
+
+    let before = std::fs::read_to_string(&path).unwrap();
+    new.rules[0].watches = vec![String::from("gone")];
+    let refused = ctl.apply_settings(&new).unwrap_err();
+    assert!(refused.contains("gone"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
 #[test]
 fn settings_from_a_newer_version_are_not_applied() {
     let (ctl, _rows, path) = ctl("apply-newer", vec![watch("a", true)], false);
@@ -426,4 +523,216 @@ fn the_tray_lists_an_added_watch_and_not_a_removed_one_with_their_positions() {
     // A global pause shows on every listed watch.
     ctl.pause_all();
     assert!(ctl.tray_watches().iter().all(|(_, _, paused)| *paused));
+}
+
+/// #618: an engine that could not use the file refuses every edit with what
+/// is wrong and where, not with the text for a file from a newer build.
+#[test]
+fn an_invalid_file_is_refused_with_its_problem_and_position() {
+    let state = crate::settings::State::Invalid {
+        problems: vec![String::from("3:1: unknown key `autostrat`")],
+    };
+    let path = temp("invalid-lock");
+    std::fs::write(&path, "version = 1\nautostrat = true\n").unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    let ctl = PauseCtl::new(
+        Settings::default(),
+        path.clone(),
+        state.refusal(),
+        Box::new(Rows::default()),
+        || (1, 2),
+    );
+    let refused = ctl.apply_settings(&Settings::default()).unwrap_err();
+    assert!(refused.contains("has a problem"), "{refused}");
+    assert!(refused.contains("3:1"), "{refused}");
+    assert!(!refused.contains("newer version"), "{refused}");
+    let edit = ctl.add_watch("C:/added", false, &context()).unwrap_err();
+    assert!(edit.to_string().contains("3:1"), "{edit}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+/// #624: an edit made by hand while the engine runs is not written over by
+/// a pause, an add or an apply; each says why.
+#[test]
+fn a_hand_edit_made_while_the_engine_runs_survives() {
+    let (ctl, _rows, path) = ctl("hand-edit", vec![watch("a", true)], true);
+    // The engine's own writes go on as long as nobody else writes.
+    ctl.set_watch("a", true).unwrap();
+    ctl.set_watch("a", false).unwrap();
+    let mut edited = std::fs::read_to_string(&path).unwrap();
+    edited.insert_str(0, "# my note\n");
+    edited = edited.replace("recursive = true", "recursive = false");
+    std::fs::write(&path, &edited).unwrap();
+
+    let refused = ctl.set_watch("a", true).unwrap_err();
+    assert!(refused.contains("changed outside PeekBuddy"), "{refused}");
+    assert!(ctl.pause().is_paused(RootIdx(0)), "the pause itself holds");
+    assert!(ctl.apply_settings(&Settings::default()).is_err());
+    let _asked = bind_fake(&ctl, true);
+    assert!(ctl.add_watch("C:/added", false, &context()).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+}
+
+/// #620: the tray hint is noted through the control, once: a pause later
+/// in the same session keeps the note and is not refused as a hand edit,
+/// `first_run` stays for the viewer, and a file the engine does not write
+/// is left alone.
+#[test]
+fn the_tray_hint_is_noted_once_and_first_run_is_left_to_the_viewer() {
+    let mut settings = Settings {
+        watches: vec![watch("a", true)],
+        ..Settings::default()
+    };
+    settings.general.first_run = true;
+    let path = temp("firstrun");
+    std::fs::write(&path, to_toml(&settings).unwrap()).unwrap();
+    let ctl = PauseCtl::new(
+        settings.clone(),
+        path.clone(),
+        None,
+        Box::new(Rows::default()),
+        || (1, 2),
+    );
+    ctl.mark_tray_hint_shown().unwrap();
+    let saved = reload(&path);
+    assert!(saved.general.tray_hint_shown);
+    assert!(saved.general.first_run);
+    ctl.set_watch("a", true).unwrap();
+    assert!(reload(&path).general.tray_hint_shown);
+
+    let path = temp("firstrun-locked");
+    std::fs::write(&path, to_toml(&settings).unwrap()).unwrap();
+    let locked = PauseCtl::new(
+        settings,
+        path.clone(),
+        Some(String::from("locked")),
+        Box::new(Rows::default()),
+        || (1, 2),
+    );
+    let before = std::fs::read(&path).unwrap();
+    locked.mark_tray_hint_shown().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+fn rule(name: &str, watches: &[&str]) -> peekbuddy_core::rules::Rule {
+    peekbuddy_core::rules::Rule {
+        name: name.to_owned(),
+        watches: watches.iter().map(|id| (*id).to_owned()).collect(),
+        ..peekbuddy_core::rules::Rule::default()
+    }
+}
+
+/// #617: removing a watch that rules name leaves a file the next start
+/// accepts: a rule that named only it goes, the others lose it.
+#[test]
+fn removing_a_watch_that_rules_name_leaves_a_valid_file() {
+    let (ctl, _rows, path) = ctl_of(
+        "remove-rules",
+        Settings {
+            watches: vec![watch("docs", true), watch("src", true)],
+            rules: vec![
+                rule("only docs", &["docs"]),
+                rule("both", &["docs", "src"]),
+                rule("every watch", &[]),
+            ],
+            ..Settings::default()
+        },
+        true,
+    );
+    let removed = ctl.remove_watch("docs").unwrap();
+    assert_eq!(removed.rules.deleted, ["only docs"]);
+    assert_eq!(removed.rules.narrowed, ["both"]);
+    let saved = reload(&path);
+    let rules: Vec<(&str, Vec<&str>)> = saved
+        .rules
+        .iter()
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.watches.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(rules, [("both", vec!["src"]), ("every watch", vec![])]);
+    // A later pause writes the control's state, which has the same rules.
+    ctl.set_watch("src", true).unwrap();
+    assert_eq!(reload(&path).rules, saved.rules);
+}
+
+/// #617: every write the engine makes (add, remove, pause, apply) gives a
+/// file `load` accepts, and a state that would not load is never written.
+#[test]
+fn no_write_of_the_engine_produces_a_file_the_next_start_refuses() {
+    let (ctl, _rows, path) = ctl_of(
+        "valid-writes",
+        Settings {
+            watches: vec![watch("a", true), watch("b", true)],
+            rules: vec![rule("on a", &["a"])],
+            ..Settings::default()
+        },
+        true,
+    );
+    let _asked = bind_fake(&ctl, true);
+    ctl.add_watch("C:/added", false, &context()).unwrap();
+    let _ = reload(&path);
+    ctl.set_watch("b", true).unwrap();
+    let _ = reload(&path);
+    ctl.pause_all();
+    ctl.resume_all();
+    let _ = reload(&path);
+    ctl.remove_watch("a").unwrap();
+    let _ = reload(&path);
+    let mut new = reload(&path);
+    new.general.theme = peekbuddy_core::settings::Theme::Dark;
+    ctl.apply_settings(&new).unwrap();
+    let _ = reload(&path);
+
+    // A state the validator refuses (a rule naming a watch that is not
+    // there) is not written, and the file stays as it was.
+    let (broken, _rows, path) = ctl_of(
+        "invalid-write",
+        Settings {
+            watches: vec![watch("a", true)],
+            rules: vec![rule("on gone", &["gone"])],
+            ..Settings::default()
+        },
+        true,
+    );
+    let before = std::fs::read_to_string(&path).unwrap();
+    let refused = broken.set_watch("a", true).unwrap_err();
+    assert!(refused.contains("would refuse"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+/// #625: saved caps go to the running store at once; saved filters wait
+/// for the next start, and the answer says which is which.
+#[test]
+fn saved_caps_reach_the_store_and_filters_wait_for_a_restart() {
+    use std::sync::{Arc, Mutex};
+
+    let (ctl, _rows, _path) = ctl("apply-caps", vec![watch("a", true)], true);
+    let seen: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    ctl.on_caps(Box::new(move |store| {
+        sink.lock().unwrap().push(store.max_age_days);
+    }));
+    let mut new = Settings::default();
+    new.store.max_age_days = Some(3);
+    let applied = ctl.apply_settings(&new).unwrap();
+    assert!(
+        applied.caps_now && !applied.filters_at_restart,
+        "{applied:?}"
+    );
+    assert_eq!(*seen.lock().unwrap(), [Some(3)]);
+    // The same caps again: nothing new for the store.
+    let applied = ctl.apply_settings(&new).unwrap();
+    assert!(!applied.caps_now, "{applied:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // A filter change is saved and waits for the next start.
+    new.filters.exclude_globs.push(String::from("*.tmp"));
+    let applied = ctl.apply_settings(&new).unwrap();
+    assert!(
+        applied.filters_at_restart && !applied.caps_now,
+        "{applied:?}"
+    );
 }

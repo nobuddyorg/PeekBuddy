@@ -59,7 +59,9 @@ event segments rotate by day and are deleted by retention while the snapshot
 must outlive both. Memory never scales with the tree: a walk holds one
 directory's listing plus the map of unmatched file ids used to pair renames.
 
-One walk is one transaction. The snapshot is committed only after the walk's
+One walk is one transaction. After it commits, the WAL is checkpointed with
+`TRUNCATE`, and `journal_size_limit` is 4 MiB, so a baseline does not leave a
+WAL as large as the database behind (#669). The snapshot is committed only after the walk's
 rows are durable in the event store (`StoreRows::flush` waits for the writer
 and checks that no batch was lost). A cancelled walk and a walk whose rows
 are not durable roll back, so the snapshot never moves past the rows that
@@ -91,7 +93,11 @@ consequences, one of them handled:
   whether each is still there (`DirSource::exists`, attributes only, a reparse
   point is not followed) and writes `ReconciledDeleted` for those that are
   gone. A path the comparison already reported as deleted can get a second
-  row; the derived view folds it. Cost: proportional to the live rows since
-  the last walk, once per gap, and nothing on the hot path. If retention has
+  row; the derived view folds it. The same pass reads the live deletes and
+  renames away, so a path the live stream already reported as gone gets no
+  row; a path seen a moment ago is not probed again; and at most 1,024 gone
+  paths wait in memory before their rows are written (#675). Cost:
+  proportional to the live rows since the last walk, once per gap, and
+  nothing on the hot path. If retention has
   already deleted the segments of that window, those paths are reported as
   before (never fewer rows than without it).

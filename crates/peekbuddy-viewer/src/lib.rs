@@ -35,6 +35,7 @@ pub mod link;
 pub mod onboarding;
 pub mod order;
 pub mod rows;
+pub mod saves;
 pub mod selection;
 pub mod settings_ui;
 pub mod shell;
@@ -95,6 +96,9 @@ pub struct Options {
     pub engine_args: Vec<OsString>,
     /// Name of the event a second launch raises to bring this window up.
     pub show_event: String,
+    /// The tab to start on (`--tab`); a second launch that asks for the
+    /// Settings tab raises [`settings_event`] of [`Options::show_event`].
+    pub tab: Option<watches::Tab>,
     /// The window title: `PeekBuddy`, or [`isolated_title`].
     pub title: String,
     /// The milestones table of this process (F7).
@@ -103,6 +107,13 @@ pub struct Options {
     pub probe: Option<Probe>,
     /// What the About section shows about this build.
     pub about: settings_ui::About,
+}
+
+/// The name of the event a second launch raises to switch the open viewer to
+/// its Settings tab (#629), derived from the show event.
+#[must_use]
+pub fn settings_event(show_event: &str) -> String {
+    format!("{show_event}.Settings")
 }
 
 /// Runs the viewer window until it is closed.
@@ -146,6 +157,7 @@ mod tests {
             exe: "peekbuddy.exe".into(),
             engine_args: Vec::new(),
             show_event: String::from("event"),
+            tab: None,
             title: String::from("PeekBuddy"),
             table: Arc::new(MilestoneTable::new()),
             probe: None,
@@ -194,12 +206,20 @@ pub(crate) mod a11y {
     }
 
     /// Fails when a control on screen has no name, and when there is no
-    /// control at all (a harness that drew nothing would pass otherwise).
+    /// control at all (a harness that drew nothing would pass otherwise). A
+    /// node that takes the keyboard focus counts as a control whatever its
+    /// role (#633).
     pub(crate) fn assert_every_control_is_named<S>(harness: &Harness<'_, S>) {
         let unnamed: Vec<String> = harness
             .root()
             .children_recursive()
-            .filter(|node| CONTROLS.contains(&node.accesskit_node().role()))
+            .filter(|node| {
+                CONTROLS.contains(&node.accesskit_node().role())
+                    || node
+                        .accesskit_node()
+                        .data()
+                        .supports_action(egui::accesskit::Action::Focus)
+            })
             .filter(|node| {
                 node.accesskit_node()
                     .label()

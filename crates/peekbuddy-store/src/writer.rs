@@ -713,6 +713,17 @@ impl Writer {
         Ok((writer, skipped))
     }
 
+    /// Replaces the retention caps of a rotating writer and applies them at
+    /// once (#625): what the new caps no longer allow goes now, not at the
+    /// next rotation or start. The purge rows wait for
+    /// [`Writer::flush_system_rows`]. `now` is FILETIME ticks.
+    pub fn set_caps(&mut self, caps: Caps, now: u64) {
+        if let Some(seg) = &mut self.segments {
+            seg.context.caps = caps;
+            let _ = seg.context.enforce(now.cast_signed());
+        }
+    }
+
     /// The name of the segment file being written, when the writer rotates.
     #[must_use]
     pub fn segment_file(&self) -> Option<&str> {

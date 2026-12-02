@@ -25,7 +25,13 @@ Button "More" 915.5,78.0 46.8x20.0
 Button "Compact" 970.3,78.0 67.9x20.0
 Button "Details" 16.0,101.0 55.8x20.0
 Button "Columns" 16.0,124.0 66.4x20.0
+Button "Saved filters" 90.4,124.0 87.1x20.0
 Splitter "Resize panel" 798.0,147.0 6.0x332.0
+Row "2026-10-26 12:00:00.020, ~ Modified, C:\\w\\invoice\\u{202E}fdp..." 16.0,173.0 225.0x22.0
+Button "Time" 16.0,152.5 28.6x15.0
+Splitter "Resize the Time column" 238.0,144.0 6.0x338.0
+Splitter "Resize the Kind column" 450.5,144.0 6.0x338.0
+Splitter "Resize the Path column" 798.0,144.0 6.0x338.0
 
 [painted, back to front]
 rect 8.0,8.0 1084.0x504.0 fill #1b1b1b
@@ -51,7 +57,7 @@ text 287.8,48.5 47.4x15.0 #d7d7d7 "Settings"
 linesegment 15.5,71.5 1069.0x1.0
 text 16.0,78.0 38.7x20.0 #8c8c8c "Search"
 rect 62.7,78.0 200.0x20.0 fill #0a0a0a
-text 70.7,80.0 93.6x15.0 #8c8c8c99 "name contains..."
+text 70.7,80.0 139.5x15.0 #969696 "name contains... (Ctrl+F)"
 text 70.7,80.0 0.0x15.0 #d7d7d7 ""
 rect 270.7,78.0 62.3x20.0
 text 278.7,80.5 46.3x15.0 #d7d7d7 "Created"
@@ -80,7 +86,9 @@ rect 16.0,101.0 55.8x20.0 fill #005c80
 text 24.0,103.5 39.8x15.0 #c0deff "Details"
 rect 16.0,124.0 66.4x20.0 fill #323232
 text 24.0,126.5 50.4x15.0 #d7d7d7 "Columns"
-text 16.0,124.0 232.9x20.0 #8c8c8c "about 20 events, 1 selected"
+rect 90.4,124.0 87.1x20.0 fill #323232
+text 98.4,126.5 71.1x15.0 #d7d7d7 "Saved filters"
+text 16.0,124.0 290.9x20.0 #8c8c8c "20 events, 1 selected"
 rect 802.0,147.0 282.0x332.0 fill #1b1b1b
 rect 810.0,149.0 257.1x431.0
 text 810.0,151.5 10.8x15.0 #ffffff "Id"
@@ -114,13 +122,13 @@ rect 1074.0,149.0 2.0x249.6
 linesegment 801.0,146.5 1.0x333.0
 rect 16.0,147.0 785.0x466.0
 rect 16.0,173.0 225.0x22.0 fill #005c80
-text 16.0,176.5 144.5x15.0 #8c8c8c "2026-10-26 12:00:00.020"
+text 16.0,176.5 144.5x15.0 #c0deff "2026-10-26 12:00:00.020"
 rect 241.0,173.0 212.5x22.0 fill #005c80
-text 241.0,176.5 62.4x15.0 #8c8c8c "~ Modified"
+text 241.0,176.5 62.4x15.0 #c0deff "~ Modified"
 rect 453.5,173.0 347.5x22.0 fill #005c80
 text 453.5,176.5 6.5x15.0 #ff8f00 "! "
-text 460.0,177.5 75.8x15.0 #8c8c8c "C:\\w\\invoice\\"
-text 535.8,177.5 88.6x15.0 #8c8c8c "u{202E}fdp.exe"
+text 460.0,177.5 75.8x15.0 #c0deff "C:\\w\\invoice\\"
+text 535.8,177.5 88.6x15.0 #c0deff "u{202E}fdp.exe"
 text 16.0,198.5 144.5x15.0 #8c8c8c "2026-10-26 12:00:00.019"
 text 241.0,198.5 62.4x15.0 #8c8c8c "~ Modified"
 text 453.5,198.5 6.5x15.0 #ff8f00 "! "

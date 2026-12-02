@@ -137,13 +137,7 @@ fn a_rule_without_a_toast_needs_a_command() {
 #[test]
 fn kind_names_are_the_export_names_of_file_changes_only() {
     let all = kind_set(&[]).unwrap();
-    for name in [
-        "created",
-        "modified",
-        "deleted",
-        "renamed_to",
-        "reconciled_created",
-    ] {
+    for name in ["created", "modified", "deleted", "renamed_to"] {
         let one = kind_set(&[name.to_owned()]).unwrap();
         assert!(!one.is_empty(), "{name}");
         assert!(!all.is_empty());
@@ -153,8 +147,18 @@ fn kind_names_are_the_export_names_of_file_changes_only() {
         "engine_started",
         "marker",
         "watch_state:live",
+        "reconciled_created",
         "",
     ] {
         assert!(kind_set(&[name.to_owned()]).is_err(), "{name:?}");
     }
+}
+
+/// #626: rules see the live stream, so a reconcile kind is refused with a
+/// message that says so.
+#[test]
+fn a_reconcile_kind_is_refused_with_a_reason() {
+    let refused = kind_set(&[String::from("reconciled_created")]).unwrap_err();
+    assert!(refused.contains("reconcile walk"), "{refused}");
+    assert!(kind_set(&[String::from("created")]).is_ok());
 }

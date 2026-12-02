@@ -108,7 +108,7 @@ pub fn preset_choices() -> Vec<PresetChoice> {
 pub const PRESET_NOTE: &str = "hidden in view (recorded)";
 
 /// The form, as text so that a wrong value can be typed and refused.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Form {
     age: String,
     total: String,
@@ -125,6 +125,11 @@ struct Form {
 #[derive(Debug, Default)]
 pub struct SettingsScreen {
     form: Form,
+    /// The form as it was loaded: what Discard goes back to, and what tells
+    /// unsaved changes (#640).
+    loaded: Form,
+    /// The watches a rule can name, as (id, path).
+    watches: Vec<(String, String)>,
     /// What the engine refused with, one problem per line.
     errors: Vec<String>,
     /// Problems found before asking the engine.
@@ -138,13 +143,75 @@ pub struct SettingsScreen {
     choices: Vec<PresetChoice>,
     diagnostics: Option<String>,
     collecting: bool,
+    /// The caps of the saved settings, to tell a lowered cap (#635).
+    saved_caps: Caps,
+    /// A save that lowers a cap, waiting for the user's yes: the edit and
+    /// one line per lowered cap.
+    confirm: Option<(SettingsEdit, Vec<String>)>,
 }
 
-/// Bytes as megabytes with one decimal, for the disk usage line.
+/// The watches of `settings` as (id, path), in their order.
+fn watch_list(settings: &Settings) -> Vec<(String, String)> {
+    settings
+        .watches
+        .iter()
+        .map(|watch| (watch.id.clone(), watch.path.clone()))
+        .collect()
+}
+
+/// The retention caps: days, megabytes, rows.
+type Caps = (Option<u32>, Option<u64>, Option<u64>);
+
+/// One line per cap that is newly set or lower than before, saying what goes
+/// (#635); empty when nothing would be deleted that was kept before.
+#[must_use]
+pub fn lowered_caps(before: Caps, after: Caps) -> Vec<String> {
+    /// The new cap when it keeps less than the old one did.
+    fn lower<T: PartialOrd + Copy>(before: Option<T>, after: Option<T>) -> Option<T> {
+        match (before, after) {
+            (None, Some(now)) => Some(now),
+            (Some(was), Some(now)) if now < was => Some(now),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(now) = lower(before.0, after.0) {
+        let was = before
+            .0
+            .map_or_else(|| String::from("no cap"), |v| format!("{v} days"));
+        out.push(format!(
+            "Days: {was} to {now} days. Segments whose newest change is older than {now} days \
+             are deleted."
+        ));
+    }
+    if let Some(now) = lower(before.1, after.1) {
+        let was = before
+            .1
+            .map_or_else(|| String::from("no cap"), |v| format!("{v} MB"));
+        out.push(format!(
+            "Size: {was} to {now} MB. The oldest segments are deleted until the log is below \
+             {now} MB."
+        ));
+    }
+    if let Some(now) = lower(before.2, after.2) {
+        let was = before
+            .2
+            .map_or_else(|| String::from("no cap"), |v| format!("{v} rows"));
+        out.push(format!(
+            "Rows: {was} to {now} rows. The oldest segments are deleted until at most {now} rows \
+             are left."
+        ));
+    }
+    out
+}
+
+/// Bytes as megabytes with one decimal, for the disk usage line. A
+/// megabyte is 1024 x 1024 bytes, as in the cap next to it and in the grid
+/// (#646).
 #[must_use]
 pub fn megabytes(bytes: u64) -> String {
     // Integer arithmetic: tenths of a megabyte, rounded down.
-    let tenths = bytes / 100_000;
+    let tenths = u128::from(bytes) * 10 / (1024 * 1024);
     format!("{}.{} MB", tenths / 10, tenths % 10)
 }
 
@@ -156,6 +223,10 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<Option<T>, ()> {
         text.parse().map(Some).map_err(|_| ())
     }
 }
+
+/// What the Retention section says while every cap field is empty (#615).
+pub const NO_CAP: &str = "No cap is set: the log grows until the disk is full. A new install \
+                          keeps 30 days and at most 2048 MB.";
 
 impl SettingsScreen {
     /// A screen for the data folder `data_dir`.
@@ -192,9 +263,34 @@ impl SettingsScreen {
             presets: settings.filters.presets.iter().cloned().collect(),
             rules: settings.rules.iter().map(RuleForm::from_rule).collect(),
         };
+        self.loaded = self.form.clone();
+        self.watches = watch_list(settings);
+        self.saved_caps = (
+            settings.store.max_age_days,
+            settings.store.max_total_mb,
+            settings.store.max_rows,
+        );
+        self.confirm = None;
         self.errors.clear();
         self.local.clear();
         self.local_rule.clear();
+    }
+
+    /// Fills the form when the tab opens, unless it holds changes that were
+    /// not saved: those stay until they are saved or discarded (#640). The
+    /// watches a rule can name are taken either way.
+    pub fn open(&mut self, settings: &Settings) {
+        if self.is_dirty() {
+            self.watches = watch_list(settings);
+        } else {
+            self.load(settings);
+        }
+    }
+
+    /// Whether the form differs from what was loaded.
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.form != self.loaded
     }
 
     /// The disk the segments use now, from the app.
@@ -325,12 +421,23 @@ impl SettingsScreen {
                 self.viewing(ui);
                 self.notifications(ui);
                 self.general(ui);
-                if ui.button("Save").clicked() {
-                    if let Some(edit) = self.edit() {
-                        actions.push(SettingsAction::Apply(edit));
-                    } else {
-                        self.status = Some((false, String::from("Nothing was changed.")));
-                    }
+                let (save, discard) = ui
+                    .horizontal(|ui| {
+                        let save = ui.button("Save").clicked();
+                        // Beside Save, so nothing above it moves when the
+                        // form changes (#640).
+                        let mut discard = false;
+                        if self.is_dirty() {
+                            ui.colored_label(ui.visuals().warn_fg_color, "Unsaved changes");
+                            discard = ui.button("Discard").clicked();
+                        }
+                        (save, discard)
+                    })
+                    .inner;
+                if discard {
+                    self.discard();
+                } else if save {
+                    self.save(&mut actions);
                 }
                 self.outcome(ui);
                 ui.separator();
@@ -338,7 +445,80 @@ impl SettingsScreen {
                 self.about_section(ui, &mut actions);
             });
         self.preview(ui);
+        self.confirm_caps(ui, &mut actions);
         actions
+    }
+
+    /// Goes back to the form as it was loaded (#640).
+    fn discard(&mut self) {
+        self.form = self.loaded.clone();
+        self.local.clear();
+        self.local_rule.clear();
+        self.errors.clear();
+        self.status = None;
+    }
+
+    /// Sends the form, or asks first when it lowers a cap.
+    fn save(&mut self, actions: &mut Vec<SettingsAction>) {
+        if let Some(edit) = self.edit() {
+            // A cap that deletes history is asked about first (#635);
+            // raising or clearing one is not.
+            let lines = lowered_caps(
+                self.saved_caps,
+                (edit.max_age_days, edit.max_total_mb, edit.max_rows),
+            );
+            if lines.is_empty() {
+                actions.push(SettingsAction::Apply(edit));
+            } else {
+                self.confirm = Some((edit, lines));
+            }
+        } else {
+            self.status = Some((false, String::from("Nothing was changed.")));
+        }
+    }
+
+    /// The question before a save that deletes history (#635): what each
+    /// lowered cap deletes and how much the log uses now. Cancel keeps the
+    /// form as it is.
+    fn confirm_caps(&mut self, ui: &egui::Ui, actions: &mut Vec<SettingsAction>) {
+        let Some((edit, lines)) = &self.confirm else {
+            return;
+        };
+        let mut answer = None;
+        egui::Window::new("Delete history?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_width(460.0);
+                ui.label("Saving deletes history that is kept now:");
+                for line in lines {
+                    ui.label(format!("- {line}"));
+                }
+                if let Some(bytes) = self.usage {
+                    ui.label(format!("The log uses {} on disk now.", megabytes(bytes)));
+                }
+                ui.label("Deleted history cannot be brought back.");
+                ui.horizontal(|ui| {
+                    if ui.button("Delete and save").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            answer = answer.or(Some(false));
+        }
+        match answer {
+            Some(true) => {
+                actions.push(SettingsAction::Apply(edit.clone()));
+                self.confirm = None;
+            }
+            Some(false) => self.confirm = None,
+            None => {}
+        }
     }
 
     fn retention(&mut self, ui: &mut egui::Ui) {
@@ -371,9 +551,15 @@ impl SettingsScreen {
             Field::Rows,
             "no cap",
         );
+        if [&self.form.age, &self.form.total, &self.form.rows]
+            .iter()
+            .all(|text| text.trim().is_empty())
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, NO_CAP);
+        }
         ui.label(
-            "Lowering a cap deletes the oldest segments above it at the next retention pass. \
-             Deleted history cannot be brought back.",
+            "Lowering a cap deletes the oldest segments above it at the next retention pass; \
+             Save asks first. Deleted history cannot be brought back.",
         );
     }
 
@@ -385,7 +571,7 @@ impl SettingsScreen {
             "Group rapid events of one file within (ms)",
             "view.coalesce_ms",
             Field::Coalesce,
-            "150",
+            &peekbuddy_core::settings::DEFAULT_COALESCE_MS.to_string(),
         );
         ui.label(format!(
             "From {} to {} ms. This only changes how the compact view groups rows; the \
@@ -431,12 +617,17 @@ impl SettingsScreen {
             "Show notifications as Windows toasts (otherwise a tray balloon)",
         );
         ui.label(
-            "This adds a PeekBuddy shortcut to your Start menu, which Windows needs to show              toasts for a program that is not installed. Switching it off removes the              shortcut. It takes effect the next time PeekBuddy's engine starts.",
+            "This adds a PeekBuddy shortcut to your Start menu, which Windows needs to show \
+             toasts for a program that is not installed. Switching it off removes the \
+             shortcut. It takes effect the next time PeekBuddy's engine starts.",
         );
         ui.label(
-            "A rule tells you when a pattern shows up in the changes, for example three              deleted files in a folder within ten seconds. It shows a notification on this              PC and can start a program you choose. Nothing is sent anywhere.",
+            "A rule tells you when a pattern shows up in the changes, for example three \
+             deleted files in a folder within ten seconds. It shows a notification on this \
+             PC and can start a program you choose. Nothing is sent anywhere.",
         );
         let mut remove = None;
+        let watches = self.watches.clone();
         for index in 0..self.form.rules.len() {
             let problems: Vec<String> = self
                 .rule_problems(index)
@@ -445,7 +636,7 @@ impl SettingsScreen {
                 .collect();
             let problems: Vec<&str> = problems.iter().map(String::as_str).collect();
             if let Some(form) = self.form.rules.get_mut(index)
-                && show_rule(ui, index, form, &problems)
+                && show_rule(ui, index, form, &watches, &problems)
             {
                 remove = Some(index);
             }
@@ -611,4 +802,5 @@ enum Field {
 }
 
 #[cfg(test)]
+#[expect(clippy::panic, reason = "a test panics on an unexpected action")]
 mod tests;

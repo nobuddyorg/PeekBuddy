@@ -81,8 +81,11 @@ file record by record and removes it.
   `Stats::wal_blocked` is set. It clears with the first checkpoint that
   catches up after the reader has let go.
 - If the spill cannot be written either (disk full), the batch is dropped and
-  counted in `lost_batches`. The engine must record a gap row and ask for a
-  reconcile: a loss is allowed only when it is detected (F2).
+  counted in `lost_batches`. Once the writer commits again, the capture sink
+  sees the count grow and raises a `RingFull` gap on every watch: one
+  `Overflow(RingFull)` row each and a reconcile, so a loss is allowed only
+  when it is detected (F2, #622). An event whose name is longer than a
+  standard batch holds (16 Ki units) gets a batch of its own.
 
 ## Day segments and retention (#54)
 
@@ -91,7 +94,10 @@ when the size cap, 1 GiB, forces another rotation within a day), next to a
 small `catalog.db`. The event id is **one sequence across all files**, so a
 cursor works across them and retention only ever removes whole oldest files.
 The catalog lists each segment with its id range, times, rows and size; it is
-a cache and is rebuilt from the files at start. The dictionary is repeated in
+a cache and is brought in line with the files at start. A sealed segment whose
+file still has the size recorded at its seal is taken from the catalog; only
+the open segment, new files and files of another size are read again (their
+event table is scanned), so a start does not read the whole log (#665). The dictionary is repeated in
 every segment (ADR 0017).
 
 - **Rotation** happens when the first event of a later local day arrives, or
@@ -137,9 +143,9 @@ it is never ruled out by its `rows` or `last_id`.
 | kinds | `kind / 256 IN (...)`, walking the id order |
 | watch root | the root id of that segment by path, then `event_root` |
 | time range | `stats.min_id/max_id` of the hours bound the ids, `ts` refines |
-| directory subtree | recursive CTE over `node(parent_id)`, membership of `+node_id` |
-| name, 3+ characters | the trigram index (folds case and diacritics), membership of `+node_id` |
-| name, shorter | `LIKE` on `node` (folds ASCII case only), membership of `+node_id` |
+| directory subtree | the node set of the segment: recursive CTE over `node(parent_id)`, or the nodes in id order |
+| name, 3+ characters | the node set: the trigram index (folds case and diacritics) |
+| name, shorter | the node set: `LIKE` on `node` (folds ASCII case only) |
 | hidden flags | `flags & mask = 0`; `Reader::hidden` counts the other side |
 
 A glob or regex runs in Rust over the reconstructed path with the matcher of
@@ -152,13 +158,41 @@ half the budget. A cancel flag is checked between windows and chunks. Each page
 carries the generation of its request so the viewer can drop stale answers. A
 segment deleted by retention shows up in `Page::retired` and is skipped.
 
-The subtree and name filters test `+node_id` (the unary plus keeps SQLite from
-using the `event_node` index): with the index the plan found the matching nodes
-first and then had to sort every matching event (`USE TEMP B-TREE FOR ORDER BY`)
-before it could return the first page, which costs time proportional to the
-matches, not to the page. Now the plan walks the ids in order and checks
-membership, and a page that finds its rows early costs what an unfiltered page
-costs. The price is paid by a rare filter, which scans: one window per step.
+The subtree and name filters do not go into the id walk's SQL. Through the
+`event_node` index the plan found the matching nodes first and then had to sort
+every matching event (`USE TEMP B-TREE FOR ORDER BY`) before it could return
+the first page; as `+node_id IN (subquery)` beside the id walk, SQLite built the
+whole set of matching nodes again at every execution, which cost a broad filter
+hundreds of milliseconds to seconds per call, on every scroll page and every
+idle tail poll (#657). Instead each segment's matching nodes become a **node
+set** (`read::nodes::NodeSet`), a bitmap over the node ids, kept in the reader
+with the segment's path cache:
+
+- It is built in steps that end with the scan budget, and a call that only
+  builds hands back a `resume` where it began. A small subtree (at most 2,048
+  nodes) is one step through the recursive CTE, a larger one 8,192 node ids
+  per step in id order (a node is in the subtree when its parent is; a parent
+  is always written first). A name of three characters or more takes 2,048
+  hits of the trigram index per step, so a rare name is one step; a shorter one
+  goes through `LIKE`, 8,192 node ids per step. The name test stays the
+  database's, so both statements match the same nodes.
+- Nodes are never changed once written, so the set only grows. Nodes the
+  writer adds to the open segment later are classified at the start of the
+  next call, or within the call when a fetched row names one.
+- The id walk reads the ids in order without a node clause, and a row whose
+  node is not in the set is skipped before its other columns are read. A page
+  that finds its rows early costs what an unfiltered page costs; a rare filter
+  pays one window per step.
+- While the set has at most `SELECTIVE_EVENTS` (20,000) nodes, the build also
+  counts their events up to that number. Few events take the index statement
+  (`event_node` and a sort of at most that many) instead of the walk. The
+  verdict is kept with the set. In the segment being written old nodes can
+  gain events, so a set with few counts the rows written since its last call
+  (at most 65,536 ids at once; more, and it is taken for one with many).
+- Memory: one bit per node id from the subtree's directory on (two bitmaps for
+  a subtree and a name together), about 125 KiB per million nodes, one set per
+  segment for the current filter.
+
 The plans of every query shape are snapshot tested
 (`tests/snapshots/read__page_query_plans.snap`), and the test fails on any
 `TEMP B-TREE`.

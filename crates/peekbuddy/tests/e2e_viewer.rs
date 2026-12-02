@@ -190,3 +190,50 @@ fn the_welcome_screens_work_through_ui_automation() {
     };
     assert!(status.success(), "{status:?}");
 }
+
+/// #629: a second launch with `--tab settings` switches the open viewer to
+/// its Settings tab, which is what the tray's Settings does.
+#[test]
+fn a_launch_with_the_settings_tab_opens_or_switches_to_it() {
+    peekbuddy_testkit::assert_interactive_session();
+    let launch = |data: &Path, tab: Option<&str>| {
+        let mut command = Command::new(EXE);
+        command.args(["--viewer", "--data-dir"]).arg(data);
+        if let Some(tab) = tab {
+            command.args(["--tab", tab]);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // A set-up folder: no welcome screens; a readable viewer on the Log tab
+    // (the first one of a session may not be readable, see above).
+    let mut ready = None;
+    for _ in 0..3 {
+        let dir = TestDir::new("e2e-viewer-tab").unwrap();
+        std::fs::write(
+            dir.path().join("settings.toml"),
+            "version = 1\n[general]\nfirst_run = false\n",
+        )
+        .unwrap();
+        let mut viewer = Viewer(launch(dir.path(), None));
+        let window = window_of(dir.path(), &mut viewer);
+        if wait_within(window, "Search", true, 20).is_ok() {
+            ready = Some((dir, viewer, window));
+            break;
+        }
+    }
+    let (dir, _viewer, window) = ready.expect("no readable viewer in three tries");
+    assert!(
+        !names(window)
+            .unwrap()
+            .iter()
+            .any(|n| n == "Keep at most (days)")
+    );
+    let mut second = launch(dir.path(), Some("settings"));
+    let _ = second.wait();
+    wait_for(window, "Keep at most (days)", true);
+}

@@ -275,6 +275,21 @@ how = "crates/peekbuddy/tests/store.rs (test-panic build), wall clock of the sen
 arch = ["x86_64", "aarch64"]
 
 [[budget]]
+id = "viewer.idle_cpu"
+metric = "CPU time of the viewer left alone for 10 s on a log of more than a page of rows"
+unit = "ms"
+bound = "max"
+limit = 1000
+class = "timing"
+gate = "nightly-trend"
+scenario = "test"
+status = "calibrated"
+source = "#653: the tail worker polled without a pause, a full core (about 10 000 ms in 10 s) until the next event"
+workload = "1000 synthetic events, no engine, --viewer-probe 10"
+how = "crates/peekbuddy/tests/viewer.rs (test-panic build), GetProcessTimes over the probe's idle window (idle_cpu_ms)"
+arch = ["x86_64", "aarch64"]
+
+[[budget]]
 id = "viewer.frame.p95"
 metric = "frame time while scrolling, 95th percentile"
 unit = "ms"
@@ -488,6 +503,36 @@ how = "counting global allocator (#23)"
 arch = ["x86_64", "aarch64"]
 
 [[budget]]
+id = "alloc.viewer_compact_per_frame"
+metric = "heap allocations per viewer frame while scrolling the compact view over bursts"
+unit = "count"
+bound = "max"
+limit = 6500
+class = "deterministic"
+gate = "pr-strict"
+scenario = "alloc"
+status = "provisional"
+source = "#655, #659; 14,059 per frame before #659, 5,320 with the live folds (Windows): pages at the old end still make the folds again"
+workload = "10M-row log in bursts of 500 changes to one file, compact view, scripted wheel, UI pass only, test binary alloc_viewer"
+how = "counting global allocator (#23)"
+arch = ["x86_64", "aarch64"]
+
+[[budget]]
+id = "alloc.viewer_compact_tail_per_frame"
+metric = "heap allocations of a viewer frame in which a tail batch lands in the compact view"
+unit = "count"
+bound = "max"
+limit = 2000
+class = "deterministic"
+gate = "pr-strict"
+scenario = "alloc"
+status = "provisional"
+source = "#659; 11,831 per frame when the folds are derived again, 1,615 with the live folds (Windows, 10,175 rows held)"
+workload = "100k-row log in bursts of 500, compact view following the newest rows, 25 new rows per frame, UI pass only, test binary alloc_viewer"
+how = "counting global allocator (#23)"
+arch = ["x86_64", "aarch64"]
+
+[[budget]]
 id = "alloc.viewer_per_frame"
 metric = "heap allocations per viewer frame while scrolling"
 unit = "count"
@@ -673,6 +718,66 @@ how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.filter.eval_6_long_names"
+metric = "six filter verdicts over the default presets plus a regex rule, names of 40 to 60 units"
+unit = "ns"
+bound = "max"
+limit = 4000
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#673: owner PC 7.72 us before the ASCII fold and conversion, 1.96 us after"
+workload = "criterion bench filter/eval_6_long_names"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.rules.eval_6_long_events_50_rules"
+metric = "six events with names of 40 to 60 units through 50 rules"
+unit = "ns"
+bound = "max"
+limit = 60000
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#673: owner PC 224.7 us when every rule folded and converted the name, 28.8 us with one fold per event"
+workload = "criterion bench rules/eval_6_long_events_50_rules"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.name.fold_50_units"
+metric = "folding a name of 50 units to upper case"
+unit = "ns"
+bound = "max"
+limit = 200
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#673: owner PC 657 ns through the table, 46 ns with the ASCII path"
+workload = "criterion bench name/fold_50_units"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.filter.mark_6_names"
+metric = "six filter verdicts with the hidden flag set, as the capture sink runs them"
+unit = "ns"
+bound = "max"
+limit = 3000
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "calibrated"
+source = "#614: the same work as bench.filter.eval_6_names plus the flag; owner PC 2.73 us against 2.97 us for eval"
+workload = "criterion bench filter/mark_6_names"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.rules.eval_6_events_50_rules"
 metric = "six events through 50 rules (globs, kinds, watch lists, counters)"
 unit = "ns"
@@ -684,6 +789,20 @@ scenario = "bench-ab"
 status = "calibrated"
 source = "#26, #81"
 workload = "criterion bench rules/eval_6_events_50_rules"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.reconcile.walk_unchanged_2000"
+metric = "a reconcile walk over 2,000 unchanged entries against a snapshot on disk"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#676"
+workload = "criterion bench reconcile/walk_unchanged_2000"
 how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 
@@ -778,6 +897,258 @@ how = "criterion bench query/filtered_first_1m in the nightly query bench job (s
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.query.regex_post_filter_1m_pages"
+metric = "the whole log through a regex post-filter over one open Pages"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#663"
+workload = "1M-row store, a regex that ten rows match"
+how = "criterion bench query/regex_post_filter_1m_pages in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.hidden_count_1m"
+metric = "the hidden-row count of the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#658"
+workload = "1M-row store, default view"
+how = "criterion bench query/hidden_count_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.hidden_count_10m"
+metric = "the hidden-row count of the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#658"
+workload = "10M-row store, default view"
+how = "criterion bench query/hidden_count_10m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.fts_lookup_root_1m"
+metric = "the first page of a rare word within one watch"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#666"
+workload = "1M-row store, a watch and a word one row in a thousand has"
+how = "criterion bench query/fts_lookup_root_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.broad_name_rare_kind_1m"
+metric = "one page call for a name every file has and a kind no row has"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#667"
+workload = "1M-row store, name `file`, kind security_changed"
+how = "criterion bench query/broad_name_rare_kind_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.page_keyset_default_10m"
+metric = "a keyset page from the middle of the log in the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#654"
+workload = "10M-row store, default view (cloud churn hidden)"
+how = "criterion bench query/page_keyset_default_10m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.page_newest_default_1m"
+metric = "the newest page in the default view, as the viewer asks first and on every tail poll"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#654"
+workload = "1M-row store, default view (cloud churn hidden)"
+how = "criterion bench query/page_newest_default_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.filtered_first_default_1m"
+metric = "calls until the first filtered row in the default view"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#654"
+workload = "1M-row store, glob that one row in a thousand matches, cloud churn hidden"
+how = "criterion bench query/filtered_first_default_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.subtree_root_first_1m"
+metric = "calls until the first rows of a subtree at the watch root, with a new reader"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, subtree `C:\\Watched` (every node)"
+how = "criterion bench query/subtree_root_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.subtree_root_scroll_1m"
+metric = "one page call from the middle of the log for a subtree at the watch root"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, subtree `C:\\Watched`, node set built"
+how = "criterion bench query/subtree_root_scroll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.subtree_root_poll_1m"
+metric = "an empty poll for newer rows at the head with a subtree at the watch root"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, subtree `C:\\Watched`, node set built"
+how = "criterion bench query/subtree_root_poll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_dat_first_1m"
+metric = "calls until the first rows of a name every file has, with a new reader"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `dat`"
+how = "criterion bench query/name_dat_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_dat_scroll_1m"
+metric = "one page call from the middle of the log for a name every file has"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `dat`, node set built"
+how = "criterion bench query/name_dat_scroll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_dat_poll_1m"
+metric = "an empty poll for newer rows at the head with a name every file has"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `dat`, node set built"
+how = "criterion bench query/name_dat_poll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_e1_first_1m"
+metric = "calls until the first rows of a two-letter name, with a new reader"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `e1` (one file in nine)"
+how = "criterion bench query/name_e1_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_e1_scroll_1m"
+metric = "one page call from the middle of the log for a two-letter name"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `e1`, node set built"
+how = "criterion bench query/name_e1_scroll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_e1_poll_1m"
+metric = "an empty poll for newer rows at the head with a two-letter name"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `e1`, node set built"
+how = "criterion bench query/name_e1_poll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.export_name_1m_rows"
+metric = "a CSV export of a 1M-row log with a name filter every row passes"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657; the same export without a filter is `bench.query.export_1m_rows`"
+workload = "1M-row store, name `file`, CSV to a file"
+how = "criterion bench query/export_name_1m_rows in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.viewer.scroll_frame_p95"
 metric = "95th percentile of the frame time of the log grid under a scripted scroll"
 unit = "ns"
@@ -789,6 +1160,48 @@ scenario = "bench-ab"
 status = "calibrated"
 source = "#347, F9"
 workload = "criterion bench viewer/scroll_frame_p95: 10M-row fake log, three wheel lines per frame, UI pass only"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.viewer.folds_build_12800"
+metric = "the folds of a full island derived from nothing"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#659"
+workload = "criterion bench viewer/folds_build_12800: 12,800 grid rows in bursts of 50 changes to one file, compact view"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.viewer.folds_feed_200_on_12800"
+metric = "a tail batch of 200 rows taken into the live folds of a full island"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#659"
+workload = "criterion bench viewer/folds_feed_200_on_12800: 12,600 rows fed, 200 newer ones arrive, bursts of 50, compact view"
+how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.viewer.compact_scroll_frame_p95"
+metric = "95th percentile of the frame time of the compact log grid under a scripted scroll"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "pr-ab"
+scenario = "bench-ab"
+status = "provisional"
+source = "#655"
+workload = "criterion bench viewer/compact_scroll_frame_p95: 10M-row fake log in bursts of 500 changes to one file, compact view, three wheel lines per frame, UI pass only"
 how = "cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %)"
 arch = ["x86_64"]
 

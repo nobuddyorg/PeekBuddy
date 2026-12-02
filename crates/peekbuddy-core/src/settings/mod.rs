@@ -82,13 +82,22 @@ pub enum Theme {
 /// `[general]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one key of settings.toml, not a state machine"
+)]
 pub struct General {
     /// Start with Windows (the intent; the Run key is #63's job).
     pub autostart: bool,
     /// Viewer theme.
     pub theme: Theme,
-    /// Nothing has been configured yet; the tray and the viewer onboard.
+    /// Nothing has been configured yet: the viewer shows its welcome
+    /// screens, and finishing or skipping them clears it (#620).
     pub first_run: bool,
+    /// The tray's hint about the overflow flyout was shown once for this
+    /// data folder (#620). The engine sets it; `first_run` is the viewer's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tray_hint_shown: bool,
     /// Show rule notifications as Windows toasts (#81). Off: a tray balloon.
     /// Turning it on creates the Start-menu shortcut toasts need.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -101,6 +110,7 @@ impl Default for General {
             autostart: false,
             theme: Theme::System,
             first_run: true,
+            tray_hint_shown: false,
             desktop_notifications: false,
         }
     }
@@ -124,6 +134,10 @@ pub struct Store {
 /// Range of `view.coalesce_ms`.
 pub const COALESCE_MS: std::ops::RangeInclusive<u32> = 50..=500;
 
+/// The default of `view.coalesce_ms`: the window in which the compact view
+/// groups rapid events of one file (#645). Stated once, here.
+pub const DEFAULT_COALESCE_MS: u32 = 150;
+
 /// `[view]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,7 +151,7 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         Self {
-            coalesce_ms: 150,
+            coalesce_ms: DEFAULT_COALESCE_MS,
             columns: ["time", "kind", "path"].map(String::from).to_vec(),
         }
     }
@@ -158,6 +172,12 @@ pub const COLUMN_WIDTH: std::ops::RangeInclusive<u32> = 24..=4096;
 /// Longest filter text the viewer keeps, in bytes.
 pub const MAX_FILTER_TEXT: usize = 4096;
 
+/// Most saved filters `[viewer.saved_filters]` holds (#647).
+pub const MAX_SAVED_FILTERS: usize = 50;
+
+/// Characters of the name of a saved filter, at most.
+pub const MAX_SAVED_FILTER_NAME: usize = 80;
+
 /// `[viewer]`: what the viewer remembers between runs. The viewer writes it
 /// when its window closes (through the engine, which owns the file); a
 /// missing table means the defaults. Window pixels are virtual-screen
@@ -166,7 +186,7 @@ pub const MAX_FILTER_TEXT: usize = 4096;
 #[serde(default)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent remembered switches of the file format: maximized, raw, details, compact, order"
+    reason = "independent remembered switches of the file format: maximized, raw, details, compact, order, export options"
 )]
 pub struct Viewer {
     /// Left edge of the window.
@@ -200,11 +220,21 @@ pub struct Viewer {
     /// default.
     #[serde(skip_serializing_if = "is_false")]
     pub oldest_first: bool,
+    /// A CSV export starts with a byte order mark, for Excel (#650).
+    #[serde(skip_serializing_if = "is_false")]
+    pub export_bom: bool,
+    /// A CSV export prefixes formula-like cells for Excel (#650).
+    #[serde(skip_serializing_if = "is_false")]
+    pub export_excel_safe: bool,
     /// Widths of the grid columns the user resized, in pixels, by column
     /// name (#347). A column without an entry gets its natural width. The
-    /// table comes last: TOML wants plain values before tables.
+    /// tables come last: TOML wants plain values before tables.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub column_widths: BTreeMap<String, u32>,
+    /// Filters the user saved, by name, in the canonical text form of
+    /// `filter` (#647). A line the viewer cannot read is kept, not dropped.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub saved_filters: BTreeMap<String, String>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's signature")]
@@ -279,8 +309,13 @@ impl Default for Watch {
 pub(crate) const TOP_KEYS: &[&str] = &[
     "version", "general", "store", "view", "viewer", "filters", "watch", "rule",
 ];
-pub(crate) const GENERAL_KEYS: &[&str] =
-    &["autostart", "theme", "first_run", "desktop_notifications"];
+pub(crate) const GENERAL_KEYS: &[&str] = &[
+    "autostart",
+    "theme",
+    "first_run",
+    "tray_hint_shown",
+    "desktop_notifications",
+];
 pub(crate) const STORE_KEYS: &[&str] = &["max_age_days", "max_total_mb", "max_rows"];
 pub(crate) const VIEW_KEYS: &[&str] = &["coalesce_ms", "columns"];
 pub(crate) const VIEWER_KEYS: &[&str] = &[
@@ -294,7 +329,10 @@ pub(crate) const VIEWER_KEYS: &[&str] = &[
     "details_hidden",
     "compact",
     "oldest_first",
+    "export_bom",
+    "export_excel_safe",
     "column_widths",
+    "saved_filters",
 ];
 pub(crate) const FILTER_KEYS: &[&str] = &["exclude_globs", "exclude_regex", "presets"];
 pub(crate) const WATCH_KEYS: &[&str] = &[
@@ -327,15 +365,22 @@ pub fn to_toml(settings: &Settings) -> Result<String, String> {
     toml::to_string_pretty(settings).map_err(|error| error.to_string())
 }
 
-/// The file written on first run: nothing watched, first-run flag set.
+/// The settings of a fresh install: nothing watched, first-run flag set, and
+/// the retention caps written out, so they are visible and editable (#615).
+/// A file without caps has none: an existing file is never given them, since
+/// retention deletes history.
 #[must_use]
-pub fn default_toml() -> String {
+pub fn first_run() -> Settings {
     let mut settings = Settings::default();
-    // The caps of a fresh install are written out, so they are visible and
-    // editable; a file without them has no caps.
     settings.store.max_age_days = Some(DEFAULT_MAX_AGE_DAYS);
     settings.store.max_total_mb = Some(DEFAULT_MAX_TOTAL_MB);
-    to_toml(&settings).unwrap_or_default()
+    settings
+}
+
+/// The file written on first run, [`first_run`] as TOML.
+#[must_use]
+pub fn default_toml() -> String {
+    to_toml(&first_run()).unwrap_or_default()
 }
 
 /// The retention age written to a new settings file: 30 days.
@@ -356,6 +401,14 @@ mod tests {
         settings.viewer.oldest_first = true;
         settings.viewer.column_widths.insert("path".into(), 640);
         settings.viewer.column_widths.insert("time".into(), 150);
+        settings
+            .viewer
+            .saved_filters
+            .insert("deletes today".into(), "kind:deleted span:today".into());
+        settings
+            .viewer
+            .saved_filters
+            .insert("gaps only".into(), "kind:gap".into());
         insta::assert_snapshot!(to_toml(&settings).unwrap());
     }
 

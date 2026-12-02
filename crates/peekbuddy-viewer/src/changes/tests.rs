@@ -146,6 +146,15 @@ fn log(dir: &Path) -> Writer {
 type State = (ChangesPanel, Vec<ChangesAction>);
 
 fn harness(dir: &Path) -> Harness<'static, State> {
+    Harness::new_ui_state(
+        |ui, (panel, taken): &mut State| {
+            taken.extend(panel.show(ui));
+        },
+        (panel(dir), Vec::new()),
+    )
+}
+
+fn panel(dir: &Path) -> ChangesPanel {
     let mut panel = ChangesPanel::new(
         dir.to_path_buf(),
         Arc::new(|| {}),
@@ -160,12 +169,7 @@ fn harness(dir: &Path) -> Harness<'static, State> {
         ),
     );
     panel.set_max_age_days(Some(30));
-    Harness::new_ui_state(
-        |ui, (panel, taken): &mut State| {
-            taken.extend(panel.show(ui));
-        },
-        (panel, Vec::new()),
-    )
+    panel
 }
 
 fn wait_for(harness: &mut Harness<'static, State>, what: &str, done: impl Fn(&mut State) -> bool) {
@@ -203,6 +207,19 @@ fn a_line_is_one_row_of_tsv_with_its_raw_count() {
         raw_events: 2,
     };
     assert_eq!(line.tsv(), "Renamed\tb\ta\t2");
+    // #646: a tab or a line end in a name stays one field of one line.
+    let odd = Line {
+        path: String::from("x\ty\nz"),
+        from: None,
+        ..line
+    };
+    assert_eq!(odd.tsv(), "Renamed\tx\\u{0009}y\\u{000A}z\t\t2");
+    // A spoofed name shows its hidden characters, as in the Log.
+    assert_eq!(
+        crate::rows::shown_text("evil\u{202E}txt.exe"),
+        "evil\\u{202E}txt.exe"
+    );
+    assert_eq!(crate::rows::shown_text("plain.txt"), "plain.txt");
 }
 
 #[test]
@@ -213,6 +230,8 @@ fn since_says_what_it_is_measured_from() {
     );
     assert_eq!(Since::Minutes(60).describe(), "in the last hour");
     assert_eq!(Since::Minutes(15).describe(), "in the last 15 minutes");
+    // #644: the 24-hour button says hours, not 1440 minutes.
+    assert_eq!(Since::Minutes(1_440).describe(), "in the last 24 hours");
 }
 
 #[test]
@@ -435,4 +454,156 @@ fn a_newer_request_replaces_an_older_one_whatever_order_they_finish_in() {
         harness.state().0.result().map(|(s, _)| s),
         Some(Since::Minutes(1_440))
     );
+}
+
+/// #642: a long rename line is cut, and its raw-events link stays on screen.
+#[test]
+fn a_long_rename_keeps_its_link_on_screen() {
+    let dir = Dir::new("long-rename");
+    let mut writer = writer(dir.path());
+    let deep = "deep-folder-name".repeat(8);
+    let from = format!("{deep}-old-report.docx");
+    let to = format!("{deep}-new-report.docx");
+    writer
+        .write(&[batch(&[(200, Kind::Marker, "m", 0)])], &[])
+        .unwrap();
+    writer
+        .write(
+            &[batch(&[
+                (340, Kind::RenamedFrom, from.as_str(), 4),
+                (341, Kind::RenamedTo, to.as_str(), 4),
+            ])],
+            &[],
+        )
+        .unwrap();
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(640.0, 400.0))
+        .build_ui_state(
+            |ui, (panel, taken): &mut State| {
+                taken.extend(panel.show(ui));
+            },
+            (panel(dir.path()), Vec::new()),
+        );
+    harness.run();
+    wait_for(&mut harness, "the marker list", |(panel, _)| {
+        !panel.lock().markers.is_empty()
+    });
+    harness.get_by_label("What changed since marker m").click();
+    harness.run_steps(3);
+    wait_for(&mut harness, "the result", |(panel, _)| {
+        panel.result().is_some()
+    });
+    let link = format!(r"Show the 2 raw rows of C:\Watched\{to}");
+    let rect = harness.get_by_label(link.as_str()).rect();
+    assert!(rect.max.x <= 640.0, "{rect:?}");
+    let shown = format!(r"C:\Watched\{from}  ->  C:\Watched\{to}");
+    let path = harness.get_by_label(shown.as_str()).rect();
+    assert!(!rect.intersects(path), "{rect:?} over {path:?}");
+}
+
+/// A diff of `rows` files, none of their paths resolved yet except the
+/// first ten.
+fn synthetic(rows: u64) -> super::Diff {
+    let summary = peekbuddy_core::changes::Summary {
+        rows: (0..rows)
+            .map(|key| peekbuddy_core::changes::Net {
+                kind: NetKind::Modified,
+                key,
+                from: None,
+                modified: false,
+                raw_events: 1,
+            })
+            .collect(),
+        transient: 0,
+        raw_events: rows,
+        gaps: Vec::new(),
+    };
+    let set = peekbuddy_store::read::changes::ChangeSet {
+        summary,
+        shown: (0..10)
+            .map(|key| (key, format!(r"C:\w\f{key}.txt")))
+            .collect(),
+        exemplars: std::collections::HashMap::new(),
+        files: Vec::new(),
+        roots: std::collections::HashMap::new(),
+        since_id: 0,
+        last_id: 0,
+        cancelled: false,
+    };
+    super::Diff {
+        since: Since::Minutes(60),
+        totals: totals(&set),
+        gaps: gap_lines(&set),
+        set: Arc::new(set),
+    }
+}
+
+/// The median time of a frame of the panel with `diff` on screen.
+fn frame_time(diff: super::Diff) -> Duration {
+    let dir = std::env::temp_dir().join("pb-changes-none");
+    let mut harness = harness(&dir);
+    harness.state_mut().0.lock().result = Some(diff);
+    harness.run_steps(3);
+    let mut times: Vec<Duration> = (0..9)
+        .map(|_| {
+            let began = Instant::now();
+            harness.step();
+            began.elapsed()
+        })
+        .collect();
+    times.sort();
+    times[4]
+}
+
+/// #661: a frame of the tab costs what is on screen, not what the diff
+/// holds: no totals walk and no copy of the resolved paths per frame.
+#[test]
+fn a_frame_of_a_million_row_diff_costs_what_a_small_one_costs() {
+    let small = frame_time(synthetic(1_000));
+    let large = frame_time(synthetic(1_000_000));
+    assert!(
+        large < small * 3 + Duration::from_millis(5),
+        "1M rows {large:?}, 1k rows {small:?}"
+    );
+}
+
+/// #661: Copy list builds its text on a thread; the next frame puts it on
+/// the clipboard.
+#[test]
+fn copy_list_puts_the_text_on_the_clipboard_from_a_thread() {
+    let dir = std::env::temp_dir().join("pb-changes-none");
+    let mut harness = harness(&dir);
+    harness.state_mut().0.lock().result = Some(synthetic(3));
+    harness.run_steps(2);
+    harness.get_by_label("Copy list").click();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let text =
+        loop {
+            harness.step();
+            let copied =
+                harness.output().platform_output.commands.iter().find_map(
+                    |command| match command {
+                        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                        _ => None,
+                    },
+                );
+            if let Some(text) = copied {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "nothing was copied");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "change\tpath\tfrom\traw events",
+            "Modified\tC:\\w\\f0.txt\t\t1",
+            "Modified\tC:\\w\\f1.txt\t\t1",
+            "Modified\tC:\\w\\f2.txt\t\t1",
+        ]
+    );
+    // Clear lets go of the diff.
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    assert!(harness.state().0.result().is_none());
 }

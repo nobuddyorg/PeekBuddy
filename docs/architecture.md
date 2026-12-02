@@ -10,7 +10,7 @@ in the [ADRs](adr/README.md); the numbers live in
 ```mermaid
 flowchart LR
   user(["User"])
-  folders[("Watched folders<br/>NTFS, ReFS, FAT, UNC")]
+  folders[("Watched folders<br/>NTFS, ReFS, FAT (local volumes)")]
   win["Windows file-system APIs<br/>ReadDirectoryChangesExW, USN journal"]
   pb["PeekBuddy<br/>peekbuddy.exe"]
   data[("Data dir<br/>%LOCALAPPDATA%/nobuddy/PeekBuddy")]

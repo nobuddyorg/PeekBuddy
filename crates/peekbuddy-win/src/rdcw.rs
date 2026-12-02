@@ -62,6 +62,9 @@ use crate::io::volume::final_path;
 /// `FILE_NOTIFY_CHANGE_FILE_NAME | DIR_NAME | ATTRIBUTES | SIZE | LAST_WRITE |
 /// CREATION | SECURITY`.
 pub const NOTIFY_FILTER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x40 | 0x100;
+
+/// `FILE_NOTIFY_CHANGE_DIR_NAME` alone, for [`RootSpec::dir_names_only`].
+pub const NOTIFY_DIR_NAME: u32 = 0x2;
 /// `FILE_NOTIFY_CHANGE_LAST_ACCESS`: noise, so opt-in per watch.
 pub const NOTIFY_LAST_ACCESS: u32 = 0x20;
 /// The most a network path accepts: more fails with `ERROR_INVALID_PARAMETER`.
@@ -95,6 +98,11 @@ pub struct RootSpec {
     pub exclude: Vec<Vec<u16>>,
     /// Information classes to treat as refused: a test hook for the fallback.
     pub reject: Vec<Class>,
+    /// Only directories being created, renamed or deleted
+    /// (`FILE_NOTIFY_CHANGE_DIR_NAME`): what a watch on a parent folder needs
+    /// to see its root come or go, without the file churn of that folder
+    /// (#674).
+    pub dir_names_only: bool,
 }
 
 /// What [`Watcher::add_root`] set up.
@@ -438,12 +446,16 @@ impl<S: EventSink, L: LifecycleSink> Worker<S, L> {
         self.shared.iocp.associate(&dir, index)?;
         self.life
             .state(spec.root, WatchState::Arming, Detail::default());
-        let filter = NOTIFY_FILTER
-            | if spec.last_access {
-                NOTIFY_LAST_ACCESS
-            } else {
-                0
-            };
+        let filter = if spec.dir_names_only {
+            NOTIFY_DIR_NAME
+        } else {
+            NOTIFY_FILTER
+                | if spec.last_access {
+                    NOTIFY_LAST_ACCESS
+                } else {
+                    0
+                }
+        };
         let class = arm_with_fallback(&dir, &mut slot, spec.recursive, filter, &spec.reject)?;
         if !self.spares.iter().any(|spare| spare.len() == bytes) {
             self.spares

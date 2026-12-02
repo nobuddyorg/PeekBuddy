@@ -66,12 +66,37 @@ fn root_text(conn: &Connection, id: i64) -> String {
     })
     .ok()
     .and_then(|(text, wide)| from_columns(&text, wide.as_deref()))
-    .map_or_else(String::new, |name| {
-        String::from_utf16_lossy(&name.into_units())
-    })
+    .map_or_else(String::new, |name| super::path_text(&name.into_units()))
 }
 
 impl Reader {
+    /// The oldest hour (FILETIME ticks) the stats tables count events in:
+    /// where the Stats tab's **Earlier hour** stops (#641). `None` without
+    /// any.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error; a segment that cannot be read is skipped.
+    pub fn oldest_hour(&self) -> Result<Option<i64>, CatalogError> {
+        let catalog = Catalog::open_for_reading(&self.dir.join("catalog.db"))?;
+        for segment in catalog.list()? {
+            let Ok(conn) = Connection::open_with_flags(
+                self.dir.join(&segment.file),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                continue;
+            };
+            // The first column of the primary key: one lookup, not a scan.
+            let oldest: Option<i64> = conn
+                .query_row("SELECT min(hour_ts) FROM stats", [], |row| row.get(0))
+                .unwrap_or(None);
+            if oldest.is_some() {
+                return Ok(oldest);
+            }
+        }
+        Ok(None)
+    }
+
     /// Events per hour and root since `from_hour` (FILETIME ticks), oldest
     /// first. A segment from before the table existed, or one that cannot be
     /// opened, adds nothing.
@@ -163,10 +188,7 @@ impl Reader {
             for (root_id, dim, key, label, n, err) in found {
                 let root = root_text(&conn, root_id);
                 let (target, text) = match dim {
-                    DIM_PATH => (
-                        &mut paths,
-                        String::from_utf16_lossy(&resolver.path_of(key).1),
-                    ),
+                    DIM_PATH => (&mut paths, super::path_text(&resolver.path_of(key).1)),
                     DIM_EXT => (&mut exts, label.unwrap_or_default()),
                     _ => continue,
                 };

@@ -150,7 +150,7 @@ fn chips_become_kind_sets_by_class() {
 #[test]
 fn the_default_view_hides_cloud_churn_and_the_switch_shows_it() {
     let hidden = FilterSpec::default().to_filter(NOON, 0).unwrap();
-    assert_eq!(hidden.hide, Flags::CLOUD_CHURN);
+    assert_eq!(hidden.hide, Flags::HIDDEN_BY_DEFAULT);
     let shown = FilterSpec {
         show_hidden: true,
         ..FilterSpec::default()
@@ -428,35 +428,38 @@ fn a_range_of_one_instant_is_fine_and_one_that_ends_first_is_not() {
 fn a_typed_local_time_is_read_with_the_offset_of_the_user() {
     use super::{format_local_time, parse_local_time};
     // 2026-10-26 14:00 in UTC+2 is 12:00 UTC.
-    assert_eq!(parse_local_time("2026-10-26 14:00", 7200, false), Ok(NOON));
     assert_eq!(
-        parse_local_time("2026-10-26T14:00:00", 7200, false),
+        parse_local_time("2026-10-26 14:00", &|_| 7200, false),
+        Ok(NOON)
+    );
+    assert_eq!(
+        parse_local_time("2026-10-26T14:00:00", &|_| 7200, false),
         Ok(NOON)
     );
     // West of UTC the same instant is earlier on the clock.
     assert_eq!(
-        parse_local_time("2026-10-26 07:00", -18_000, false),
+        parse_local_time("2026-10-26 07:00", &|_| -18_000, false),
         Ok(NOON)
     );
     // The end of a range includes the whole unit that was typed.
     let second = 10_000_000;
     assert_eq!(
-        parse_local_time("2026-10-26 14:00:05", 7200, true),
+        parse_local_time("2026-10-26 14:00:05", &|_| 7200, true),
         Ok(NOON + 5 * second + second - 1)
     );
     assert_eq!(
-        parse_local_time("2026-10-26 14:00", 7200, true),
+        parse_local_time("2026-10-26 14:00", &|_| 7200, true),
         Ok(NOON + 60 * second - 1)
     );
     let day = 86_400 * second;
     assert_eq!(
-        parse_local_time("2026-10-26", 0, true),
-        Ok(parse_local_time("2026-10-26", 0, false).unwrap() + day - 1)
+        parse_local_time("2026-10-26", &|_| 0, true),
+        Ok(parse_local_time("2026-10-26", &|_| 0, false).unwrap() + day - 1)
     );
     // What is shown reads back.
     assert_eq!(format_local_time(NOON, 7200), "2026-10-26 14:00:00");
     assert_eq!(
-        parse_local_time(&format_local_time(NOON, 7200), 7200, false),
+        parse_local_time(&format_local_time(NOON, 7200), &|_| 7200, false),
         Ok(NOON)
     );
 }
@@ -472,7 +475,35 @@ fn a_typed_local_time_that_is_not_one_says_how_to_write_it() {
         "2026-10-26 14",
         "26.10.2026",
     ] {
-        let message = parse_local_time(text, 0, false).unwrap_err();
+        let message = parse_local_time(text, &|_| 0, false).unwrap_err();
         assert!(message.contains("2026-10-26"), "{text:?}: {message}");
     }
+}
+
+/// #639: a From on the other side of a daylight-saving change is read with
+/// the offset of its own instant, the one the Time column shows it with.
+#[test]
+fn a_time_across_a_clock_change_uses_the_offset_of_its_instant() {
+    use super::parse_local_time;
+
+    // Summer time (UTC+2) until NOON, winter time (UTC+1) after it.
+    let zone = |ticks: u64| if ticks < NOON { 7_200 } else { 3_600 };
+    for typed in ["2026-10-20 09:00", "2026-11-02 09:00"] {
+        let at = parse_local_time(typed, &zone, false).unwrap();
+        // What the Time column shows for that instant.
+        let shown = crate::rows::format_time(at, zone(at));
+        assert!(shown.contains("09:00:00"), "{typed} became {shown}");
+    }
+}
+
+/// #639: "Today" starts at local midnight.
+#[test]
+fn today_starts_at_local_midnight() {
+    let day = 864_000_000_000;
+    // 2026-10-26 12:00 UTC is 14:00 at UTC+2: today began 22:00 UTC before.
+    assert_eq!(
+        super::today_start(NOON, 7_200),
+        NOON - 12 * day / 24 - 2 * day / 24
+    );
+    assert_eq!(super::today_start(NOON, 0), NOON - day / 2);
 }

@@ -6,8 +6,12 @@
 //! the map is empty, so a miss first tries the `INSERT ... ON CONFLICT DO
 //! NOTHING` and looks the id up only when the node already existed.
 //!
-//! Its size grows with distinct nodes, not with event count; [`Interner::stats`]
-//! reports entries and bytes for the perf probe (#24).
+//! Its size grows with distinct nodes, not with event count, up to
+//! [`MAX_ENTRIES`]: a day of many unique names (temp files, build output)
+//! would otherwise hold about 86 bytes per node until the segment rotates
+//! (#668). Past the cap it starts over; a miss costs a SQL round trip and is
+//! correct, as after a restart. [`Interner::stats`] reports entries and bytes
+//! for the perf probe (#24).
 
 use std::collections::HashMap;
 
@@ -22,6 +26,15 @@ use crate::schema::{INSERT_NODE, INSERT_NODE_FTS, SELECT_NODE};
 /// unique index).
 pub const TOP_LEVEL: i64 = 0;
 
+/// The most entries the interner holds; at about 86 bytes each (measured,
+/// #668) about 11 MiB, under the engine's burst budget of 40 MB.
+pub const MAX_ENTRIES: usize = 131_072;
+
+/// Heap bytes an entry costs besides its name units: the map slot (key
+/// pointer and length, the id, control byte) and the allocation of the
+/// name. 86 bytes per node were measured with names of 27 bytes on average.
+pub const ENTRY_OVERHEAD: usize = 59;
+
 /// What the interner holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InternerStats {
@@ -29,6 +42,16 @@ pub struct InternerStats {
     pub entries: usize,
     /// Bytes of name units held.
     pub name_bytes: usize,
+    /// Times the interner started over at [`MAX_ENTRIES`].
+    pub resets: usize,
+}
+
+impl InternerStats {
+    /// The heap the entries hold, names and map together (#668).
+    #[must_use]
+    pub const fn held_bytes(&self) -> usize {
+        self.name_bytes + self.entries * ENTRY_OVERHEAD
+    }
 }
 
 /// A node to intern.
@@ -47,10 +70,17 @@ pub struct NodeKey<'a> {
 }
 
 /// The in-memory node dictionary.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Interner {
     by_parent: HashMap<i64, HashMap<Box<[u16]>, i64>>,
     stats: InternerStats,
+    cap: usize,
+}
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self::with_cap(MAX_ENTRIES)
+    }
 }
 
 impl Interner {
@@ -58,6 +88,16 @@ impl Interner {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// An empty interner that holds at most `cap` entries (tests).
+    #[must_use]
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            by_parent: HashMap::new(),
+            stats: InternerStats::default(),
+            cap: cap.max(1),
+        }
     }
 
     /// Entries and bytes held.
@@ -70,7 +110,11 @@ impl Interner {
     /// rolled back, so ids that never reached disk are not handed out.
     pub fn clear(&mut self) {
         self.by_parent.clear();
-        self.stats = InternerStats::default();
+        let resets = self.stats.resets;
+        self.stats = InternerStats {
+            resets,
+            ..InternerStats::default()
+        };
     }
 
     /// The id of a node already in memory; no SQL, no allocation.
@@ -115,6 +159,12 @@ impl Interner {
                 .optional()?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?
         };
+        if self.stats.entries >= self.cap {
+            // Start over rather than track what is used: the directories of
+            // the busy paths come back with their next event.
+            self.clear();
+            self.stats.resets += 1;
+        }
         self.stats.entries += 1;
         self.stats.name_bytes += key.name.len() * 2;
         self.by_parent
@@ -122,5 +172,47 @@ impl Interner {
             .or_default()
             .insert(key.name.units().into(), id);
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use peekbuddy_core::event::NameKind;
+    use peekbuddy_core::name::WideStr;
+    use rusqlite::Connection;
+
+    use super::{Interner, NodeKey, TOP_LEVEL};
+
+    fn key(name: &[u16]) -> NodeKey<'_> {
+        NodeKey {
+            vol_id: 1,
+            parent_id: TOP_LEVEL,
+            name: WideStr::new(name),
+            name_kind: NameKind::Long,
+            file_id: None,
+        }
+    }
+
+    /// #668: past its cap the interner starts over, and an id it forgot is
+    /// found again (the cold path).
+    #[test]
+    fn the_interner_stays_under_its_cap_and_still_finds_old_nodes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::migrate(&mut conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        let mut interner = Interner::with_cap(100);
+        let names: Vec<Vec<u16>> = (0..250)
+            .map(|i| format!("tmp{i}.dat").encode_utf16().collect())
+            .collect();
+        let ids: Vec<i64> = names
+            .iter()
+            .map(|name| interner.intern(&tx, &key(name)).unwrap())
+            .collect();
+        let stats = interner.stats();
+        assert!(stats.entries <= 100, "{stats:?}");
+        assert_eq!(stats.resets, 2);
+        assert!(stats.held_bytes() > stats.name_bytes);
+        // The first name was forgotten in memory and has the same id.
+        assert_eq!(interner.intern(&tx, &key(&names[0])).unwrap(), ids[0]);
     }
 }

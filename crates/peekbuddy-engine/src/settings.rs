@@ -64,6 +64,54 @@ impl State {
     pub const fn is_problem(&self) -> bool {
         matches!(self, Self::Invalid { .. } | Self::TooNew { .. })
     }
+
+    /// The first problem with the file in a few words, for the tray (#618);
+    /// `None` when the file is fine.
+    #[must_use]
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Self::Created | Self::Loaded { .. } => None,
+            Self::TooNew { version } => Some(format!(
+                "settings.toml is version {version}, newer than this build"
+            )),
+            Self::Invalid { problems } => Some(format!(
+                "settings.toml {}",
+                problems.first().map_or("is invalid", String::as_str)
+            )),
+        }
+    }
+
+    /// Why the engine does not write the file, as every refused edit says it
+    /// (#618); `None` when it writes it.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Created | Self::Loaded { .. } => None,
+            Self::TooNew { .. } => Some(String::from(
+                "settings.toml is from a newer version and is not changed by this build",
+            )),
+            Self::Invalid { problems } => Some(format!(
+                "settings.toml has a problem and is not changed until it is fixed: {}",
+                problems.first().map_or("", String::as_str)
+            )),
+        }
+    }
+
+    /// The lines the engine log gets at start: every problem with its
+    /// position; nothing when the file is fine (#618).
+    #[must_use]
+    pub fn log_lines(&self) -> Vec<String> {
+        match self {
+            Self::Created | Self::Loaded { .. } => Vec::new(),
+            Self::TooNew { .. } => vec![format!("settings: {}", self.describe())],
+            Self::Invalid { problems } => std::iter::once(format!(
+                "settings: settings.toml is invalid, no watches applied, file left as is ({} problem(s))",
+                problems.len()
+            ))
+            .chain(problems.iter().map(|problem| format!("settings: {problem}")))
+            .collect(),
+        }
+    }
 }
 
 /// The settings in force and how they were obtained.
@@ -106,6 +154,17 @@ fn invalid(problem: String) -> LoadedSettings {
     }
 }
 
+/// As [`load_or_create`], with every problem of the file written to the
+/// engine log, so the reason is not only behind `--diagnostics` (#618).
+#[must_use]
+pub fn load_and_log(data: &DataDir) -> LoadedSettings {
+    let loaded = load_or_create(data);
+    for line in loaded.state.log_lines() {
+        crate::instrument::log(&line);
+    }
+    loaded
+}
+
 /// Loads the settings of `data`, creating the default file on first run.
 #[must_use]
 pub fn load_or_create(data: &DataDir) -> LoadedSettings {
@@ -116,7 +175,7 @@ pub fn load_or_create(data: &DataDir) -> LoadedSettings {
             Err(_) => return invalid(String::from("the file is not valid UTF-8")),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let defaults = Settings::default();
+            let defaults = settings::first_run();
             let written = settings::to_toml(&defaults)
                 .map_err(std::io::Error::other)
                 .and_then(|text| peekbuddy_win::atomic::write_atomic(path, text.as_bytes()));
@@ -158,22 +217,6 @@ pub fn load_or_create(data: &DataDir) -> LoadedSettings {
     }
 }
 
-/// Clears the first-run flag after the hint was shown, so it appears once per
-/// data directory. Does nothing for a file that must not be written.
-///
-/// # Errors
-///
-/// The I/O error from the atomic write.
-pub fn mark_first_run_done(data: &DataDir, loaded: &LoadedSettings) -> std::io::Result<()> {
-    if loaded.state.is_problem() {
-        return Ok(());
-    }
-    let mut settings = loaded.settings.clone();
-    settings.general.first_run = false;
-    let text = settings::to_toml(&settings).map_err(std::io::Error::other)?;
-    peekbuddy_win::atomic::write_atomic(&data.settings, text.as_bytes())
-}
-
 /// Reads the settings file without creating, migrating or writing anything,
 /// for `--diagnostics`. Problem lines are listed in full.
 #[must_use]
@@ -210,7 +253,7 @@ pub fn inspect(path: &Path, data_dir: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use peekbuddy_core::settings::Settings;
+    use peekbuddy_core::settings::{self, Settings};
 
     use super::{State, inspect, load_or_create, persist_migration};
     use crate::datadir::DataDir;
@@ -230,7 +273,9 @@ mod tests {
         let data = data("first");
         let first = load_or_create(&data);
         assert_eq!(first.state, State::Created);
-        assert_eq!(first.settings, Settings::default());
+        assert_eq!(first.settings, settings::first_run());
+        assert_eq!(first.settings.store.max_age_days, Some(30));
+        assert_eq!(first.settings.store.max_total_mb, Some(2048));
         assert!(data.settings.is_file());
         let second = load_or_create(&data);
         assert_eq!(
@@ -240,6 +285,27 @@ mod tests {
             }
         );
         assert!(second.settings.general.first_run);
+        assert_eq!(second.settings, first.settings);
+        clean(&data);
+    }
+
+    /// #615: retention deletes history, so a file written by an older build
+    /// without caps keeps none: the engine reads it and leaves it as it is.
+    #[test]
+    fn an_existing_file_without_caps_is_left_without_caps() {
+        let data = data("uncapped");
+        let text = "version = 1\n[general]\nfirst_run = false\n[store]\n";
+        std::fs::write(&data.settings, text).unwrap();
+        let loaded = load_or_create(&data);
+        assert_eq!(
+            loaded.state,
+            State::Loaded {
+                migrated_from: None
+            }
+        );
+        assert_eq!(loaded.settings.store.max_age_days, None);
+        assert_eq!(loaded.settings.store.max_total_mb, None);
+        assert_eq!(std::fs::read_to_string(&data.settings).unwrap(), text);
         clean(&data);
     }
 
@@ -295,30 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn the_first_run_flag_is_cleared_once_and_never_in_a_bad_file() {
-        let data = data("firstrun");
-        let first = load_or_create(&data);
-        assert!(first.settings.general.first_run);
-        super::mark_first_run_done(&data, &first).unwrap();
-        let second = load_or_create(&data);
-        assert!(!second.settings.general.first_run);
-        assert_eq!(
-            second.state,
-            State::Loaded {
-                migrated_from: None
-            }
-        );
-
-        let bad = b"version = 9
-";
-        std::fs::write(&data.settings, bad).unwrap();
-        let newer = load_or_create(&data);
-        super::mark_first_run_done(&data, &newer).unwrap();
-        assert_eq!(std::fs::read(&data.settings).unwrap(), bad);
-        clean(&data);
-    }
-
-    #[test]
     fn inspect_reports_without_writing() {
         let data = data("inspect");
         assert!(inspect(&data.settings, "").contains("no settings file yet"));
@@ -342,6 +384,53 @@ autostrat = true
         .unwrap();
         assert!(inspect(&data.settings, "").starts_with("ok, 0 watch(es)"));
         clean(&data);
+    }
+
+    /// #618: the engine log, the tray and refused edits say what is wrong.
+    #[test]
+    fn a_problem_state_gives_log_lines_a_tray_text_and_a_refusal() {
+        let invalid = State::Invalid {
+            problems: vec![
+                String::from("3:1: unknown key `autostrat`"),
+                String::from("9:5: bad path"),
+            ],
+        };
+        let lines = invalid.log_lines();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.get(1).is_some_and(|line| line.contains("3:1")));
+        assert!(lines.get(2).is_some_and(|line| line.contains("9:5")));
+        assert_eq!(
+            invalid.problem().as_deref(),
+            Some("settings.toml 3:1: unknown key `autostrat`")
+        );
+        assert!(invalid.refusal().is_some_and(|text| text.contains("3:1")));
+        let fine = State::Loaded {
+            migrated_from: None,
+        };
+        assert_eq!(fine.log_lines(), Vec::<String>::new());
+        assert_eq!(fine.problem(), None);
+        assert_eq!(fine.refusal(), None);
+        let newer = State::TooNew { version: 9 };
+        assert!(newer.refusal().is_some_and(|text| text.contains("newer")));
+        assert!(newer.problem().is_some());
+    }
+
+    /// #620: a start with a tray on a folder where nothing was set up opens
+    /// the viewer; a set-up folder, a headless engine or a broken file does
+    /// not.
+    #[test]
+    fn a_first_start_with_a_tray_opens_the_viewer() {
+        let fresh = Settings::default();
+        let ok = State::Created;
+        assert!(crate::opens_viewer_at_start(false, &fresh, &ok));
+        assert!(!crate::opens_viewer_at_start(true, &fresh, &ok));
+        let mut done = Settings::default();
+        done.general.first_run = false;
+        assert!(!crate::opens_viewer_at_start(false, &done, &ok));
+        let broken = State::Invalid {
+            problems: vec![String::from("1:1: bad")],
+        };
+        assert!(!crate::opens_viewer_at_start(false, &fresh, &broken));
     }
 
     #[test]

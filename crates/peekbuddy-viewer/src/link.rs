@@ -143,6 +143,8 @@ enum Control {
 pub struct Link {
     control: Sender<Control>,
     events: Receiver<LinkEvent>,
+    /// Events a wait for a result read past, for the next polls (#660).
+    held: std::sync::Mutex<std::collections::VecDeque<LinkEvent>>,
     next_tag: u64,
     thread: Option<JoinHandle<()>>,
 }
@@ -174,6 +176,7 @@ impl Link {
         Ok(Self {
             control,
             events,
+            held: std::sync::Mutex::default(),
             next_tag: 1,
             thread: Some(thread),
         })
@@ -210,14 +213,31 @@ impl Link {
     /// The next event, if one is waiting.
     #[must_use]
     pub fn poll(&self) -> Option<LinkEvent> {
-        self.events.try_recv().ok()
+        let held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front();
+        held.or_else(|| self.events.try_recv().ok())
     }
 
-    /// Waits up to `timeout` for the result of `tag`; other events that
-    /// arrive meanwhile are returned too, in order. Used on close, where the
-    /// settings must reach the engine before the process ends.
+    /// Waits up to `timeout` for the result of `tag`. Other events that
+    /// arrive meanwhile are kept, in order, for the next [`Link::poll`]s
+    /// (#660). Used on close, where the settings must reach the engine
+    /// before the process ends.
     #[must_use]
     pub fn wait_result(&self, tag: u64, timeout: Duration) -> Option<(bool, String)> {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let earlier = held
+            .iter()
+            .position(|event| matches!(event, LinkEvent::Result { tag: got, .. } if *got == tag));
+        if let Some(LinkEvent::Result { ok, message, .. }) = earlier.and_then(|at| held.remove(at))
+        {
+            return Some((ok, message));
+        }
         let deadline = std::time::Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -227,7 +247,7 @@ impl Link {
                     ok,
                     message,
                 }) if got == tag => return Some((ok, message)),
-                Ok(_) => {}
+                Ok(other) => held.push_back(other),
                 Err(_) => return None,
             }
         }
@@ -824,6 +844,16 @@ mod tests {
         assert_eq!(
             link.wait_result(tag, Duration::from_secs(5)),
             Some((true, String::from("done")))
+        );
+        // #660: the states that came first are not lost to the wait.
+        let mut kept = Vec::new();
+        while let Some(event) = link.poll() {
+            kept.push(event);
+        }
+        assert!(
+            kept.iter()
+                .any(|event| matches!(event, LinkEvent::State(LinkState::Connected { .. }))),
+            "{kept:?}"
         );
         assert_eq!(link.wait_result(tag + 100, Duration::from_millis(20)), None);
         link.shutdown();

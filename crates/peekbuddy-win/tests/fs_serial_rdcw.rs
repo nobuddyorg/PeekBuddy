@@ -150,6 +150,7 @@ fn spec(path: &Path, recursive: bool, buffer_bytes: usize) -> RootSpec {
         buffer_bytes,
         exclude: Vec::new(),
         reject: Vec::new(),
+        dir_names_only: false,
     }
 }
 
@@ -174,7 +175,14 @@ fn files_and_directories_in_a_recursive_watch() {
     let tmp = Scratch::new("recursive");
     let root = &tmp.0;
     let (watcher, probe, life, info) = start(1000, spec(root, true, 256 * 1024));
-    assert!(matches!(info.class, Class::Full | Class::Extended));
+    // NTFS gives the extended records at least; another file system (some
+    // hosted runners keep RUNNER_TEMP on one) may give only the plain ones.
+    let fs = peekbuddy_win::fs::file_system_name(root).unwrap_or_default();
+    assert!(
+        matches!(info.class, Class::Full | Class::Extended) || fs != "NTFS",
+        "{:?} on {fs}",
+        info.class
+    );
     assert_eq!(
         life.0.lock().unwrap().states.first().map(|s| s.0),
         Some(WatchState::Arming)
@@ -200,14 +208,20 @@ fn files_and_directories_in_a_recursive_watch() {
     assert_eq!(probe.names(Kind::RenamedFrom), ["sub\\a.txt"]);
     assert_eq!(probe.names(Kind::RenamedTo), ["sub\\b.txt"]);
     assert_eq!(probe.names(Kind::Deleted), ["sub\\b.txt", "sub"]);
-    // The directory is reported as one.
+    // The directory is reported as one: the attributes come with the
+    // extended and the full records; the plain ones carry none.
     let sub_is_dir = probe.with(|ring| {
         ring.events
             .iter()
             .find(|(e, n)| e.kind == Kind::Created && n == "sub")
             .map(|(e, _)| e.is_dir)
     });
-    assert_eq!(sub_is_dir, Some(true));
+    assert_eq!(
+        sub_is_dir,
+        Some(info.class != Class::Plain),
+        "{:?}",
+        info.class
+    );
     // Order within a root is preserved.
     let order: Vec<Kind> = probe.kinds().into_iter().map(|(k, _)| k).collect();
     assert_eq!(order.first(), Some(&Kind::Created));
@@ -241,8 +255,21 @@ fn a_non_recursive_watch_ignores_subdirectories() {
 
 #[test]
 fn the_info_class_falls_back_when_the_file_system_refuses() {
+    // What the volume gives without a refusal; a refused class falls back to
+    // the next one the volume gives.
+    let natural = {
+        let tmp = Scratch::new("fallback-natural");
+        let (watcher, _probe, _life, info) = start(100, spec(&tmp.0, true, 64 * 1024));
+        let _ = watcher.stop();
+        info.class
+    };
+    let after_full = if natural == Class::Full {
+        Class::Extended
+    } else {
+        natural
+    };
     for (reject, expected) in [
-        (vec![Class::Full], Class::Extended),
+        (vec![Class::Full], after_full),
         (vec![Class::Full, Class::Extended], Class::Plain),
     ] {
         let tmp = Scratch::new("fallback");
@@ -461,4 +488,26 @@ fn a_paused_watch_stores_nothing_and_counts_every_event() {
         probe.names(Kind::Created).iter().any(|n| n == "live.txt")
     });
     let _ = watcher.stop();
+}
+
+/// #674: a watch of directory names only (what a parent watch uses) does
+/// not report the file churn of its folder, and still sees a folder come
+/// and go.
+#[test]
+fn a_watch_of_directory_names_ignores_file_changes() {
+    let tmp = Scratch::new("dirnames");
+    let root = &tmp.0;
+    let mut s = spec(root, false, 64 * 1024);
+    s.dir_names_only = true;
+    let (watcher, probe, _life, _info) = start(1000, s);
+    for index in 0..20 {
+        std::fs::write(root.join(format!("noise{index}.txt")), b"x").unwrap();
+    }
+    std::fs::create_dir(root.join("folder")).unwrap();
+    wait_for("the folder", || {
+        probe.names(Kind::Created).iter().any(|n| n == "folder")
+    });
+    let _ = watcher.stop();
+    let all: Vec<String> = probe.kinds().into_iter().map(|(_, n)| n).collect();
+    assert!(all.iter().all(|n| !n.starts_with("noise")), "{all:?}");
 }

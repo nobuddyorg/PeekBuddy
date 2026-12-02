@@ -17,7 +17,7 @@ cargo xtask check
 
 It runs, in order: `cargo fmt --check`; prek (or typos while there is no
 prek config); the Linux tests (nextest when installed) and doctests;
-`xtask check-unsafe`, `check-deps` and `check-release`; clippy with
+`xtask check-unsafe`, `check-deps`, `check-docs` and `check-release`; clippy with
 warnings denied for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
 Clippy for the Windows targets uses plain `cargo clippy --target`, which
 needs no linker but cannot compile C code, so it checks the default features

@@ -10,6 +10,7 @@ mod churn;
 mod contracts;
 mod deps;
 mod dist;
+mod docs;
 mod metadata;
 mod perf;
 mod size;
@@ -30,6 +31,7 @@ commands:
   churn          run a churn profile and write its ledger (Windows) [--profile p] [--seed n] ...
   check-unsafe   every crate forbids unsafe code except the allow-list
   check-contracts  public peekbuddy-win types that own a resource have a `# Contract` section
+  check-docs     the README says v1 is out; every how-to guide is in the index
   check-deps     engine crates have no GPU or UI crates; nothing uses PDH
   check-release  no Tracy in the release feature set [--features f] [--exe path]
   dist-extras    third-party licences and CycloneDX SBOM for the release
@@ -51,6 +53,7 @@ fn main() -> ExitCode {
         Some("check-unsafe") => unsafe_code::run(),
         Some("check-contracts") => contracts::run(),
         Some("check-deps") => deps::run(),
+        Some("check-docs") => docs::run(),
         Some("check-release") => tracy::check_release(&rest),
         Some("dist-extras") => dist::run(),
         Some("perf") => perf::run(&rest),

@@ -27,7 +27,7 @@ use peekbuddy_core::event::{Event, RootIdx, VolIdx, WatchState};
 use peekbuddy_core::ipc::WatchInfo;
 use peekbuddy_core::pause::{Pause, Transition};
 use peekbuddy_core::settings::edit::{self, Added, Refusal, Removed};
-use peekbuddy_core::settings::{Context, Settings, Watch, to_toml};
+use peekbuddy_core::settings::{Context, Loaded, Settings, Watch, to_toml};
 use peekbuddy_store::pipeline::Producer;
 
 use crate::capture_host::Signaller;
@@ -75,6 +75,11 @@ pub fn now_ticks() -> (u64, u64) {
 /// `true` when the capture host took it.
 pub type ArmFn = Box<dyn Fn(RootIdx, &Watch) -> bool + Send + Sync>;
 
+/// What a refused write says when `settings.toml` changed on disk while the
+/// engine ran (#624).
+pub const HAND_EDITED: &str = "settings.toml was changed outside PeekBuddy while it runs and is \
+                               not written over; restart PeekBuddy to use the edited file";
+
 struct Inner {
     settings: Settings,
     /// How many watches the capture host armed at start: positions below
@@ -87,11 +92,27 @@ struct Inner {
     /// they are armed.
     removed: BTreeSet<usize>,
     settings_path: PathBuf,
-    /// False for a file from a newer build: it is never written.
-    writable: bool,
+    /// Why the file is never written (one from a newer build, or one the
+    /// engine could not use, #618); `None` when it is written.
+    locked: Option<String>,
+    /// The bytes of the file as the engine last read or wrote it; `None`
+    /// when there was no file. A file that differs was edited by hand while
+    /// the engine ran, and is not written over (#624).
+    on_disk: Option<Vec<u8>>,
     rows: Box<dyn RowSink>,
     clock: Clock,
+    /// The rules the engine compiled at start: rules saved later take
+    /// effect at the next start (#616).
+    running_rules: Vec<peekbuddy_core::rules::Rule>,
+    /// The filters the engine compiled at start: like the rules, filters
+    /// saved later take effect at the next start (#625).
+    running_filters: peekbuddy_core::settings::Filters,
+    /// When a timed pause of every watch ends, in FILETIME ticks (#648).
+    paused_until: Option<u64>,
 }
+
+/// FILETIME ticks per second.
+const TICKS_PER_SECOND: u64 = 10_000_000;
 
 /// Pause control for the watches of the settings.
 pub struct PauseCtl {
@@ -102,6 +123,23 @@ pub struct PauseCtl {
     signals: OnceLock<Arc<OnceLock<Signaller>>>,
     /// Arms an added watch, once the engine has said how.
     arm: OnceLock<ArmFn>,
+    /// Hands saved retention caps to the running store (#625).
+    caps: OnceLock<CapsFn>,
+}
+
+/// Hands new retention caps to the running store.
+pub type CapsFn = Box<dyn Fn(&peekbuddy_core::settings::Store) + Send + Sync>;
+
+/// What a saved settings text changed: what the running engine applied and
+/// what waits for its next start (#625).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The retention caps changed and the store applies them now.
+    pub caps_now: bool,
+    /// The saved rules differ from the ones the engine runs.
+    pub rules_at_restart: bool,
+    /// The saved filters differ from the ones the engine runs.
+    pub filters_at_restart: bool,
 }
 
 impl std::fmt::Debug for PauseCtl {
@@ -123,7 +161,7 @@ impl PauseCtl {
     pub fn new(
         settings: Settings,
         settings_path: PathBuf,
-        writable: bool,
+        locked: Option<String>,
         rows: Box<dyn RowSink>,
         clock: Clock,
     ) -> Arc<Self> {
@@ -137,13 +175,18 @@ impl PauseCtl {
             pause,
             signals: OnceLock::new(),
             arm: OnceLock::new(),
+            caps: OnceLock::new(),
             inner: Mutex::new(Inner {
+                on_disk: std::fs::read(&settings_path).ok(),
                 started: settings.watches.len(),
+                running_rules: settings.rules.clone(),
+                running_filters: settings.filters.clone(),
+                paused_until: None,
                 armed_later: BTreeSet::new(),
                 removed: BTreeSet::new(),
                 settings,
                 settings_path,
-                writable,
+                locked,
                 rows,
                 clock,
             }),
@@ -175,20 +218,50 @@ impl PauseCtl {
         inner.emit(&transitions);
     }
 
-    /// Pauses every watch.
+    /// Pauses every watch until it is resumed.
     pub fn pause_all(&self) {
-        self.set_all(true);
+        self.set_all(true, None);
+    }
+
+    /// Pauses every watch for `seconds`; [`PauseCtl::resume_if_due`] resumes
+    /// them once the time is up (#648). A pause that runs already gets the
+    /// new end.
+    pub fn pause_all_for(&self, seconds: u32) {
+        self.set_all(true, Some(seconds));
     }
 
     /// Resumes every watch that is not paused on its own.
     pub fn resume_all(&self) {
-        self.set_all(false);
+        self.set_all(false, None);
     }
 
-    fn set_all(&self, paused: bool) {
+    /// When a timed pause ends, in FILETIME ticks; `None` without one.
+    #[must_use]
+    pub fn paused_until(&self) -> Option<u64> {
+        self.inner.lock().ok().and_then(|inner| inner.paused_until)
+    }
+
+    /// Resumes every watch when a timed pause is over, with the usual `Live`
+    /// rows and their missed counts. Returns whether it did.
+    pub fn resume_if_due(&self) -> bool {
+        let due = self.inner.lock().is_ok_and(|inner| {
+            let (now, _) = (inner.clock)();
+            inner.paused_until.is_some_and(|until| now >= until)
+        });
+        if due {
+            self.resume_all();
+        }
+        due
+    }
+
+    fn set_all(&self, paused: bool, seconds: Option<u32>) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        inner.paused_until = seconds.map(|seconds| {
+            let (now, _) = (inner.clock)();
+            now.saturating_add(u64::from(seconds.max(1)).saturating_mul(TICKS_PER_SECOND))
+        });
         let roots: Vec<RootIdx> = (0..inner.settings.watches.len()).map(root_of).collect();
         let transitions = self.pause.set_global(paused, &roots);
         inner.emit(&transitions);
@@ -328,6 +401,8 @@ impl PauseCtl {
         let mut view = inner.live_settings();
         let removed = edit::remove_watch(&mut view, id).map_err(EditError::Refused)?;
         inner.write(&view).map_err(EditError::Failed)?;
+        // The rules lost the watch too (#617): later writes keep that.
+        inner.settings.rules = view.rules;
         // A watch armed while the engine runs goes the way of one armed at
         // start.
         if inner.is_armed(index) {
@@ -351,35 +426,91 @@ impl PauseCtl {
     /// file is written from this control's own state, so a later pause never
     /// writes the old values back.
     ///
+    /// The rules are saved too (#616). They are compiled when the engine
+    /// starts, so the answer is whether the saved rules differ from the
+    /// running ones: then they take effect at the next start.
+    ///
     /// # Errors
     ///
-    /// The reason when the file is from a newer version or cannot be written;
-    /// nothing changes then.
-    pub fn apply_settings(&self, new: &Settings) -> Result<(), String> {
+    /// The reason when the file is from a newer version or cannot be written,
+    /// or when a rule names a watch the engine does not have; nothing
+    /// changes then.
+    pub fn apply_settings(&self, new: &Settings) -> Result<Applied, String> {
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| String::from("settings control is unavailable"))?;
-        if !inner.writable {
-            return Err(String::from(
-                "settings.toml is from a newer version and is not changed by this build",
-            ));
+        if let Some(reason) = &inner.locked {
+            return Err(reason.clone());
         }
         let mut merged = inner.live_settings();
+        // The viewer's text has the watches the viewer last read; a rule must
+        // name one the engine has, or the next start refuses the file.
+        for rule in &new.rules {
+            if let Some(id) = rule
+                .watches
+                .iter()
+                .find(|id| !merged.watches.iter().any(|watch| &watch.id == *id))
+            {
+                return Err(format!(
+                    "rule \"{}\" names the watch {id}, which does not exist",
+                    rule.name
+                ));
+            }
+        }
         merged.version = new.version;
         merged.general = new.general.clone();
         merged.store = new.store.clone();
         merged.view = new.view.clone();
         merged.viewer = new.viewer.clone();
         merged.filters = new.filters.clone();
+        merged.rules.clone_from(&new.rules);
         inner.write(&merged)?;
+        let applied = Applied {
+            caps_now: merged.store != inner.settings.store,
+            rules_at_restart: merged.rules != inner.running_rules,
+            filters_at_restart: merged.filters != inner.running_filters,
+        };
         inner.settings.version = merged.version;
         inner.settings.general = merged.general;
         inner.settings.store = merged.store;
         inner.settings.view = merged.view;
         inner.settings.viewer = merged.viewer;
         inner.settings.filters = merged.filters;
-        Ok(())
+        inner.settings.rules = merged.rules;
+        if applied.caps_now
+            && let Some(sink) = self.caps.get()
+        {
+            sink(&inner.settings.store);
+        }
+        Ok(applied)
+    }
+
+    /// Where saved retention caps go: the engine hands them to the running
+    /// store, which applies them at once (#625).
+    pub fn on_caps(&self, sink: CapsFn) {
+        let _ = self.caps.set(sink);
+    }
+
+    /// Notes that the tray's hint was shown, so it appears once per data
+    /// folder (#620). Through this control, so its later writes keep the
+    /// note and its record of the file stays the file the engine wrote
+    /// (#624); a file the engine does not write is left alone. `first_run`
+    /// is the viewer's: its welcome screens clear it.
+    ///
+    /// # Errors
+    ///
+    /// Why the file could not be written.
+    pub fn mark_tray_hint_shown(&self) -> Result<(), String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| String::from("settings control is unavailable"))?;
+        if inner.locked.is_some() || inner.settings.general.tray_hint_shown {
+            return Ok(());
+        }
+        inner.settings.general.tray_hint_shown = true;
+        inner.persist()
     }
 
     /// The watches for the tray menu, in settings order without the removed
@@ -495,19 +626,42 @@ impl Inner {
     }
 
     fn writable(&self) -> Result<(), EditError> {
-        if self.writable {
-            Ok(())
-        } else {
-            Err(EditError::Failed(String::from(
-                "settings.toml is from a newer version and is not changed by this build",
-            )))
-        }
+        self.locked
+            .as_ref()
+            .map_or(Ok(()), |reason| Err(EditError::Failed(reason.clone())))
     }
 
-    fn write(&self, settings: &Settings) -> Result<(), String> {
+    /// Writes `settings`, after the check the next start makes: a file the
+    /// engine would refuse is never written (#617).
+    fn write(&mut self, settings: &Settings) -> Result<(), String> {
         let text = to_toml(settings)?;
+        let context = Context {
+            data_dir: self
+                .settings_path
+                .parent()
+                .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned()),
+            export_dir: None,
+        };
+        if let Loaded::Invalid(problems) = peekbuddy_core::settings::load(&text, &context) {
+            return Err(format!(
+                "settings.toml was not written, the next start would refuse it: {}",
+                problems
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ));
+        }
+        // A hand edit made while the engine runs is kept: it takes effect at
+        // the next start, which a write from memory would undo (#624).
+        let now = std::fs::read(&self.settings_path).ok();
+        if now != self.on_disk {
+            return Err(String::from(HAND_EDITED));
+        }
         peekbuddy_win::atomic::write_atomic(&self.settings_path, text.as_bytes())
-            .map_err(|error| format!("could not write settings.toml: {error}"))
+            .map_err(|error| format!("could not write settings.toml: {error}"))?;
+        self.on_disk = Some(text.into_bytes());
+        Ok(())
     }
 
     fn emit(&mut self, transitions: &[Transition]) {
@@ -517,13 +671,14 @@ impl Inner {
         }
     }
 
-    fn persist(&self) -> Result<(), String> {
-        if !self.writable {
-            return Err(String::from(
-                "settings.toml is from a newer version and is not written; the pause lasts until the engine restarts",
+    fn persist(&mut self) -> Result<(), String> {
+        if let Some(reason) = &self.locked {
+            return Err(format!(
+                "{reason}; the pause lasts until the engine restarts"
             ));
         }
-        self.write(&self.live_settings())
+        let live = self.live_settings();
+        self.write(&live)
     }
 }
 

@@ -57,18 +57,22 @@ impl std::fmt::Debug for Store {
 
 /// The retention caps of the settings.
 fn caps_of(settings: &Settings) -> Caps {
+    caps_of_store(&settings.store)
+}
+
+/// The caps of the `[store]` table, sizes in bytes.
+#[must_use]
+pub fn caps_of_store(store: &peekbuddy_core::settings::Store) -> Caps {
     Caps {
-        max_age_days: settings.store.max_age_days,
-        max_total_bytes: settings
-            .store
-            .max_total_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024)),
-        max_rows: settings.store.max_rows,
+        max_age_days: store.max_age_days,
+        max_total_bytes: store.max_total_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+        max_rows: store.max_rows,
     }
 }
 
 /// Now as FILETIME ticks.
-fn now_filetime() -> u64 {
+#[must_use]
+pub fn now_filetime() -> u64 {
     crate::pause_ctl::now_ticks().0
 }
 
@@ -182,6 +186,11 @@ impl Store {
             })),
             before_attempt: None,
             on_health: Some(Arc::new(move |health| {
+                match health {
+                    Health::Failing => crate::tray_win::store_health(true),
+                    Health::Recovered => crate::tray_win::store_health(false),
+                    Health::WalBlocked | Health::WalReleased => {}
+                }
                 if let Some(producer) = for_health.get() {
                     let mut batch = producer.new_batch();
                     if batch
@@ -241,11 +250,13 @@ impl Store {
                 .as_ref()
                 .map_or_else(Default::default, Writer::interner_stats);
             crate::instrument::log(&format!(
-                "store: ring high water {} batches, {} spilled, interner {} entries, {} KiB of names",
+                "store: ring high water {} batches, {} spilled, interner {} entries, about {} KiB \
+                 held, {} resets at the cap",
                 stats.ring_high_water,
                 stats.spilled_batches,
                 interner.entries,
-                interner.name_bytes / 1024
+                interner.held_bytes() / 1024,
+                interner.resets
             ));
         }
         if let Some(writer) = self.writer.as_mut() {

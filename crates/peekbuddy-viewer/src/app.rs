@@ -26,6 +26,7 @@ use crate::link::{Link, LinkEvent, LinkState, Timing};
 use crate::link_win::PipeConnector;
 use crate::onboarding::{Onboarding, OnboardingAction};
 use crate::order::Order;
+use crate::saves::Saves;
 use crate::settings_ui::{SettingsAction, SettingsScreen};
 use crate::shell::{Shell, ShellAction};
 use crate::shellpath;
@@ -34,9 +35,6 @@ use crate::stats::StatsPanel;
 use crate::view::{LogView, ViewEvent};
 use crate::watches::{Tab, WatchAction, WatchPanel};
 use crate::{Options, Probe, theme};
-
-/// How long the close handler waits for the engine to take the settings.
-const SAVE_WAIT: Duration = Duration::from_secs(1);
 
 /// How often the watch list is asked for while the Watches tab is open.
 const WATCH_REFRESH: Duration = Duration::from_secs(2);
@@ -103,12 +101,18 @@ fn log_view(
     )?;
     view.set_details(!settings.viewer.details_hidden);
     view.set_compact(settings.viewer.compact);
+    view.set_saved_filters(settings.viewer.saved_filters.clone());
+    view.set_export_options(peekbuddy_core::export::Options {
+        bom: settings.viewer.export_bom,
+        excel_safe: settings.viewer.export_excel_safe,
+    });
     view.set_order(if settings.viewer.oldest_first {
         Order::Ascending
     } else {
         Order::Descending
     });
     view.set_column_widths(&settings.viewer.column_widths);
+    view.set_coalesce_ms(settings.view.coalesce_ms);
     view.set_export_dirs(options.segments.clone(), options.data_dir.join("exports"));
     view.set_hasher(Arc::new(peekbuddy_win::hash::sha256_file));
     Ok(view)
@@ -117,14 +121,22 @@ fn log_view(
 /// The settings screen, and the first-run screens when nothing is watched
 /// yet and the user was never onboarded. A measuring run (the probe) goes
 /// straight to the log.
-fn first_screens(options: &Options, settings: &Settings) -> (SettingsScreen, Option<Onboarding>) {
+fn first_screens(
+    options: &Options,
+    settings: &Settings,
+    broken: bool,
+) -> (SettingsScreen, Option<Onboarding>) {
     let screen = SettingsScreen::new(
         options.data_dir.display().to_string(),
         options.about.clone(),
     );
-    let onboarding =
-        (settings.watches.is_empty() && settings.general.first_run && options.probe.is_none())
-            .then(Onboarding::default);
+    // A file that does not load is not a fresh install (#619): its defaults
+    // say nothing about whether the user was onboarded.
+    let onboarding = (!broken
+        && settings.watches.is_empty()
+        && settings.general.first_run
+        && options.probe.is_none())
+    .then(Onboarding::default);
     (screen, onboarding)
 }
 
@@ -154,6 +166,9 @@ struct ProbeReport {
     first_frame_us: Option<u64>,
     idle_seconds: u64,
     idle_frames: Option<u64>,
+    /// CPU time the process used in the idle window, in ms (#653): a worker
+    /// that polls without a pause shows here and not in the frames.
+    idle_cpu_ms: Option<u64>,
     adapter: Option<Adapter>,
     /// Who asked for the frames painted in the idle window, with counts
     /// (`file:line reason`): when a frame is painted that should not be, this
@@ -238,28 +253,98 @@ impl ProbeReport {
         );
         format!(
             "{{\"role\":\"viewer\",\"frames\":{frames},\"first_frame_us\":{},\
-             \"idle_seconds\":{},\"idle_frames\":{},\"adapter\":{name},\
+             \"idle_seconds\":{},\"idle_frames\":{},\"idle_cpu_ms\":{},\"adapter\":{name},\
              \"backend\":{backend},\"device_type\":{device},\"causes\":{causes},\
              \"scroll\":{scroll}}}\n",
             number(self.first_frame_us),
             self.idle_seconds,
             self.idle_frames
                 .map_or(String::from("null"), |frames| frames.to_string()),
+            number(self.idle_cpu_ms),
         )
     }
 }
 
-/// The settings of the data directory, or the defaults when the file is
-/// missing, invalid or newer than this build (browsing still works).
+/// What the viewer found in `settings.toml` (#619).
+#[derive(Debug)]
+enum SettingsFile {
+    /// The file loads.
+    Valid(Box<Settings>),
+    /// There is no file yet.
+    Missing,
+    /// The file does not load (invalid, newer than this build, unreadable):
+    /// the first problem, with its position where known. The viewer never
+    /// writes over such a file.
+    Broken(String),
+}
+
+impl SettingsFile {
+    fn read(data_dir: &Path) -> Self {
+        let text = match std::fs::read(data_dir.join("settings.toml")) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(_) => return Self::Broken(String::from("the file is not valid UTF-8")),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Self::Missing,
+            Err(error) => return Self::Broken(format!("the file could not be read: {error}")),
+        };
+        let context = Context {
+            data_dir: data_dir.to_string_lossy().into_owned(),
+            export_dir: None,
+        };
+        match settings::load(&text, &context) {
+            Loaded::Ok { settings, .. } => Self::Valid(settings),
+            Loaded::TooNew { version, .. } => {
+                Self::Broken(format!("version {version} is newer than this build reads"))
+            }
+            Loaded::Invalid(problems) => Self::Broken(
+                problems
+                    .first()
+                    .map_or_else(|| String::from("the file is invalid"), ToString::to_string),
+            ),
+        }
+    }
+
+    /// The problem, when the file does not load.
+    fn problem(&self) -> Option<String> {
+        match self {
+            Self::Broken(problem) => Some(problem.clone()),
+            Self::Valid(_) | Self::Missing => None,
+        }
+    }
+
+    /// The settings a save starts from: the file, or the defaults when there
+    /// is none. A file that does not load is never the base of a write: the
+    /// watches and rules in it would be lost.
+    fn base_for_save(self) -> Result<Settings, String> {
+        match self {
+            Self::Valid(settings) => Ok(*settings),
+            Self::Missing => Ok(Settings::default()),
+            Self::Broken(problem) => Err(format!(
+                "settings.toml has a problem and is not changed until it is fixed: {problem}"
+            )),
+        }
+    }
+}
+
+/// The settings of the data directory; `None` when the file is missing or
+/// does not load (browsing still works with the defaults).
+/// Saves that write `settings.toml` in `data_dir` and log to its viewer log.
+fn saves_for(data_dir: &Path) -> Saves {
+    let (file, log_dir) = (data_dir.join("settings.toml"), data_dir.to_path_buf());
+    Saves::new(
+        Arc::new(move |text: &str| {
+            peekbuddy_win::atomic::write_atomic(&file, text.as_bytes())
+                .map_err(|error| error.to_string())
+        }),
+        Arc::new(move |line: &str| append_log(&log_dir, line)),
+    )
+}
+
 fn load_settings(data_dir: &Path) -> Option<Settings> {
-    let text = std::fs::read_to_string(data_dir.join("settings.toml")).ok()?;
-    let context = Context {
-        data_dir: data_dir.to_string_lossy().into_owned(),
-        export_dir: None,
-    };
-    match settings::load(&text, &context) {
-        Loaded::Ok { settings, .. } => Some(*settings),
-        _ => None,
+    match SettingsFile::read(data_dir) {
+        SettingsFile::Valid(settings) => Some(*settings),
+        SettingsFile::Missing | SettingsFile::Broken(_) => None,
     }
 }
 
@@ -307,6 +392,8 @@ struct ViewerApp {
     onboarding: Option<Onboarding>,
     /// The tag of the settings save the engine has not answered yet.
     settings_tag: Option<u64>,
+    /// The saves of the grid and the window in flight (#660).
+    saves: Saves,
     /// A theme to switch to on the next frame (after a save).
     theme_pending: Option<settings::Theme>,
     /// The diagnostics text, while the exe collects it.
@@ -320,11 +407,18 @@ struct ViewerApp {
     restart_due: Option<Instant>,
     /// The folder picker's thread, while its dialog is open.
     picker: Option<Receiver<std::io::Result<Vec<String>>>>,
+    /// The "Save as" dialog of an export, while it is open (#650).
+    save_target: Option<(
+        peekbuddy_core::export::Format,
+        Receiver<std::io::Result<Option<String>>>,
+    )>,
     /// Wakes the UI from another thread.
     waker: Arc<dyn Fn() + Send + Sync>,
     settings: Settings,
     /// Set by the thread that waits for a second launch.
     show_requested: Arc<AtomicBool>,
+    /// A second launch asked for the Settings tab (#629).
+    settings_requested: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
     /// True while the probe counts idle frames.
     idle_window: Arc<AtomicBool>,
@@ -407,15 +501,22 @@ impl ViewerApp {
                         self.restart_due = None;
                         self.link.request_watches();
                     }
-                    LinkState::Gone if self.panel.restarting => {
-                        self.restart_due = Some(Instant::now() + RESTART_DELAY);
+                    LinkState::Gone => {
+                        if self.panel.restarting {
+                            self.restart_due = Some(Instant::now() + RESTART_DELAY);
+                        }
+                        self.panel.set_offline(&self.settings.watches);
                     }
                     _ => {}
                 }
                 self.shell.link = state;
             }
             LinkEvent::Result { tag, ok, message } => {
-                if self.marker_tags.remove(&tag) {
+                if self.saves.answered(tag, ok, &message) {
+                    // A save of the grid or the window (#660).
+                } else if self.marker_tags.remove(&tag) {
+                    // Said on every tab: Ctrl+M works from all of them (#646).
+                    self.shell.notice = Some((ok, format!("Mark now: {message}")));
                     self.changes.on_result(ok, &message);
                 } else if let Some(origin) = self.watch_tags.remove(&tag) {
                     match origin {
@@ -426,6 +527,16 @@ impl ViewerApp {
                             }
                         }
                     }
+                    // Removing a watch can change the rules that name it
+                    // (#617): the panel and the settings form read them back.
+                    if ok
+                        && let Some(saved) = load_settings(&self.options.data_dir)
+                        && saved.rules != self.settings.rules
+                    {
+                        self.panel.rules.clone_from(&saved.rules);
+                        self.settings.rules.clone_from(&saved.rules);
+                        self.settings_screen.load(&self.settings);
+                    }
                     self.link.request_watches();
                 } else if self.settings_tag == Some(tag) {
                     self.settings_tag = None;
@@ -433,11 +544,21 @@ impl ViewerApp {
                     self.settings_screen.on_result(ok, &message, saved.as_ref());
                     if let (true, Some(saved)) = (ok, saved) {
                         self.theme_pending = Some(saved.general.theme);
+                        self.view.set_coalesce_ms(saved.view.coalesce_ms);
+                        self.panel.rules.clone_from(&saved.rules);
+                        // Markers near their deletion follow the new cap (#643).
+                        self.changes.set_max_age_days(saved.store.max_age_days);
                         self.settings = saved;
                     }
                 }
             }
-            LinkEvent::Watches(list) => self.panel.set_watches(list),
+            LinkEvent::Watches(list) => {
+                // The Log's Watch filter offers a folder added a moment ago
+                // (#643).
+                self.view
+                    .set_roots(list.iter().map(|watch| watch.path.clone()).collect());
+                self.panel.set_watches(list);
+            }
             LinkEvent::Pushed(_) => {}
         }
     }
@@ -542,7 +663,15 @@ impl ViewerApp {
     /// Saves a change of the settings: through the engine when it runs (it
     /// validates and owns the file), else after the same validation here.
     fn save_settings(&mut self, change: impl FnOnce(&mut Settings)) {
-        let mut current = load_settings(&self.options.data_dir).unwrap_or_default();
+        let file = SettingsFile::read(&self.options.data_dir);
+        self.shell.settings_problem = file.problem();
+        let mut current = match file.base_for_save() {
+            Ok(current) => current,
+            Err(why) => {
+                self.settings_screen.on_result(false, &why, None);
+                return;
+            }
+        };
         change(&mut current);
         let Ok(text) = settings::to_toml(&current) else {
             return;
@@ -567,6 +696,8 @@ impl ViewerApp {
                             Some(&current),
                         );
                         self.theme_pending = Some(current.general.theme);
+                        self.view.set_coalesce_ms(current.view.coalesce_ms);
+                        self.panel.rules.clone_from(&current.rules);
                         self.settings = current;
                     }
                     Err(error) => self.settings_screen.on_result(
@@ -592,10 +723,31 @@ impl ViewerApp {
         }
     }
 
+    /// Starts on the tab of `--tab` (#629); the Settings tab gets its form
+    /// filled.
+    fn start_on(&mut self, tab: Option<Tab>) {
+        match tab {
+            Some(Tab::Settings) => self.go_to_settings(),
+            Some(tab) if self.onboarding.is_none() => self.tab = tab,
+            _ => {}
+        }
+    }
+
+    /// Switches to the Settings tab with its form filled (#629).
+    fn go_to_settings(&mut self) {
+        if self.onboarding.is_none() && self.tab != Tab::Settings {
+            self.tab = Tab::Settings;
+            self.open_settings();
+        }
+    }
+
     /// Fills the settings screen when its tab opens.
     fn open_settings(&mut self) {
-        let settings = load_settings(&self.options.data_dir).unwrap_or_default();
-        self.settings_screen.load(&settings);
+        let file = SettingsFile::read(&self.options.data_dir);
+        self.shell.settings_problem = file.problem();
+        let settings = file.base_for_save().unwrap_or_default();
+        // A form with unsaved changes stays as it is (#640).
+        self.settings_screen.open(&settings);
         self.settings_screen
             .set_usage(directory_size(&self.options.segments));
     }
@@ -707,9 +859,11 @@ impl ViewerApp {
 
     /// Changes `settings.toml` with `change` and saves it: through the engine
     /// when it runs (it owns the file), else directly. `what` names the change
-    /// in the log when it fails.
+    /// in the log when it fails. Nothing waits here (#660): the answer comes
+    /// with the link events, and a file is written on a thread of its own.
     fn update_settings(&mut self, what: &str, change: impl FnOnce(&mut Settings)) {
-        let Some(mut current) = load_settings(&self.options.data_dir) else {
+        let data_dir = &self.options.data_dir;
+        let Some(mut current) = self.saves.base(|| load_settings(data_dir)) else {
             return;
         };
         let before = current.clone();
@@ -724,16 +878,9 @@ impl ViewerApp {
             let tag = self
                 .link
                 .send(Command::ApplySettings { toml: text.clone() });
-            if let Some((true, _)) = self.link.wait_result(tag, SAVE_WAIT) {
-                return;
-            }
-        }
-        let path = self.options.data_dir.join("settings.toml");
-        if let Err(error) = peekbuddy_win::atomic::write_atomic(&path, text.as_bytes()) {
-            append_log(
-                &self.options.data_dir,
-                &format!("could not remember {what}: {error}"),
-            );
+            self.saves.sent(tag, current, text, what, Instant::now());
+        } else {
+            self.saves.write(current, text, what);
         }
     }
 
@@ -764,6 +911,78 @@ impl ViewerApp {
                 });
             }
             ViewEvent::Open { path, select } => open_in_explorer(path, select),
+            ViewEvent::SavedFiltersChanged(saved) => {
+                self.update_settings("the saved filters", |settings| {
+                    settings.viewer.saved_filters = saved;
+                });
+            }
+            ViewEvent::ExportOptionsChanged(options) => {
+                self.update_settings("the export options", |settings| {
+                    settings.viewer.export_bom = options.bom;
+                    settings.viewer.export_excel_safe = options.excel_safe;
+                });
+            }
+            ViewEvent::SaveAs {
+                format,
+                folder,
+                file_name,
+            } => self.save_as(format, &folder, file_name),
+        }
+    }
+
+    /// Asks where to save an export, on a thread of its own (#650).
+    fn save_as(
+        &mut self,
+        format: peekbuddy_core::export::Format,
+        folder: &Path,
+        file_name: String,
+    ) {
+        if self.save_target.is_some() {
+            return;
+        }
+        let owner = self.hwnd.unwrap_or(0);
+        let folder = folder.to_string_lossy().into_owned();
+        let extension = crate::exporter::extension(format);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        let started = std::thread::Builder::new()
+            .name(String::from("save-as"))
+            .spawn(move || {
+                // The exports folder may not exist yet; the dialog opens there.
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = sender.send(peekbuddy_win::picker::pick_save_file(
+                    owner,
+                    "Save the export as",
+                    &folder,
+                    &file_name,
+                    extension,
+                ));
+                waker();
+            });
+        if started.is_ok() {
+            self.save_target = Some((format, receiver));
+        }
+    }
+
+    /// Takes the "Save as" answer, if it is there.
+    fn saved_as(&mut self) {
+        let Some((format, receiver)) = &self.save_target else {
+            return;
+        };
+        let format = *format;
+        let answer = match receiver.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Ok(None),
+        };
+        self.save_target = None;
+        match answer {
+            Ok(Some(path)) => self.view.export_to(std::path::PathBuf::from(path), format),
+            Ok(None) => {}
+            Err(error) => append_log(
+                &self.options.data_dir,
+                &format!("the save dialog failed: {error}"),
+            ),
         }
     }
 
@@ -911,12 +1130,23 @@ impl eframe::App for ViewerApp {
         while let Some(event) = self.link.poll() {
             self.handle(event);
         }
+        // A save the engine leaves unanswered is written when it is due.
+        let now = Instant::now();
+        if let Some(due) = self.saves.tick(now) {
+            ctx.request_repaint_after(due.saturating_duration_since(now));
+        }
+        self.view.set_shown(self.tab == Tab::Log);
         self.view.logic();
         self.picked();
+        self.saved_as();
         self.diagnostics_ready();
         self.restart_step();
         if let Some(theme) = self.theme_pending.take() {
             ctx.set_theme(theme::preference(theme));
+        }
+        if self.settings_requested.swap(false, Ordering::AcqRel) {
+            self.go_to_settings();
+            self.show_requested.store(true, Ordering::Release);
         }
         if self.show_requested.swap(false, Ordering::AcqRel) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -988,6 +1218,7 @@ impl eframe::App for ViewerApp {
         match action {
             Some(ShellAction::StartEngine) => self.start_engine(),
             Some(ShellAction::Reconnect) => self.link.reconnect(),
+            Some(ShellAction::OpenDataFolder) => open_folder(&self.options.data_dir),
             None => {}
         }
         // F7: ready is the first presented frame that already shows the
@@ -1031,6 +1262,9 @@ impl eframe::App for ViewerApp {
         // A running export is cancelled and its partial file removed.
         self.view.cancel_export();
         self.save_window();
+        // The window's place reaches the file before the process ends.
+        let link = &self.link;
+        self.saves.flush(|tag, left| link.wait_result(tag, left));
         self.write_report();
     }
 }
@@ -1098,17 +1332,38 @@ fn spawn_probe(
             return;
         }
         let before = frames.load(Ordering::Relaxed);
+        let cpu_before = peekbuddy_win::perf::process_cpu_us();
         idle_window.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_secs(seconds));
         idle_window.store(false, Ordering::Relaxed);
         let after = frames.load(Ordering::Relaxed);
+        let cpu_after = peekbuddy_win::perf::process_cpu_us();
         {
             let mut report = report.lock().unwrap_or_else(PoisonError::into_inner);
             report.idle_seconds = seconds;
             report.idle_frames = Some(after.saturating_sub(before));
+            report.idle_cpu_ms = Some(cpu_after.saturating_sub(cpu_before) / 1_000);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     });
+}
+
+/// Listens for second launches: one that asks for the window, and one that
+/// asks for its Settings tab (#629). Returns their flags.
+fn listen_for_launches(
+    ctx: &egui::Context,
+    show_signal: Signal,
+    show_event: &str,
+) -> std::io::Result<(Arc<AtomicBool>, Arc<AtomicBool>)> {
+    let show = Arc::new(AtomicBool::new(false));
+    spawn_show_listener(ctx.clone(), show_signal, Arc::clone(&show))?;
+    let settings = Arc::new(AtomicBool::new(false));
+    spawn_show_listener(
+        ctx.clone(),
+        Signal::open(&crate::settings_event(show_event))?,
+        Arc::clone(&settings),
+    )?;
+    Ok((show, settings))
 }
 
 /// Waits for a second launch of the viewer and asks the window to come to
@@ -1161,7 +1416,9 @@ fn icon() -> egui::IconData {
     reason = "the viewer owns its options for as long as it runs, as the callers pass them"
 )]
 pub fn run(options: Options) -> std::io::Result<()> {
-    let settings = load_settings(&options.data_dir).unwrap_or_default();
+    let file = SettingsFile::read(&options.data_dir);
+    let settings_problem = file.problem();
+    let settings = file.base_for_save().unwrap_or_default();
     let data_dir = options.data_dir.clone();
     let mut failures = Vec::new();
     // The renderers in order of preference (ADR 0005): on x64 glow, then
@@ -1175,7 +1432,7 @@ pub fn run(options: Options) -> std::io::Result<()> {
             gpu::native_options(renderer, viewport(&options.title)),
             creator(
                 options.clone(),
-                settings.clone(),
+                (settings.clone(), settings_problem.clone()),
                 Signal::open(&options.show_event)?,
                 Arc::clone(&created),
             ),
@@ -1217,14 +1474,37 @@ fn fail(data_dir: &Path, error: &str) -> std::io::Result<()> {
 
 /// Builds the app once the renderer is up. `created` says that it ran, so a
 /// failure before it can be retried with another renderer.
+/// The Changes and Stats tabs over the segments of `options`.
+fn panels(
+    options: &Options,
+    settings: &Settings,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) -> (ChangesPanel, StatsPanel) {
+    let mut changes = ChangesPanel::new(
+        options.segments.clone(),
+        Arc::clone(waker),
+        Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
+        (today, crate::view::filetime_now),
+    );
+    changes.set_max_age_days(settings.store.max_age_days);
+    let stats = StatsPanel::new(
+        options.segments.clone(),
+        Arc::clone(waker),
+        Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
+        crate::view::filetime_now,
+    );
+    (changes, stats)
+}
+
 fn creator(
     options: Options,
-    settings: Settings,
+    (settings, settings_problem): (Settings, Option<String>),
     show_signal: Signal,
     created: Arc<AtomicBool>,
 ) -> eframe::AppCreator<'static> {
     Box::new(move |cc| {
         created.store(true, Ordering::Release);
+        theme::install(&cc.egui_ctx);
         cc.egui_ctx
             .set_theme(theme::preference(settings.general.theme));
         let frames = Arc::new(AtomicU64::new(0));
@@ -1234,12 +1514,8 @@ fn creator(
             idle_seconds: 0,
             ..ProbeReport::default()
         }));
-        let show_requested = Arc::new(AtomicBool::new(false));
-        spawn_show_listener(
-            cc.egui_ctx.clone(),
-            show_signal,
-            Arc::clone(&show_requested),
-        )?;
+        let (show_requested, settings_requested) =
+            listen_for_launches(&cc.egui_ctx, show_signal, &options.show_event)?;
         close_with_own_volumes(cc.egui_ctx.clone(), &options.data_dir);
         if let Some(probe) = &options.probe {
             spawn_probe(
@@ -1259,20 +1535,9 @@ fn creator(
         };
         let app_waker = Arc::clone(&waker);
         let view = log_view(&options, &settings, &waker)?;
-        let (settings_screen, onboarding) = first_screens(&options, &settings);
-        let mut changes = ChangesPanel::new(
-            options.segments.clone(),
-            Arc::clone(&app_waker),
-            Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
-            (today, crate::view::filetime_now),
-        );
-        changes.set_max_age_days(settings.store.max_age_days);
-        let stats = StatsPanel::new(
-            options.segments.clone(),
-            Arc::clone(&app_waker),
-            Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
-            crate::view::filetime_now,
-        );
+        let (settings_screen, onboarding) =
+            first_screens(&options, &settings, settings_problem.is_some());
+        let (changes, stats) = panels(&options, &settings, &app_waker);
         let link = Link::start(
             PipeConnector {
                 name: options.pipe_name.clone(),
@@ -1282,13 +1547,17 @@ fn creator(
             waker,
             format!("peekbuddy {}", env!("CARGO_PKG_VERSION")),
         )?;
-        Ok(Box::new(ViewerApp {
+        let mut app = ViewerApp {
+            saves: saves_for(&options.data_dir),
             options,
-            shell: Shell::default(),
+            shell: Shell {
+                settings_problem,
+                ..Shell::default()
+            },
             link,
             view,
             tab: Tab::default(),
-            panel: WatchPanel::default(),
+            panel: WatchPanel::with_rules(settings.rules.clone()),
             changes,
             stats,
             marker_tags: std::collections::HashSet::new(),
@@ -1302,9 +1571,11 @@ fn creator(
             next_refresh: Instant::now(),
             restart_due: None,
             picker: None,
+            save_target: None,
             waker: Arc::clone(&app_waker),
             settings,
             show_requested,
+            settings_requested,
             frames,
             idle_window,
             scroll_window,
@@ -1316,7 +1587,9 @@ fn creator(
             title_dark: None,
             first_frame_done: false,
             report,
-        }))
+        };
+        app.start_on(app.options.tab);
+        Ok(Box::new(app))
     })
 }
 
@@ -1330,7 +1603,7 @@ mod tests {
     use peekbuddy_core::perf::MilestoneTable;
     use peekbuddy_core::settings::{self, Context, Loaded, Settings, Watch};
 
-    use super::{ProbeReport, finish_onboarding, first_screens, json_string};
+    use super::{ProbeReport, SettingsFile, finish_onboarding, first_screens, json_string};
     use crate::gpu::Adapter;
     use crate::onboarding::Onboarding;
     use crate::settings_ui::About;
@@ -1342,6 +1615,7 @@ mod tests {
             first_frame_us: Some(123_456),
             idle_seconds: 10,
             idle_frames: Some(0),
+            idle_cpu_ms: Some(12),
             adapter: Some(Adapter {
                 name: String::from("Microsoft \"Basic\" Render Driver"),
                 backend: String::from("Dx12"),
@@ -1357,6 +1631,7 @@ mod tests {
         assert!(json.contains("\"frames\":7"), "{json}");
         assert!(json.contains("\"first_frame_us\":123456"), "{json}");
         assert!(json.contains("\"idle_frames\":0"), "{json}");
+        assert!(json.contains("\"idle_cpu_ms\":12"), "{json}");
         assert!(json.contains("\"backend\":\"Dx12\""), "{json}");
         assert!(json.contains("\\\"Basic\\\""), "{json}");
         assert!(
@@ -1407,6 +1682,7 @@ mod tests {
             exe: std::path::PathBuf::from(r"C:\x\peekbuddy.exe"),
             engine_args: Vec::new(),
             show_event: String::from("show"),
+            tab: None,
             title: String::from("PeekBuddy"),
             table: Arc::new(MilestoneTable::new()),
             probe,
@@ -1426,15 +1702,15 @@ mod tests {
     fn the_first_run_screens_open_only_on_a_fresh_install() {
         let fresh = Settings::default();
         assert!(fresh.watches.is_empty() && fresh.general.first_run);
-        assert!(first_screens(&options(None), &fresh).1.is_some());
+        assert!(first_screens(&options(None), &fresh, false).1.is_some());
 
         // Someone who is set up already, with or without the flag, never sees them.
         let mut watching = Settings::default();
         watching.watches.push(watch());
-        assert!(first_screens(&options(None), &watching).1.is_none());
+        assert!(first_screens(&options(None), &watching, false).1.is_none());
         let mut done = Settings::default();
         done.general.first_run = false;
-        assert!(first_screens(&options(None), &done).1.is_none());
+        assert!(first_screens(&options(None), &done, false).1.is_none());
 
         // A measuring run goes straight to the log.
         let probe = Probe {
@@ -1442,7 +1718,40 @@ mod tests {
             scroll: false,
             out: None,
         };
-        assert!(first_screens(&options(Some(probe)), &fresh).1.is_none());
+        assert!(
+            first_screens(&options(Some(probe)), &fresh, false)
+                .1
+                .is_none()
+        );
+
+        // #619: the defaults that stand in for a file that does not load are
+        // not a fresh install.
+        assert!(first_screens(&options(None), &fresh, true).1.is_none());
+    }
+
+    /// #619: with no engine running, a save never starts from the defaults
+    /// that stand in for a file that does not load, so the file is kept.
+    #[test]
+    fn a_settings_file_that_does_not_load_is_never_the_base_of_a_save() {
+        let dir = std::env::temp_dir().join(format!("pb-viewer-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let broken = "version = 1\n[[watch]]\nid = \"docs\"\npath = 'C:/docs'\nautostrat = true\n";
+        std::fs::write(&path, broken).unwrap();
+        let file = SettingsFile::read(&dir);
+        let problem = file.problem().unwrap();
+        assert!(problem.contains("autostrat"), "{problem}");
+        let refused = file.base_for_save().unwrap_err();
+        assert!(refused.contains("has a problem"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(SettingsFile::read(&dir), SettingsFile::Missing));
+        assert_eq!(
+            SettingsFile::read(&dir).base_for_save().unwrap(),
+            Settings::default()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1461,7 +1770,7 @@ mod tests {
             return;
         };
         assert!(!read.general.first_run);
-        assert!(first_screens(&options(None), &read).1.is_none());
+        assert!(first_screens(&options(None), &read, false).1.is_none());
         // Even when the user removes every watch later.
         assert_eq!(read.watches.len(), 0);
     }

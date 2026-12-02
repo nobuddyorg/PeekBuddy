@@ -320,6 +320,7 @@ pub fn is_segment_name(name: &str) -> bool {
 ///
 /// The reason the file is not a usable segment.
 pub fn describe(path: &Path) -> Result<SegmentRow, String> {
+    DESCRIBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -378,6 +379,29 @@ pub fn describe(path: &Path) -> Result<SegmentRow, String> {
 ///
 /// The error of reading the directory.
 pub fn scan(dir: &Path) -> std::io::Result<Scan> {
+    scan_known(dir, &[])
+}
+
+/// How many segment files [`describe`] has read in this process: a test
+/// counts the event tables a start reads (#665).
+#[doc(hidden)]
+#[must_use]
+pub fn describe_count() -> usize {
+    DESCRIBED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static DESCRIBED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// As [`scan`], taking the row of `known` for a sealed segment whose file
+/// still has the size the catalog recorded when it was sealed: such a file
+/// is not written again, and reading its event table costs a full scan per
+/// start (#665). A file of another size (replaced, damaged, or written after
+/// the seal) is read as [`scan`] reads it.
+///
+/// # Errors
+///
+/// The error of reading the directory.
+pub fn scan_known(dir: &Path, known: &[SegmentRow]) -> std::io::Result<Scan> {
     let mut out = Scan::default();
     let mut names: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -392,6 +416,16 @@ pub fn scan(dir: &Path) -> std::io::Result<Scan> {
     }
     names.sort();
     for path in names {
+        let size =
+            std::fs::metadata(&path).map_or(-1, |meta| i64::try_from(meta.len()).unwrap_or(-1));
+        let name = path.file_name().and_then(|name| name.to_str());
+        if let Some(row) = known
+            .iter()
+            .find(|row| row.sealed && Some(row.file.as_str()) == name && row.bytes == size)
+        {
+            out.segments.push(row.clone());
+            continue;
+        }
         match describe(&path) {
             Ok(row) => out.segments.push(row),
             Err(reason) => out.skipped.push(Skipped {

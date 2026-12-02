@@ -1,0 +1,9 @@
+---
+source: crates/peekbuddy-store/tests/read.rs
+expression: "plan.join(\"\\n\")"
+---
+SCAN CONSTANT ROW
+SCALAR SUBQUERY 1
+SEARCH event
+SCALAR SUBQUERY 2
+SEARCH event

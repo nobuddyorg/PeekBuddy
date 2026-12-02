@@ -172,6 +172,29 @@ pub fn register_provider() -> Provider {
 #[cfg(windows)]
 pub use run::run;
 
+/// Whether an engine start opens the viewer by itself: a start with a tray
+/// on a data folder where nothing was set up yet (#620). `quiet` is a start
+/// that must open nothing: headless, or a measuring run.
+#[cfg(windows)]
+#[must_use]
+pub fn opens_viewer_at_start(
+    quiet: bool,
+    settings: &peekbuddy_core::settings::Settings,
+    state: &settings::State,
+) -> bool {
+    !quiet && settings.general.first_run && settings.watches.is_empty() && !state.is_problem()
+}
+
+/// What the message box of an engine that cannot start says (#623).
+#[must_use]
+pub fn start_failure_text(error: &std::io::Error) -> String {
+    format!(
+        "PeekBuddy could not start: {error}\n\nNothing is being recorded. The details are in \
+         engine.log, in the logs folder of PeekBuddy's data folder \
+         (%LOCALAPPDATA%\\nobuddy\\PeekBuddy\\logs, or data\\logs next to a portable copy)."
+    )
+}
+
 /// Runs the engine role until it is asked to exit.
 ///
 /// # Errors
@@ -222,10 +245,29 @@ mod run {
 
     /// Runs the engine role until it is asked to exit.
     ///
+    /// An engine that cannot start says why (#623): the reason goes to
+    /// `engine.log` once the log is up, and an engine with a tray (not
+    /// headless) shows it in a message box, since nothing else of it appears.
+    ///
     /// # Errors
     ///
     /// Returns the error that stopped the engine from starting.
     pub fn run(
+        options: &Options,
+        milestones: &Arc<MilestoneTable>,
+        provider: Provider,
+    ) -> std::io::Result<Exit> {
+        let ran = run_engine(options, milestones, provider);
+        if let Err(error) = &ran {
+            crate::instrument::log(&format!("engine: could not start: {error}"));
+            if !options.headless {
+                peekbuddy_win::chrome::error_box("PeekBuddy", &crate::start_failure_text(error));
+            }
+        }
+        ran
+    }
+
+    fn run_engine(
         options: &Options,
         milestones: &Arc<MilestoneTable>,
         provider: Provider,
@@ -243,7 +285,7 @@ mod run {
 
         let (data, abnormal_termination) = open_data(options)?;
         init_instrumentation(&data, milestones);
-        let mut loaded_settings = crate::settings::load_or_create(&data);
+        let mut loaded_settings = crate::settings::load_and_log(&data);
         if loaded_settings
             .settings
             .watches
@@ -291,9 +333,12 @@ mod run {
         let hidden = create_window(
             &names.window_class,
             Rc::clone(&shutdown),
-            Rc::clone(&tray_cell),
+            (Rc::clone(&tray_cell), Arc::clone(&pause)),
             (timer_switches, timer_sample),
         )?;
+        // Threads post their refreshes here, with a tray or without one: a
+        // timed pause from the pipe arms its timer on this window (#648).
+        crate::tray_win::bind_refresh(hidden.handle());
         close_on_outside_events(options, &data, &hidden)?;
         start_ipc(
             options,
@@ -324,12 +369,12 @@ mod run {
         }
         drop(store);
         let _capture = capture;
-        let start = crate::sample::take(&mut switches.borrow_mut());
+        let start = probe_start(options.probe.is_some(), &switches);
         if let Some(probe) = &options.probe {
             arm_probe(&hidden, probe.seconds)?;
         }
         let _ = hidden.run_message_loop();
-        if let Some(probe) = &options.probe {
+        if let (Some(probe), Some(start)) = (&options.probe, start) {
             let end = closing
                 .borrow_mut()
                 .take()
@@ -367,14 +412,22 @@ mod run {
         }
     }
 
-    /// The hidden window and the dispatch of its events: tray, shutdown and
-    /// the probe's closing sample.
+    /// The probe's opening sample. It reads every process of the machine
+    /// into a buffer that is kept, so only a probe run takes it (#676).
+    fn probe_start(probe: bool, switches: &RefCell<ContextSwitches>) -> Option<Sample> {
+        probe.then(|| crate::sample::take(&mut switches.borrow_mut()))
+    }
+
+    /// The hidden window and the dispatch of its events: tray, shutdown, the
+    /// end of a timed pause and the probe's closing sample.
     fn create_window(
         class: &str,
         shutdown: Rc<RefCell<Shutdown>>,
-        tray: SharedTray,
+        (tray, pause): (SharedTray, Arc<crate::pause_ctl::PauseCtl>),
         (switches, sample): (Rc<RefCell<ContextSwitches>>, Rc<RefCell<Option<Sample>>>),
     ) -> std::io::Result<HiddenWindow> {
+        // The end of the timed pause the timer is armed for, if any.
+        let mut armed: Option<u64> = None;
         HiddenWindow::create(class, move |event, window| match event {
             WindowEvent::TraySelect
             | WindowEvent::TrayMenu
@@ -384,12 +437,22 @@ mod run {
                 if let Some(tray) = tray.borrow_mut().as_mut() {
                     tray.handle(event, window);
                 }
+                // A pause for a while, from the menu or a pipe command (which
+                // posts a refresh), arms the timer that ends it.
+                arm_resume(&pause, window, &mut armed);
             }
             WindowEvent::Close => shutdown.borrow_mut().run(Reason::Quit),
-            // The probe's one-shot exit timer.
+            // A timed pause is over (#648), or the probe's one-shot exit.
             WindowEvent::Timer => {
-                *sample.borrow_mut() = Some(crate::sample::take(&mut switches.borrow_mut()));
-                let _ = window.post_close();
+                if armed.take().is_some() {
+                    if pause.resume_if_due() {
+                        crate::tray_win::request_refresh();
+                    }
+                    arm_resume(&pause, window, &mut armed);
+                } else {
+                    *sample.borrow_mut() = Some(crate::sample::take(&mut switches.borrow_mut()));
+                    let _ = window.post_close();
+                }
             }
             WindowEvent::EndSession { ending: true } => {
                 shutdown.borrow_mut().run(Reason::EndSession);
@@ -426,6 +489,32 @@ mod run {
         });
         steps.register(Stage::CloseDatabase, move |_| store.borrow_mut().release());
         Ok(producer)
+    }
+
+    /// Arms the one-shot timer for the end of a timed pause, unless it is
+    /// armed for it already. Nothing is armed while no timed pause runs
+    /// (F6: no idle timer).
+    fn arm_resume(
+        pause: &crate::pause_ctl::PauseCtl,
+        window: peekbuddy_win::window::WindowHandle,
+        armed: &mut Option<u64>,
+    ) {
+        let Some(until) = pause.paused_until() else {
+            return;
+        };
+        if *armed == Some(until) {
+            return;
+        }
+        let (now, _) = crate::pause_ctl::now_ticks();
+        // FILETIME ticks are 100 ns; a millisecond more, so the timer never
+        // fires before the end.
+        let millis = until.saturating_sub(now) / 10_000 + 1;
+        if window
+            .set_one_shot_timer(u32::try_from(millis).unwrap_or(u32::MAX))
+            .is_ok()
+        {
+            *armed = Some(until);
+        }
     }
 
     /// `--perf-probe`: exit right away for 0 seconds, else after the timer.
@@ -594,14 +683,19 @@ mod run {
         let pause = crate::pause_ctl::PauseCtl::new(
             loaded.settings.clone(),
             data.settings.clone(),
-            !matches!(
-                loaded.state,
-                crate::settings::State::TooNew { .. } | crate::settings::State::Invalid { .. }
-            ),
+            loaded.state.refusal(),
             Box::new(pause_rows),
             crate::pause_ctl::now_ticks,
         );
         pause.bind_signals(&bind);
+        // Saved caps reach the running store at once (#625).
+        let to_store = producer.clone();
+        pause.on_caps(Box::new(move |store| {
+            to_store.set_caps(
+                crate::store_win::caps_of_store(store),
+                crate::store_win::now_filetime(),
+            );
+        }));
         let capture = start_capture(
             data,
             loaded,
@@ -647,12 +741,14 @@ mod run {
         use crate::reconciler::{Reconciler, RootSpec, StoreRows};
 
         let (watches, volumes) = watches_and_volumes(&loaded.settings);
+        let filters = filters_from_settings(&loaded.settings).map(Arc::new);
         let sink = Box::new(
             StoreSink::new(
                 producer.clone(),
-                filters_from_settings(&loaded.settings),
+                filters.clone(),
                 Arc::clone(counters),
             )
+            .with_gaps(Arc::clone(bind))
             // Rules and their notification shortcut are set up at start for
             // the watches of the settings; an engine without watches has no
             // events to act on, and the shell work of the shortcut costs an
@@ -679,7 +775,7 @@ mod run {
                 .and_then(|snapshot| {
                     Reconciler::start_with_live(
                         snapshot,
-                        StoreRows::new(producer.clone()),
+                        StoreRows::new(producer.clone()).with_filters(filters),
                         specs,
                         crate::pause_ctl::now_ticks,
                         Host::observer(bind),
@@ -848,6 +944,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
         (crashed, options): (bool, &Options),
         milestones: &MilestoneTable,
     ) -> std::io::Result<()> {
+        // The first look; the controller looks again on every change (#621).
         let health = if loaded.state.is_problem() || crashed {
             Health::Problem
         } else {
@@ -873,16 +970,32 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
                 health,
                 rate: 0.0,
                 watches,
+                problem: loaded.state.problem(),
+                paused_until: None,
             },
-        );
+        )
+        .with_notes(loaded.state.problem(), crashed);
+        crate::tray_win::bind_refresh(hidden.handle());
         // Not fatal when it fails: the engine keeps capturing and the icon is
         // added when the taskbar appears (`TaskbarCreated`).
         if controller.show() {
             mark(milestones, Milestone::TrayShown);
-            if loaded.settings.general.first_run && !loaded.state.is_problem() {
+            controller.reassess();
+            if !loaded.settings.general.tray_hint_shown && !loaded.state.is_problem() {
                 controller.first_run_balloon();
-                let _ = crate::settings::mark_first_run_done(data, loaded);
+                let _ = pause.mark_tray_hint_shown();
             }
+        }
+        // A first start (from Explorer, a new user) opens the window with
+        // the welcome screens; the tray alone says nothing (#620).
+        // A measuring run (`--perf-probe`) opens nothing: the window would
+        // outlive the probe and hold its output open.
+        let quiet = options.headless || options.probe.is_some();
+        if crate::opens_viewer_at_start(quiet, &loaded.settings, &loaded.state) {
+            crate::instrument::spawn_viewer(
+                &std::env::current_exe()?,
+                &crate::instrument::viewer_args(options.data_dir.as_deref()),
+            );
         }
         *cell.borrow_mut() = Some(controller);
         let removal = Rc::clone(cell);

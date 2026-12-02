@@ -206,6 +206,26 @@ impl Tap {
     }
 }
 
+/// The longest path a notification body shows, in UTF-16 units.
+const BODY_PATH_UNITS: usize = 60;
+
+/// `name` as text, its middle left out when it is longer than `max` units,
+/// so the file name at the end stays.
+fn shortened(name: WideStr<'_>, max: usize) -> String {
+    let units = name.units();
+    if units.len() <= max {
+        return String::from_utf16_lossy(units);
+    }
+    let keep = max.saturating_sub(1) / 2;
+    let head = units.get(..keep).unwrap_or_default();
+    let tail = units.get(units.len() - keep..).unwrap_or_default();
+    format!(
+        "{}\u{2026}{}",
+        String::from_utf16_lossy(head),
+        String::from_utf16_lossy(tail)
+    )
+}
+
 fn full_path(root: &[u16], name: WideStr<'_>) -> Vec<u16> {
     let mut path = root.to_vec();
     if !name.is_empty() {
@@ -235,10 +255,17 @@ fn actions(
         } else {
             String::new()
         };
+        // What happened to which file, then how often (#626).
+        let what = if is_path_kind(ev.kind) {
+            ev.kind.name().replace('_', " ")
+        } else {
+            String::from("changed")
+        };
         out.push(Action::Toast {
             title: meta.name.clone(),
             body: format!(
-                "{} {}{more}",
+                "{what}: {}\n{} {}{more}",
+                shortened(name, BODY_PATH_UNITS),
                 fired.matches,
                 if fired.matches == 1 {
                     "match"

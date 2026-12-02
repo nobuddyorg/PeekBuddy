@@ -222,3 +222,67 @@ fn a_root_without_a_recorded_folder_keeps_what_it_knows() {
     db.claim_root(3, &u(r"C:\one")).unwrap();
     assert_eq!(db.count(3).unwrap(), 1);
 }
+
+/// #676: a file written before `root_path` existed (#564) has version 1
+/// and no such table; opening it adds the table, reopening a complete file
+/// leaves it alone.
+#[test]
+fn a_file_without_root_path_gets_it_and_a_complete_one_is_not_rewritten() {
+    let path = temp("old-schema");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entry (id INTEGER PRIMARY KEY, root INTEGER NOT NULL, \
+             parent INTEGER NOT NULL, name BLOB NOT NULL, file_id BLOB NOT NULL, \
+             attrs INTEGER NOT NULL, tag INTEGER NOT NULL, size INTEGER NOT NULL, \
+             write_time INTEGER NOT NULL, change_time INTEGER NOT NULL) STRICT;\n\
+             CREATE UNIQUE INDEX entry_key ON entry (root, parent, name);\n\
+             CREATE TABLE root_state (root INTEGER PRIMARY KEY, baselined INTEGER NOT NULL) STRICT;\n\
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let mut db = SnapshotDb::open(&path).unwrap();
+    db.claim_root(3, &u(r"C:\one")).unwrap();
+    drop(db);
+    let schema = |path: &Path| -> i64 {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = schema(&path);
+    drop(SnapshotDb::open(&path).unwrap());
+    assert_eq!(schema(&path), before, "a complete file was changed");
+}
+
+/// #669: a large baseline (one transaction) and one more commit leave a WAL
+/// below the limit, not one as large as the database.
+#[test]
+fn a_large_walk_leaves_no_large_wal_behind() {
+    let path = temp("wal");
+    let mut tree = MemoryTree::new();
+    for index in 0..40_000_u128 {
+        tree.set(
+            &u(&format!("dir{}\\file{index}.txt", index % 100)),
+            file(10 + index, 1),
+        );
+    }
+    for index in 0..100_u128 {
+        tree.set(&u(&format!("dir{index}")), dir(1_000_000 + index));
+    }
+    let mut db = SnapshotDb::open(&path).unwrap();
+    walk(&mut tree, &mut db);
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let wal = path.with_file_name("snapshot.db-wal");
+    assert!(
+        size(&path) > 4 * 1024 * 1024,
+        "the walk is large: {}",
+        size(&path)
+    );
+    tree.set(&u("one-more.txt"), file(5, 1));
+    walk(&mut tree, &mut db);
+    let limit = u64::try_from(WAL_LIMIT).unwrap();
+    assert!(size(&wal) <= limit, "the WAL is {} bytes", size(&wal));
+    drop(db);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

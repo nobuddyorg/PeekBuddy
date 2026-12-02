@@ -21,6 +21,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// the keyboard on the tray icon with version-4 callbacks.
 const NIN_SELECT: u32 = 0x400;
 const NIN_KEYSELECT: u32 = 0x401;
+/// A click on the icon's balloon (`NIN_BALLOONUSERCLICK`): opens the viewer
+/// like a click on the icon (#626).
+const NIN_BALLOONUSERCLICK: u32 = 0x405;
 
 /// The registered `TaskbarCreated` message; 0 until the first window exists.
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -124,6 +127,21 @@ impl WindowHandle {
         self.0 as HWND
     }
 
+    /// Posts the menu command `id` (`WM_COMMAND` with no control), without
+    /// waiting: how another thread asks the window's thread to act.
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the message cannot be posted.
+    pub fn post_command(self, id: u32) -> std::io::Result<()> {
+        // SAFETY: PostMessageW accepts any window handle and fails cleanly on
+        // a stale one; a WM_COMMAND with lparam 0 carries no pointer.
+        if unsafe { PostMessageW(self.hwnd(), WM_COMMAND, id as usize, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Asks the window to close (`WM_CLOSE`), without waiting.
     ///
     /// # Errors
@@ -133,6 +151,23 @@ impl WindowHandle {
         // SAFETY: PostMessageW accepts any window handle and fails cleanly on
         // a stale one.
         if unsafe { PostMessageW(self.hwnd(), WM_CLOSE, 0, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Arms the window's one-shot timer, as
+    /// [`HiddenWindow::set_one_shot_timer`], from an event handler of the
+    /// window (#648).
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the timer cannot be set, for example from
+    /// a thread that does not own the window.
+    pub fn set_one_shot_timer(self, milliseconds: u32) -> std::io::Result<()> {
+        // SAFETY: SetTimer checks the handle and the calling thread and fails
+        // cleanly; a null procedure posts WM_TIMER.
+        if unsafe { SetTimer(self.hwnd(), TIMER_ID, milliseconds, None) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
@@ -248,7 +283,9 @@ unsafe extern "system" fn window_proc(
     match message {
         crate::tray::CALLBACK_MESSAGE => {
             match u32::try_from(lparam & 0xFFFF).unwrap_or(0) {
-                NIN_SELECT | NIN_KEYSELECT => call(WindowEvent::TraySelect),
+                NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => {
+                    call(WindowEvent::TraySelect);
+                }
                 WM_CONTEXTMENU => call(WindowEvent::TrayMenu),
                 _ => {}
             }
@@ -370,8 +407,9 @@ impl HiddenWindow {
     }
 
     /// Arms a one-shot timer that delivers [`WindowEvent::Timer`] once after
-    /// `milliseconds`. It is the only timer the engine owns, and only the
-    /// perf probe uses it (F6).
+    /// `milliseconds`. It is the only timer the engine owns: the perf probe's
+    /// exit and the end of a timed pause (#648) use it, and it is armed only
+    /// while one of them is due (F6).
     ///
     /// # Errors
     ///

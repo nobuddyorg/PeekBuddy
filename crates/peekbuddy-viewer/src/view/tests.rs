@@ -11,6 +11,8 @@ use crate::source::PageSource;
 use crate::source::fake::FakeLog;
 use crate::timeline::{Extent, MAX_ROWS, PAGE};
 
+mod store;
+
 struct App {
     view: LogView,
     event: Option<ViewEvent>,
@@ -138,6 +140,34 @@ fn new_rows_appear_at_the_top_while_following() {
     assert!(harness.query_by_label_contains("new event").is_none());
 }
 
+/// #664: while another tab is shown the tail takes no rows; back on the Log
+/// tab, a view that followed shows the newest rows again, with no pill.
+#[test]
+fn a_hidden_log_takes_no_rows_and_catches_up_when_shown() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.state_mut().view.set_shown(false);
+    harness.step();
+    log.grow(3);
+    for _ in 0..200 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        harness.state().view.held_rows(),
+        PAGE,
+        "no rows while hidden"
+    );
+    harness.state_mut().view.set_shown(true);
+    until(&mut harness, "the newest rows", |v| {
+        v.timeline.row_at(0).is_some_and(|row| row.id == 1_003)
+    });
+    harness.step();
+    assert!(harness.state().view.follow.is_following());
+    assert!(harness.query_by_label_contains("new event").is_none());
+}
+
 #[test]
 fn scrolled_away_the_grid_counts_and_the_pill_goes_back() {
     let log = FakeLog::new(5_000);
@@ -260,7 +290,12 @@ impl PageSource for Broken {
         Err(String::from("catalog.db is damaged"))
     }
 
-    fn hidden(&self, _: &Filter, _: &CancelFlag) -> Result<Option<u64>, String> {
+    fn hidden(
+        &self,
+        _: &Filter,
+        _: &mut crate::source::HiddenCount,
+        _: crate::source::Stop,
+    ) -> Result<bool, String> {
         Err(String::from("no"))
     }
 }
@@ -277,6 +312,95 @@ fn a_log_that_cannot_be_read_says_why() {
         harness.state().view.first_page_ready(),
         "the viewer still opens"
     );
+}
+
+/// A log that cannot be read once, then can.
+struct Flaky {
+    log: Arc<FakeLog>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl PageSource for Flaky {
+    fn page(&self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, String> {
+        self.log.page(request, cancel)
+    }
+
+    fn extent(&self) -> Result<Option<Extent>, String> {
+        if self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.log.extent()
+        } else {
+            Err(String::from("the disk was busy"))
+        }
+    }
+
+    fn hidden(
+        &self,
+        filter: &Filter,
+        count: &mut crate::source::HiddenCount,
+        stop: crate::source::Stop,
+    ) -> Result<bool, String> {
+        self.log.hidden(filter, count, stop)
+    }
+}
+
+/// #646: a failed read offers Retry, which reads the same view again.
+#[test]
+fn a_failed_read_can_be_retried() {
+    let source = Arc::new(Flaky {
+        log: FakeLog::new(1_000),
+        failed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut harness = app(source, FilterSpec::default(), &["path"]);
+    until(&mut harness, "the failure", |v| {
+        matches!(v.phase(), Phase::Failed(_))
+    });
+    harness.step();
+    harness.get_by_label_contains("The log could not be read: the disk was busy");
+    harness.get_by_label("Retry").click();
+    until(&mut harness, "the rows", |v| v.held_rows() == PAGE);
+}
+
+/// #646: an export that cannot start says why instead of nothing.
+#[test]
+fn an_export_that_cannot_start_says_so() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    let dir = std::env::temp_dir().join(format!("pb-view-export-fail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The exports "folder" is a file: it cannot be made.
+    std::fs::write(dir.join("exports"), b"not a folder").unwrap();
+    harness
+        .state_mut()
+        .view
+        .set_export_dirs(dir.join("segments"), dir.join("exports"));
+    harness.step();
+    harness.get_by_label("Export").click();
+    harness.run_steps(4);
+    harness.get_by_label("CSV").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Export failed:");
+    harness.get_by_label("Dismiss").click();
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains("Export failed").is_none());
+}
+
+/// #646: "raw events" from the Changes tab shows that file only: filters
+/// set before do not make the count smaller than the link said.
+#[test]
+fn showing_a_path_drops_the_filters_set_before() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.get_by_label("Deleted").click();
+    harness.run_steps(3);
+    assert!(!harness.state().view.spec.kinds.is_empty());
+    harness.state_mut().view.show_path(r"C:\w", "f1.txt");
+    let spec = &harness.state().view.spec;
+    assert!(spec.kinds.is_empty(), "{spec:?}");
+    assert_eq!(spec.name, "f1.txt");
+    assert_eq!(spec.subtree.as_deref(), Some(r"C:\w"));
 }
 
 #[test]
@@ -325,6 +449,26 @@ fn the_default_view_filter_does_not_break_the_grid() {
     });
     harness.step();
     harness.get_by_label("about 1 950 events");
+}
+
+/// #658: the hidden count reads the whole log, so the first page is asked
+/// for before it.
+#[test]
+fn the_first_page_is_asked_for_before_the_hidden_count() {
+    let log = FakeLog::new(2_000);
+    log.set_hidden(50);
+    log.slow_hidden(Duration::from_millis(200));
+    let mut harness = app(
+        Arc::clone(&log) as Arc<dyn PageSource>,
+        FilterSpec::default(),
+        &["path"],
+    );
+    until(&mut harness, "the hidden count", |v| {
+        v.held_rows() == PAGE && v.timeline.total() == 1_950
+    });
+    let order = log.order();
+    assert_eq!(order.first(), Some(&"page"), "{order:?}");
+    assert!(order.contains(&"hidden"), "{order:?}");
 }
 
 #[test]
@@ -424,6 +568,30 @@ fn ctrl_f_finds_the_search_box_and_escape_clears_it() {
     harness.get_by_label("Search").type_text("rep");
     harness.run_steps(12);
     assert_eq!(harness.state().view.spec.name, "rep");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(12);
+    assert_eq!(harness.state().view.spec.name, "");
+}
+
+/// #638: an Esc that closes a menu keeps the search text.
+#[test]
+fn escape_that_closes_a_menu_keeps_the_search() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.get_by_label("Search").focus();
+    harness.run_steps(2);
+    harness.get_by_label("Search").type_text("f9");
+    harness.run_steps(12);
+    assert_eq!(harness.state().view.spec.name, "f9");
+    harness.get_by_label("Columns").click();
+    harness.run_steps(4);
+    assert!(egui::Popup::is_any_open(&harness.ctx), "the menu is open");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(12);
+    assert!(!egui::Popup::is_any_open(&harness.ctx), "the menu closed");
+    assert_eq!(harness.state().view.spec.name, "f9");
+    // With nothing open, Esc clears it as before.
     harness.key_press(egui::Key::Escape);
     harness.run_steps(12);
     assert_eq!(harness.state().view.spec.name, "");
@@ -668,6 +836,138 @@ fn the_export_menu_starts_an_export_that_reports_and_can_be_dismissed() {
     assert!(dir.join("exports").is_dir());
 }
 
+/// #647: the current filter is saved under a name, the filter is cleared,
+/// and picking the name brings the same filter back; a saved line that
+/// cannot be read is listed as such and kept when another is saved.
+#[test]
+fn a_saved_filter_comes_back_from_the_menu() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness
+        .state_mut()
+        .view
+        .set_saved_filters(std::collections::BTreeMap::from([(
+            String::from("broken"),
+            String::from("kind:nonsense"),
+        )]));
+    harness.get_by_label("Deleted").click();
+    harness.run_steps(3);
+    let line = harness.state().view.filter_text();
+    assert!(!line.is_empty(), "the chip set a filter");
+    harness.get_by_label("Saved filters").click();
+    harness.run_steps(3);
+    harness.get_by_label("broken (cannot be read)");
+    harness.get_by_label("Save current as...").click();
+    harness.run_steps(3);
+    // Steps, not `run`: the grid's scroll area may still be settling.
+    harness.get_by_label("Name of the saved filter").focus();
+    harness.run_steps(3);
+    harness
+        .get_by_label("Name of the saved filter")
+        .type_text("deletes");
+    harness.run_steps(3);
+    harness.get_by_label("Save filter").click();
+    harness.run_steps(3);
+    let Some(ViewEvent::SavedFiltersChanged(saved)) = harness.state().event.clone() else {
+        unreachable!("no save: {:?}", harness.state().event);
+    };
+    assert_eq!(
+        saved,
+        std::collections::BTreeMap::from([
+            (String::from("broken"), String::from("kind:nonsense")),
+            (String::from("deletes"), line.clone()),
+        ])
+    );
+    harness.get_by_label("Clear filter").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.filter_text(), "");
+    harness.get_by_label("Saved filters").click();
+    harness.run_steps(3);
+    harness.get_by_label("deletes").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.filter_text(), line);
+}
+
+/// #650: the CSV options of the Export menu reach the job and are reported
+/// for `[viewer]`; "Save as" asks the app where, and the answer is exported
+/// there with the same options.
+#[test]
+fn the_export_options_reach_the_job_and_save_as_asks_where() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    let dir = std::env::temp_dir().join(format!("pb-view-export-opt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("segments")).unwrap();
+    harness
+        .state_mut()
+        .view
+        .set_export_dirs(dir.join("segments"), dir.join("exports"));
+    harness.step();
+    harness.get_by_label("Export").click();
+    harness.run_steps(4);
+    harness
+        .get_by_label("CSV: byte order mark (for Excel)")
+        .click();
+    harness.run_steps(2);
+    let both = peekbuddy_core::export::Options {
+        bom: true,
+        excel_safe: true,
+    };
+    // A click in the menu closes it, as for every menu.
+    let reopen = |harness: &mut Harness<'static, App>| {
+        if harness.query_by_label("Save CSV as...").is_none() {
+            harness.get_by_label("Export").click();
+            harness.run_steps(4);
+        }
+    };
+    reopen(&mut harness);
+    harness
+        .get_by_label("CSV: Excel-safe (prefix formula-like cells)")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().event,
+        Some(ViewEvent::ExportOptionsChanged(both))
+    );
+    reopen(&mut harness);
+    harness.get_by_label("Save CSV as...").click();
+    harness.run_steps(3);
+    let Some(ViewEvent::SaveAs {
+        format,
+        folder,
+        file_name,
+    }) = harness.state().event.clone()
+    else {
+        unreachable!("no save as: {:?}", harness.state().event);
+    };
+    assert_eq!(format, peekbuddy_core::export::Format::Csv);
+    assert_eq!(folder, dir.join("exports"));
+    assert!(
+        std::path::Path::new(&file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+        "{file_name}"
+    );
+    // The app's dialog answered with a place of the user's choice.
+    let chosen = dir.join("elsewhere").join("mine.csv");
+    harness.state_mut().view.export_to(chosen.clone(), format);
+    until(&mut harness, "the export", |v| {
+        v.export
+            .as_ref()
+            .is_some_and(crate::exporter::Export::finished)
+    });
+    let export = harness.state().view.export.as_ref().unwrap();
+    assert_eq!(export.options(), both);
+    let bytes = std::fs::read(&chosen).unwrap();
+    assert!(
+        bytes.starts_with(b"\xEF\xBB\xBF"),
+        "a byte order mark first"
+    );
+}
+
 #[test]
 fn every_control_of_the_log_screen_has_a_name() {
     let log = FakeLog::new(1_000);
@@ -710,6 +1010,38 @@ fn the_compact_toggle_folds_bursts_and_the_raw_view_shows_every_row() {
     assert_eq!(
         harness.state().event,
         Some(ViewEvent::CompactToggled(false))
+    );
+}
+
+/// #655: on a group larger than the island the compact view settles: no
+/// page is asked for and no frame is requested while nothing happens.
+#[test]
+fn a_compact_view_on_a_huge_group_settles() {
+    let log = FakeLog::new(100_000);
+    log.bursts(20_000);
+    let mut harness = log_app(&log);
+    harness.state_mut().view.set_compact(true);
+    until(&mut harness, "the first page", |v| v.held_rows() > 0);
+    // Time to settle: whatever the island needs is fetched now.
+    for _ in 0..100 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The tail's polls are calls too, so the island's revision says it: no
+    // page came in and nothing was trimmed.
+    let revision = harness.state().view.timeline.revision();
+    for _ in 0..60 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        harness.state().view.timeline.revision(),
+        revision,
+        "pages taken in while nothing happens"
+    );
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "a frame is requested while nothing happens"
     );
 }
 
@@ -1151,6 +1483,10 @@ fn tab_reaches_the_search_box_every_chip_and_the_view_switches_in_order() {
     assert!(details.is_some(), "Details is not reached: {order:?}");
     assert!(search < compact, "the search box comes first: {order:?}");
     assert!(compact < details, "{order:?}");
+    // #647: the saved filters are reached after the view switches.
+    let saved = position("Saved filters");
+    assert!(saved.is_some(), "Saved filters is not reached: {order:?}");
+    assert!(details < saved, "{order:?}");
 }
 
 #[test]
@@ -1192,4 +1528,309 @@ fn end_in_the_compact_grid_lands_on_a_row_that_is_shown() {
     // of the log, not thrown back to the top.
     let cursor = harness.state().view.selection.cursor();
     assert!(cursor.is_some_and(|at| at > 9_900), "{cursor:?}");
+}
+
+/// #644: a log that is held from end to end counts exactly, even in the
+/// default view, which hides cloud churn.
+#[test]
+fn a_fully_loaded_log_says_its_exact_count() {
+    let log = FakeLog::new(20);
+    let mut harness = log_app(&log);
+    until(&mut harness, "all rows", |v| v.held_rows() == 20);
+    harness.step();
+    harness.get_by_label("20 events");
+    assert!(harness.query_by_label("about 20 events").is_none());
+}
+
+/// #643: the Watch filter takes the roots the engine reports now.
+#[test]
+fn the_watch_roots_follow_the_engine() {
+    let log = FakeLog::new(20);
+    let mut harness = log_app(&log);
+    harness.step();
+    harness
+        .state_mut()
+        .view
+        .set_roots(vec![String::from(r"C:\w"), String::from(r"D:\new")]);
+    assert_eq!(harness.state().view.roots, [r"C:\w", r"D:\new"]);
+}
+
+fn copies(harness: &Harness<'static, App>) -> Vec<String> {
+    harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #636: Ctrl+C without a selection leaves the clipboard alone.
+#[test]
+fn copy_without_a_selection_copies_nothing() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    assert_eq!(harness.state().view.selection.range(), None);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    assert_eq!(copies(&harness), Vec::<String>::new());
+}
+
+/// #636: a selection larger than the held rows copies those, and the status
+/// line and the menu say how many of the selection that is.
+#[test]
+fn a_selection_larger_than_the_held_rows_says_what_was_copied() {
+    let log = FakeLog::new(100_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.step();
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::End);
+    harness.step();
+    assert_eq!(harness.state().view.selection.range(), Some(0..=99_999));
+    let held = harness.state().view.held_rows();
+    assert!(held < 100_000);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied = copies(&harness);
+    assert_eq!(copied.len(), 1);
+    // The header and one line per row copied.
+    let lines = copied[0].lines().count() - 1;
+    harness.step();
+    let status = harness.state_mut().view.status_text().to_owned();
+    assert!(
+        status.contains(&format!("copied {} of them", group_digits(lines as u64))),
+        "{status}"
+    );
+    assert!(status.contains("Export"), "{status}");
+
+    // The menu of a selected row on screen (End showed the oldest) names the
+    // same numbers.
+    settle(&mut harness);
+    open_menu(&mut harness, "f1.txt", "Copy path");
+    harness.get_by_label_contains("loaded of 100 000 rows");
+}
+
+/// #631: the "new events" pill sits inside the grid, over no control of
+/// the filter bar, at the top below the header for newest-first and at the
+/// bottom for oldest-first.
+#[test]
+fn the_new_events_pill_stays_inside_the_grid() {
+    use crate::order::Order;
+
+    for (width, order) in [
+        (1100.0, Order::Descending),
+        (640.0, Order::Descending),
+        (1100.0, Order::Ascending),
+    ] {
+        let log = FakeLog::new(5_000);
+        let view = LogView::new(
+            Arc::clone(&log) as Arc<dyn PageSource>,
+            Arc::new(|_| 0),
+            Arc::new(|| {}),
+            FilterSpec::default(),
+            vec![String::from(r"C:\w")],
+            &names(&["time", "kind", "path"]),
+        )
+        .unwrap();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(width, 520.0))
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    app.view.logic();
+                    for event in app.view.show(ui) {
+                        app.event = Some(event);
+                    }
+                },
+                App { view, event: None },
+            );
+        harness.state_mut().view.set_order(order);
+        until(&mut harness, "the first page", LogView::first_page_ready);
+        settle(&mut harness);
+        // The user scrolls away from the newest rows.
+        harness.state_mut().view.scroll_to = Some((2_500, egui::Align::TOP));
+        until(&mut harness, "the pause", |v| !v.follow.is_following());
+        settle(&mut harness);
+        let pill = harness.get_by_label_contains("Jump to the newest").rect();
+        let grid = harness.state().view.grid_rect.unwrap();
+        assert!(
+            grid.contains_rect(pill),
+            "{width} {order:?}: {pill:?} in {grid:?}"
+        );
+        // No other control of the screen is under it.
+        for node in harness.query_all_by_role(egui::accesskit::Role::Button) {
+            let rect = node.rect();
+            assert!(
+                rect == pill || !rect.intersects(pill) || grid.contains_rect(rect),
+                "{width} {order:?}: the pill covers a control at {rect:?}"
+            );
+        }
+        let middle = grid.center().y;
+        match order {
+            Order::Descending => assert!(pill.center().y < middle, "{pill:?}"),
+            Order::Ascending => assert!(pill.center().y > middle, "{pill:?}"),
+        }
+    }
+}
+
+/// #645: a new `[view] coalesce_ms` (a save in Settings) regroups the open
+/// compact view.
+#[test]
+fn a_new_grouping_window_regroups_the_compact_view() {
+    let log = FakeLog::new(2_000);
+    log.bursts(4);
+    // 100 ms between rows: inside the default window, outside 50 ms.
+    log.shape_rows(|row| row.ts = 134_374_896_000_000_000 + row.ts % 100_000_000 * 100);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.get_by_label("Compact").click();
+    settle(&mut harness);
+    assert!(harness.state().view.folds.folded() > 0);
+    harness.state_mut().view.set_coalesce_ms(50);
+    settle(&mut harness);
+    assert_eq!(harness.state().view.folds.folded(), 0);
+    harness.state_mut().view.set_coalesce_ms(150);
+    settle(&mut harness);
+    assert!(harness.state().view.folds.folded() > 0);
+}
+
+static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn test_clock() -> u64 {
+    CLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// #639: a relative span names the start it was applied with, and "Today"
+/// moves on at local midnight.
+#[test]
+fn relative_spans_say_where_they_start_and_today_rolls_over() {
+    use std::sync::atomic::Ordering;
+
+    use crate::filterspec::Span;
+
+    const MINUTE: u64 = 600_000_000;
+    const DAY: u64 = 1_440 * MINUTE;
+    // 2026-10-26 23:59:00 UTC; the harness's offset is 0.
+    let before_midnight = 134_374_896_000_000_000 + DAY / 2 - MINUTE;
+    CLOCK.store(before_midnight, Ordering::Relaxed);
+    let log = FakeLog::new(100);
+    let mut harness = log_app(&log);
+    harness.state_mut().view.set_clock(test_clock);
+    until(&mut harness, "the first page", LogView::first_page_ready);
+
+    harness.state_mut().view.spec.span = Span::Last5Minutes;
+    harness.state_mut().view.apply_spec();
+    settle(&mut harness);
+    let start = crate::rows::format_time(before_midnight - 5 * MINUTE, 0);
+    harness.get_by_label(&format!("since {start}"));
+    // Ten minutes later the label still names the start it was applied with.
+    CLOCK.store(before_midnight + 10 * MINUTE, Ordering::Relaxed);
+    settle(&mut harness);
+    harness.get_by_label(&format!("since {start}"));
+
+    CLOCK.store(before_midnight, Ordering::Relaxed);
+    harness.state_mut().view.spec.span = Span::Today;
+    harness.state_mut().view.apply_spec();
+    settle(&mut harness);
+    let today = before_midnight + MINUTE - DAY;
+    assert_eq!(harness.state().view.filter.time.from, Some(today));
+    // Two minutes later it is the next day.
+    CLOCK.store(before_midnight + 2 * MINUTE, Ordering::Relaxed);
+    settle(&mut harness);
+    assert_eq!(harness.state().view.filter.time.from, Some(today + DAY));
+}
+
+/// #632: the menu key and Shift+F10 open the cursor row's menu; Esc closes
+/// it and leaves the search alone (#638).
+#[test]
+fn the_row_menu_opens_from_the_keyboard() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Copy path").is_none());
+    harness.key_press(egui::Key::Menu);
+    harness.run_steps(3);
+    harness.get_by_label("Copy path");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Copy path").is_none());
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    harness.run_steps(3);
+    harness.get_by_label("Copy path");
+    harness.get_by_label("Show in Explorer").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Copy path").is_none());
+}
+
+/// #634: a folder, watch or pattern filter is on screen while "More" is
+/// closed, each removable on its own, with Clear filter next to them.
+#[test]
+fn set_advanced_filters_show_while_more_is_closed() {
+    let log = FakeLog::new(100);
+    let spec = FilterSpec {
+        subtree: Some(String::from(r"C:\w\logs")),
+        root: Some(String::from(r"C:\w")),
+        ..FilterSpec::default()
+    };
+    let mut harness = app(Arc::clone(&log) as Arc<dyn PageSource>, spec, &["path"]);
+    harness.run_steps(3);
+    harness.get_by_label(r"In C:\w\logs");
+    harness.get_by_label(r"Watch: C:\w");
+    harness.get_by_label("Clear filter");
+    harness.get_by_label(r"Remove In C:\w\logs").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(r"In C:\w\logs").is_none());
+    assert_eq!(harness.state().view.spec.subtree, None);
+    harness.get_by_label(r"Watch: C:\w");
+    harness.get_by_label("Clear filter").click();
+    harness.run_steps(2);
+    assert!(harness.state().view.spec.is_default());
+    assert!(harness.query_by_label("Clear filter").is_none());
+}
+
+/// #633: the grid is one Tab stop at most, and after `ArrowDown` the focused
+/// node is the cursor row, named by its time, kind and path and selected.
+#[test]
+fn the_cursor_row_is_the_grids_one_focus_node() {
+    use egui_kittest::kittest::NodeT as _;
+
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    let order = tab_order(&mut harness, 60);
+    let unnamed = order.iter().filter(|label| label.trim().is_empty()).count();
+    assert_eq!(unnamed, 0, "{order:?}");
+    // Tab comes back to the search box within one round of the bar: no
+    // cell of the grid is a stop of its own.
+    let first = order.iter().position(|label| label == "Search").unwrap();
+    let again = order
+        .iter()
+        .skip(first + 1)
+        .position(|label| label == "Search")
+        .expect("Tab never came round");
+    assert!(again < 20, "{again} stops in one round: {order:?}");
+    // Esc leaves whatever control Tab ended on; the arrows go to the grid.
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(2);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(3);
+    let focused = harness
+        .root()
+        .children_recursive()
+        .find(|node| node.accesskit_node().is_focused())
+        .expect("a focused node");
+    let node = focused.accesskit_node();
+    let label = node.label().unwrap_or_default();
+    assert!(label.ends_with(r"C:\w\f1000.txt"), "{label}");
+    assert!(label.contains(", "), "{label}");
+    assert_eq!(node.is_selected(), Some(true));
+    crate::a11y::assert_every_control_is_named(&harness);
 }

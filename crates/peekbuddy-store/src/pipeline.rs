@@ -7,9 +7,11 @@
 //! spill file; from then on everything goes there until the writer has caught
 //! up and replayed it, which keeps the id order. If even the spill cannot be
 //! written (disk full) the batch is dropped and counted in
-//! [`Stats::lost_batches`]; the engine reads the counter after every commit
-//! and records a gap and asks for a reconcile, so a loss is always detected
-//! (F2). Nothing here runs a timer: the writer waits with a
+//! [`Stats::lost_batches`]; the engine's capture sink reads the counter at
+//! the end of every completion and, once the writer commits again
+//! ([`Producer::is_failing`]), raises a `RingFull` gap on every watch, whose
+//! reconcile finds what the batches held, so a loss is always detected (F2,
+//! #622). Nothing here runs a timer: the writer waits with a
 //! timeout only while events are pending, otherwise for ever.
 
 use std::collections::VecDeque;
@@ -23,6 +25,7 @@ use peekbuddy_core::event::RootIdx;
 
 use crate::batch::Batch;
 use crate::policy::{Pending, Policy};
+use crate::retention::Caps;
 use crate::spill::Spill;
 use crate::writer::{
     Commit, Cursor, PAGE_BYTES, RootInfo, WAL_CHECKPOINT_BYTES, WriteError, Writer,
@@ -212,6 +215,9 @@ struct State {
     /// Roots to register before the next write (a watch armed while the
     /// engine runs).
     roots: Vec<RootInfo>,
+    /// Retention caps to apply at the next commit boundary, with the time
+    /// (FILETIME ticks) they are measured from (#625).
+    caps: Option<(Caps, u64)>,
     /// The newest cursor of each root: the one handed to [`Producer::set_cursor`]
     /// last, or the one the database had at start.
     saved: Vec<Cursor>,
@@ -354,6 +360,12 @@ impl Producer {
         self.shared.lost.load(Ordering::Relaxed)
     }
 
+    /// Whether the writer cannot commit right now ([`Stats::failing`]).
+    #[must_use]
+    pub fn is_failing(&self) -> bool {
+        self.shared.failing.load(Ordering::Relaxed)
+    }
+
     /// Queues a capture cursor to be written with the next commit.
     pub fn set_cursor(&self, cursor: Cursor) {
         let mut state = lock(&self.shared.state);
@@ -379,6 +391,15 @@ impl Producer {
         state.roots.retain(|queued| queued.idx != info.idx);
         state.roots.push(info);
         drop(state);
+        self.shared.writer_wake.notify_one();
+    }
+
+    /// Replaces the retention caps of the running writer (#625). The writer
+    /// applies them between two commits, deletes what they no longer allow
+    /// and writes the purge rows; `now` (FILETIME ticks) is what segment ages
+    /// are measured from. Does not wait for the disk.
+    pub fn set_caps(&self, caps: Caps, now: u64) {
+        lock(&self.shared.state).caps = Some((caps, now));
         self.shared.writer_wake.notify_one();
     }
 
@@ -775,7 +796,7 @@ fn next_work(
         if !state.cursors.is_empty() {
             return Work::CursorsOnly(std::mem::take(&mut state.cursors));
         }
-        if !state.roots.is_empty() {
+        if !state.roots.is_empty() || state.caps.is_some() {
             return Work::Roots;
         }
         if state.closed && state.overflow.is_empty() && !state.spiller_busy {
@@ -826,6 +847,7 @@ fn write_loop(
         // After the work was taken: a root registered before any of its
         // batches was pushed is in the list by now.
         register_roots(&mut writer, shared);
+        apply_caps(&mut writer, shared);
         match work {
             Work::Stop => return writer,
             Work::Roots => {}
@@ -878,6 +900,17 @@ fn write_loop(
             }
         }
     }
+}
+
+/// Applies the caps queued by [`Producer::set_caps`] and writes the purge
+/// rows they caused.
+fn apply_caps(writer: &mut Writer, shared: &Shared) {
+    let Some((caps, now)) = lock(&shared.state).caps.take() else {
+        return;
+    };
+    writer.set_caps(caps, now);
+    // A failure leaves the rows waiting for the next commit.
+    let _ = writer.flush_system_rows();
 }
 
 /// Registers the roots queued by [`Producer::register_root`].

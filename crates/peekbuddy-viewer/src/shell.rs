@@ -15,6 +15,8 @@ pub enum ShellAction {
     StartEngine,
     /// Look for the engine again (after restarting PeekBuddy).
     Reconnect,
+    /// Show the data folder, where `settings.toml` is (#619).
+    OpenDataFolder,
 }
 
 /// What the shell shows.
@@ -22,14 +24,31 @@ pub enum ShellAction {
 pub struct Shell {
     /// The state of the engine link.
     pub link: LinkState,
+    /// The first problem of a `settings.toml` that does not load, with its
+    /// position (#619); `None` when the file is fine or missing.
+    pub settings_problem: Option<String>,
+    /// A short answer for every tab, after the engine state: what a marker
+    /// made with Ctrl+M became, wherever the user is (#646).
+    pub notice: Option<(bool, String)>,
 }
 
 impl Default for Shell {
     fn default() -> Self {
         Self {
             link: LinkState::Connecting,
+            settings_problem: None,
+            notice: None,
         }
     }
+}
+
+/// The banner over a `settings.toml` that does not load (#619).
+#[must_use]
+pub fn settings_banner_text(problem: &str) -> String {
+    format!(
+        "settings.toml has a problem: {problem}. Nothing is watched and PeekBuddy does not \
+         change the file until it is fixed."
+    )
 }
 
 /// The text of the banner for a state, when it has one.
@@ -145,6 +164,14 @@ impl Shell {
             ui.horizontal(|ui| {
                 paint_mark(ui, status_mark(&self.link), 14.0);
                 ui.label(status_text(&self.link));
+                if let Some((ok, text)) = &self.notice {
+                    ui.separator();
+                    if *ok {
+                        ui.label(text);
+                    } else {
+                        ui.colored_label(ui.visuals().error_fg_color, text);
+                    }
+                }
             });
         });
         if let Some(text) = banner_text(&self.link) {
@@ -157,6 +184,16 @@ impl Shell {
                     };
                     if ui.button(label).clicked() {
                         action = Some(wanted);
+                    }
+                });
+            });
+        }
+        if let Some(problem) = &self.settings_problem {
+            egui::Panel::top("settings-banner").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, settings_banner_text(problem));
+                    if ui.button("Open folder").clicked() {
+                        action = Some(ShellAction::OpenDataFolder);
                     }
                 });
             });
@@ -184,7 +221,13 @@ mod tests {
                     *taken = Some(action);
                 }
             },
-            (Shell { link }, None),
+            (
+                Shell {
+                    link,
+                    ..Shell::default()
+                },
+                None,
+            ),
         )
     }
 
@@ -196,6 +239,16 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label_contains("not running").is_none());
         harness.get_by_label("Engine running");
+        harness.get_by_label("content");
+    }
+
+    /// #646: the answer to Ctrl+M is in the status line, on every tab.
+    #[test]
+    fn a_notice_is_in_the_status_line() {
+        let mut harness = harness(LinkState::Gone);
+        harness.state_mut().0.notice = Some((false, String::from("Mark now: no engine")));
+        harness.run();
+        harness.get_by_label("Mark now: no engine");
         harness.get_by_label("content");
     }
 
@@ -247,5 +300,36 @@ mod tests {
             states.iter().filter(|s| banner_text(s).is_some()).count(),
             2
         );
+    }
+
+    /// #619: a settings file that does not load is named, with the position
+    /// of its first problem, and the folder is one click away.
+    #[test]
+    fn a_broken_settings_file_gets_a_banner_with_its_position() {
+        let mut harness = Harness::new_ui_state(
+            |ui, (shell, taken): &mut (Shell, Option<ShellAction>)| {
+                if let Some(action) = shell.show(ui, |ui| {
+                    ui.label("content");
+                }) {
+                    *taken = Some(action);
+                }
+            },
+            (
+                Shell {
+                    link: LinkState::Gone,
+                    settings_problem: Some(String::from(
+                        "3:1: unknown key `autostrat`, did you mean `autostart`?",
+                    )),
+                    notice: None,
+                },
+                None,
+            ),
+        );
+        harness.run();
+        harness.get_by_label_contains("settings.toml has a problem: 3:1: unknown key");
+        crate::a11y::assert_every_control_is_named(&harness);
+        harness.get_by_label("Open folder").click();
+        harness.run();
+        assert_eq!(harness.state().1, Some(ShellAction::OpenDataFolder));
     }
 }
