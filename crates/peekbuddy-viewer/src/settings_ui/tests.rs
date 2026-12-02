@@ -112,6 +112,9 @@ fn typed_values_are_sent_and_empty_caps_mean_no_cap() {
     focus_and_type(&mut harness, "Keep at most (MB)", "500");
     harness.get_by_label("Save").click();
     harness.run();
+    // New caps delete history that was kept: asked first (#635).
+    harness.get_by_label("Delete and save").click();
+    harness.run();
     let [SettingsAction::Apply(edit)] = harness.state().1.as_slice() else {
         unreachable!("one apply is sent");
     };
@@ -401,4 +404,66 @@ fn the_retention_section_says_when_no_cap_is_set() {
     let mut capped = harness(&settings);
     capped.run();
     assert!(capped.query_by_label(NO_CAP).is_none());
+}
+
+/// Replaces the text of the field `label` with `text`.
+fn replace_text(harness: &mut Harness<'static, State>, label: &str, text: &str) {
+    harness.get_by_label(label).focus();
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.run();
+    harness.get_by_label(label).type_text(text);
+    harness.run();
+}
+
+/// #635: a lower cap is asked about before anything is applied; Cancel keeps
+/// the form, the yes sends it.
+#[test]
+fn a_lower_cap_asks_before_it_deletes_history() {
+    let mut settings = Settings::default();
+    settings.store.max_age_days = Some(30);
+    let mut harness = harness(&settings);
+    harness.run();
+    replace_text(&mut harness, "Keep at most (days)", "3");
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert!(harness.state().1.is_empty(), "applied before the question");
+    harness.get_by_label_contains("Days: 30 days to 3 days");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(harness.state().1, []);
+    assert!(harness.query_by_label_contains("Days: 30 days").is_none());
+    harness.get_by_label("Save").click();
+    harness.run();
+    harness.get_by_label("Delete and save").click();
+    harness.run();
+    match harness.state().1.as_slice() {
+        [SettingsAction::Apply(edit)] => assert_eq!(edit.max_age_days, Some(3)),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// #635: raising or clearing a cap keeps more, so Save applies at once.
+#[test]
+fn raising_or_clearing_a_cap_does_not_ask() {
+    use super::lowered_caps;
+
+    assert_eq!(
+        lowered_caps((Some(30), Some(2048), None), (Some(60), None, None)),
+        Vec::<String>::new()
+    );
+    let lines = lowered_caps((None, Some(2048), None), (Some(7), Some(100), Some(5)));
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("no cap to 7 days"), "{lines:?}");
+    assert!(lines[1].contains("2048 MB to 100 MB"), "{lines:?}");
+
+    let mut settings = Settings::default();
+    settings.store.max_age_days = Some(30);
+    let mut harness = harness(&settings);
+    harness.run();
+    replace_text(&mut harness, "Keep at most (days)", "60");
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert_eq!(harness.state().1.len(), 1);
+    assert!(harness.query_by_label("Delete and save").is_none());
 }

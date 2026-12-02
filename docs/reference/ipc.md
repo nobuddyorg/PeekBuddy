@@ -80,7 +80,10 @@ writes the file from its own state, so a later pause never writes old values
 back. Rules are saved with the rest, but a rule that names a watch id the
 engine does not have is refused. The engine compiles rules when it starts, so
 while the saved rules differ from the running ones the result says "the rules
-take effect when PeekBuddy starts again" (#616). `PauseAll`, `ResumeAll` and
+take effect when PeekBuddy starts again" (#616); the same for the filters,
+"the filters take effect when PeekBuddy starts again". Changed retention caps
+are applied by the running store, and the result says "the retention caps
+apply now" (#625). `PauseAll`, `ResumeAll` and
 `SetWatchPaused` pause and resume (#63, ADR 0016) and answer `ok: true`, or
 `ok: false` with the reason (an unknown id, a settings file that cannot be
 written).

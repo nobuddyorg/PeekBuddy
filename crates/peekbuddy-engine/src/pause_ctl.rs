@@ -104,6 +104,9 @@ struct Inner {
     /// The rules the engine compiled at start: rules saved later take
     /// effect at the next start (#616).
     running_rules: Vec<peekbuddy_core::rules::Rule>,
+    /// The filters the engine compiled at start: like the rules, filters
+    /// saved later take effect at the next start (#625).
+    running_filters: peekbuddy_core::settings::Filters,
 }
 
 /// Pause control for the watches of the settings.
@@ -115,6 +118,23 @@ pub struct PauseCtl {
     signals: OnceLock<Arc<OnceLock<Signaller>>>,
     /// Arms an added watch, once the engine has said how.
     arm: OnceLock<ArmFn>,
+    /// Hands saved retention caps to the running store (#625).
+    caps: OnceLock<CapsFn>,
+}
+
+/// Hands new retention caps to the running store.
+pub type CapsFn = Box<dyn Fn(&peekbuddy_core::settings::Store) + Send + Sync>;
+
+/// What a saved settings text changed: what the running engine applied and
+/// what waits for its next start (#625).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The retention caps changed and the store applies them now.
+    pub caps_now: bool,
+    /// The saved rules differ from the ones the engine runs.
+    pub rules_at_restart: bool,
+    /// The saved filters differ from the ones the engine runs.
+    pub filters_at_restart: bool,
 }
 
 impl std::fmt::Debug for PauseCtl {
@@ -150,10 +170,12 @@ impl PauseCtl {
             pause,
             signals: OnceLock::new(),
             arm: OnceLock::new(),
+            caps: OnceLock::new(),
             inner: Mutex::new(Inner {
                 on_disk: std::fs::read(&settings_path).ok(),
                 started: settings.watches.len(),
                 running_rules: settings.rules.clone(),
+                running_filters: settings.filters.clone(),
                 armed_later: BTreeSet::new(),
                 removed: BTreeSet::new(),
                 settings,
@@ -377,7 +399,7 @@ impl PauseCtl {
     /// The reason when the file is from a newer version or cannot be written,
     /// or when a rule names a watch the engine does not have; nothing
     /// changes then.
-    pub fn apply_settings(&self, new: &Settings) -> Result<bool, String> {
+    pub fn apply_settings(&self, new: &Settings) -> Result<Applied, String> {
         let mut inner = self
             .inner
             .lock()
@@ -408,7 +430,11 @@ impl PauseCtl {
         merged.filters = new.filters.clone();
         merged.rules.clone_from(&new.rules);
         inner.write(&merged)?;
-        let restart = merged.rules != inner.running_rules;
+        let applied = Applied {
+            caps_now: merged.store != inner.settings.store,
+            rules_at_restart: merged.rules != inner.running_rules,
+            filters_at_restart: merged.filters != inner.running_filters,
+        };
         inner.settings.version = merged.version;
         inner.settings.general = merged.general;
         inner.settings.store = merged.store;
@@ -416,7 +442,18 @@ impl PauseCtl {
         inner.settings.viewer = merged.viewer;
         inner.settings.filters = merged.filters;
         inner.settings.rules = merged.rules;
-        Ok(restart)
+        if applied.caps_now
+            && let Some(sink) = self.caps.get()
+        {
+            sink(&inner.settings.store);
+        }
+        Ok(applied)
+    }
+
+    /// Where saved retention caps go: the engine hands them to the running
+    /// store, which applies them at once (#625).
+    pub fn on_caps(&self, sink: CapsFn) {
+        let _ = self.caps.set(sink);
     }
 
     /// Clears `first_run` after the first start with a tray. Through this

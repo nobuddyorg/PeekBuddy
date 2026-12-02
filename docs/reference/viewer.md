@@ -214,7 +214,9 @@ note when a picked folder is itself a junction.
 ## Settings and the first-run screens
 
 The **Settings** tab has the retention caps (days, megabytes, rows; empty means
-no cap), the coalescing window of the compact view (50 to 500 ms, 150 by
+no cap; a save that sets a cap or lowers one first asks **Delete history?**,
+naming what each such cap deletes and how much the log uses now, and Cancel
+keeps the form), the coalescing window of the compact view (50 to 500 ms, 150 by
 default: changes of one file closer together than that fold into one group; a
 save regroups the open view; it never changes what is stored), the view presets (all of
 them "hidden in view (recorded)"), the theme (applied at once after a save),
@@ -240,7 +242,7 @@ them. **Settings, Show the welcome screens again** brings them back with the
 current choices.
 
 Not in this version: the number of segments a lowered cap would delete (the
-confirmation says that older segments go, without a count), the licence texts
+question says which segments go, without a count), the licence texts
 inside the app (they ship as `THIRD_PARTY_LICENSES.html` in the release
 download), a StartupApproved hint beyond the engine's message, and the
 Windows 10 wording of the tray hint (not checked on both systems).

@@ -430,13 +430,17 @@ fn applied_rules_are_saved_and_wait_for_the_next_start() {
         rules: vec![rule.clone()],
         ..Settings::default()
     };
-    assert_eq!(ctl.apply_settings(&new), Ok(true));
+    assert!(ctl.apply_settings(&new).unwrap().rules_at_restart);
     assert_eq!(reload(&path).rules, std::slice::from_ref(&rule));
     // A pause writes the file from the control's state, which has the rule.
     ctl.set_watch("a", true).unwrap();
     assert_eq!(reload(&path).rules, [rule]);
     // Back to the rules the engine runs: nothing waits.
-    assert_eq!(ctl.apply_settings(&Settings::default()), Ok(false));
+    assert!(
+        !ctl.apply_settings(&Settings::default())
+            .unwrap()
+            .rules_at_restart
+    );
     assert_eq!(reload(&path).rules, []);
 
     let before = std::fs::read_to_string(&path).unwrap();
@@ -646,4 +650,37 @@ fn no_write_of_the_engine_produces_a_file_the_next_start_refuses() {
     let refused = broken.set_watch("a", true).unwrap_err();
     assert!(refused.contains("would refuse"), "{refused}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+}
+
+/// #625: saved caps go to the running store at once; saved filters wait
+/// for the next start, and the answer says which is which.
+#[test]
+fn saved_caps_reach_the_store_and_filters_wait_for_a_restart() {
+    use std::sync::{Arc, Mutex};
+
+    let (ctl, _rows, _path) = ctl("apply-caps", vec![watch("a", true)], true);
+    let seen: Arc<Mutex<Vec<Option<u32>>>> = Arc::default();
+    let sink = Arc::clone(&seen);
+    ctl.on_caps(Box::new(move |store| {
+        sink.lock().unwrap().push(store.max_age_days);
+    }));
+    let mut new = Settings::default();
+    new.store.max_age_days = Some(3);
+    let applied = ctl.apply_settings(&new).unwrap();
+    assert!(
+        applied.caps_now && !applied.filters_at_restart,
+        "{applied:?}"
+    );
+    assert_eq!(*seen.lock().unwrap(), [Some(3)]);
+    // The same caps again: nothing new for the store.
+    let applied = ctl.apply_settings(&new).unwrap();
+    assert!(!applied.caps_now, "{applied:?}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // A filter change is saved and waits for the next start.
+    new.filters.exclude_globs.push(String::from("*.tmp"));
+    let applied = ctl.apply_settings(&new).unwrap();
+    assert!(
+        applied.filters_at_restart && !applied.caps_now,
+        "{applied:?}"
+    );
 }

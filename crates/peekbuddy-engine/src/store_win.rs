@@ -57,18 +57,22 @@ impl std::fmt::Debug for Store {
 
 /// The retention caps of the settings.
 fn caps_of(settings: &Settings) -> Caps {
+    caps_of_store(&settings.store)
+}
+
+/// The caps of the `[store]` table, sizes in bytes.
+#[must_use]
+pub fn caps_of_store(store: &peekbuddy_core::settings::Store) -> Caps {
     Caps {
-        max_age_days: settings.store.max_age_days,
-        max_total_bytes: settings
-            .store
-            .max_total_mb
-            .map(|mb| mb.saturating_mul(1024 * 1024)),
-        max_rows: settings.store.max_rows,
+        max_age_days: store.max_age_days,
+        max_total_bytes: store.max_total_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+        max_rows: store.max_rows,
     }
 }
 
 /// Now as FILETIME ticks.
-fn now_filetime() -> u64 {
+#[must_use]
+pub fn now_filetime() -> u64 {
     crate::pause_ctl::now_ticks().0
 }
 

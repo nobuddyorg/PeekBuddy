@@ -12,6 +12,11 @@ refused with "settings.toml was changed outside PeekBuddy" until PeekBuddy
 starts again and reads the edit (#624). Whenever PeekBuddy writes the file
 itself, it writes it from its settings: comments in the file are not kept.
 
+A save in Settings applies the retention caps at once: the store deletes
+what the new caps no longer allow between two commits, and the purge rows
+follow (#625). The rules and the filters are compiled when the engine starts,
+so the answer to a save says when they wait for the next start.
+
 When the drive of the exe or of the data directory is about to go away (a
 portable copy on a USB drive and "Safely Remove Hardware", or a detached
 virtual disk), the engine runs its normal shutdown and quits, and the viewer

@@ -634,6 +634,14 @@ mod run {
             crate::pause_ctl::now_ticks,
         );
         pause.bind_signals(&bind);
+        // Saved caps reach the running store at once (#625).
+        let to_store = producer.clone();
+        pause.on_caps(Box::new(move |store| {
+            to_store.set_caps(
+                crate::store_win::caps_of_store(store),
+                crate::store_win::now_filetime(),
+            );
+        }));
         let capture = start_capture(
             data,
             loaded,
