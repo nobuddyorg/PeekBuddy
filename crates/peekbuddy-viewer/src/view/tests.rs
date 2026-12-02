@@ -799,6 +799,85 @@ fn a_saved_filter_comes_back_from_the_menu() {
     assert_eq!(harness.state().view.filter_text(), line);
 }
 
+/// #650: the CSV options of the Export menu reach the job and are reported
+/// for `[viewer]`; "Save as" asks the app where, and the answer is exported
+/// there with the same options.
+#[test]
+fn the_export_options_reach_the_job_and_save_as_asks_where() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    let dir = std::env::temp_dir().join(format!("pb-view-export-opt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("segments")).unwrap();
+    harness
+        .state_mut()
+        .view
+        .set_export_dirs(dir.join("segments"), dir.join("exports"));
+    harness.step();
+    harness.get_by_label("Export").click();
+    harness.run_steps(4);
+    harness
+        .get_by_label("CSV: byte order mark (for Excel)")
+        .click();
+    harness.run_steps(2);
+    let both = peekbuddy_core::export::Options {
+        bom: true,
+        excel_safe: true,
+    };
+    // A click in the menu closes it, as for every menu.
+    let reopen = |harness: &mut Harness<'static, App>| {
+        if harness.query_by_label("Save CSV as...").is_none() {
+            harness.get_by_label("Export").click();
+            harness.run_steps(4);
+        }
+    };
+    reopen(&mut harness);
+    harness
+        .get_by_label("CSV: Excel-safe (prefix formula-like cells)")
+        .click();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.state().event,
+        Some(ViewEvent::ExportOptionsChanged(both))
+    );
+    reopen(&mut harness);
+    harness.get_by_label("Save CSV as...").click();
+    harness.run_steps(3);
+    let Some(ViewEvent::SaveAs {
+        format,
+        folder,
+        file_name,
+    }) = harness.state().event.clone()
+    else {
+        unreachable!("no save as: {:?}", harness.state().event);
+    };
+    assert_eq!(format, peekbuddy_core::export::Format::Csv);
+    assert_eq!(folder, dir.join("exports"));
+    assert!(
+        std::path::Path::new(&file_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+        "{file_name}"
+    );
+    // The app's dialog answered with a place of the user's choice.
+    let chosen = dir.join("elsewhere").join("mine.csv");
+    harness.state_mut().view.export_to(chosen.clone(), format);
+    until(&mut harness, "the export", |v| {
+        v.export
+            .as_ref()
+            .is_some_and(crate::exporter::Export::finished)
+    });
+    let export = harness.state().view.export.as_ref().unwrap();
+    assert_eq!(export.options(), both);
+    let bytes = std::fs::read(&chosen).unwrap();
+    assert!(
+        bytes.starts_with(b"\xEF\xBB\xBF"),
+        "a byte order mark first"
+    );
+}
+
 #[test]
 fn every_control_of_the_log_screen_has_a_name() {
     let log = FakeLog::new(1_000);

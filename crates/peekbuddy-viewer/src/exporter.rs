@@ -84,6 +84,7 @@ pub struct Export {
     progress: Arc<Progress>,
     cancel: CancelFlag,
     format: Format,
+    options: Options,
     done: Arc<AtomicU8>,
 }
 
@@ -107,7 +108,7 @@ impl Export {
         let progress = Arc::new(Progress::default());
         let cancel = CancelFlag::new();
         let done = Arc::new(AtomicU8::new(0));
-        let format = job.format;
+        let (format, options) = (job.format, job.options);
         let (state_t, progress_t, cancel_t, done_t) = (
             Arc::clone(&state),
             Arc::clone(&progress),
@@ -142,6 +143,7 @@ impl Export {
             progress,
             cancel,
             format,
+            options,
             done,
         })
     }
@@ -177,6 +179,12 @@ impl Export {
     #[must_use]
     pub const fn format(&self) -> Format {
         self.format
+    }
+
+    /// The options of the job (#650).
+    #[must_use]
+    pub const fn options(&self) -> Options {
+        self.options
     }
 
     /// Stops the export at its next step; the partial file is removed.

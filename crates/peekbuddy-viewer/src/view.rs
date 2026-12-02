@@ -210,6 +210,19 @@ pub enum ViewEvent {
     /// A filter was saved or removed: the saved filters by name, for
     /// `[viewer.saved_filters]` (#647).
     SavedFiltersChanged(BTreeMap<String, String>),
+    /// The CSV options of an export changed, for `[viewer] export_bom` and
+    /// `export_excel_safe` (#650).
+    ExportOptionsChanged(peekbuddy_core::export::Options),
+    /// "Save as": the app asks where, starting in `folder` with `file_name`,
+    /// and hands the answer to [`LogView::export_to`] (#650).
+    SaveAs {
+        /// The format to write.
+        format: peekbuddy_core::export::Format,
+        /// The folder the dialog opens in: the exports folder.
+        folder: std::path::PathBuf,
+        /// The name the dialog suggests.
+        file_name: String,
+    },
 }
 
 /// What a row's context menu asked for.
@@ -349,6 +362,11 @@ pub struct LogView {
     saved_filters: BTreeMap<String, String>,
     /// The name being typed for "Save current as...".
     saving: Option<String>,
+    /// The CSV options of an export (#650).
+    export_options: peekbuddy_core::export::Options,
+    /// What the user should know about the target of the export: one in a
+    /// watched folder shows up in the log.
+    export_note: Option<String>,
     /// The export that runs or has just ended.
     export: Option<crate::exporter::Export>,
     /// How a file is hashed on demand (#85); `None` where nothing can read
@@ -508,6 +526,8 @@ impl LogView {
             export_dirs: None,
             saved_filters: BTreeMap::new(),
             saving: None,
+            export_options: peekbuddy_core::export::Options::default(),
+            export_note: None,
             export: None,
             hasher: None,
             hashing: None,
@@ -766,19 +786,49 @@ impl LogView {
     }
 
     /// Starts an export of the current view in `format`.
-    fn start_export(&mut self, format: peekbuddy_core::export::Format) {
-        let Some((segments, exports)) = &self.export_dirs else {
-            return;
-        };
+    /// The name an export of `format` gets now.
+    fn export_name(&self, format: peekbuddy_core::export::Format) -> String {
         let now = filetime_now();
         let stamp = crate::rows::format_time(now, (self.offset)(now));
-        let target =
-            crate::exporter::free_target(exports, &crate::exporter::file_name(&stamp, format));
+        crate::exporter::file_name(&stamp, format)
+    }
+
+    fn start_export(&mut self, format: peekbuddy_core::export::Format) {
+        let Some((_, exports)) = &self.export_dirs else {
+            return;
+        };
+        let target = crate::exporter::free_target(exports, &self.export_name(format));
+        self.export_to(target, format);
+    }
+
+    /// The CSV options an export uses (from `[viewer]`, #650).
+    pub const fn set_export_options(&mut self, options: peekbuddy_core::export::Options) {
+        self.export_options = options;
+    }
+
+    /// Exports the rows of the filter to `target`: the file "Save as" chose,
+    /// or a free name in the exports folder (#650).
+    pub fn export_to(
+        &mut self,
+        target: std::path::PathBuf,
+        format: peekbuddy_core::export::Format,
+    ) {
+        let Some((segments, _)) = &self.export_dirs else {
+            return;
+        };
         let job = peekbuddy_store::export::Job {
             filter: self.filter.clone(),
             format,
-            options: crate::exporter::default_options(),
+            options: self.export_options,
         };
+        // A file in a watched folder is a change like any other.
+        let text = target.to_string_lossy().to_lowercase();
+        let watched = self.roots.iter().any(|root| {
+            let root = root.trim_start_matches(r"\\?\").to_lowercase();
+            !root.is_empty() && text.trim_start_matches(r"\\?\").starts_with(&root)
+        });
+        self.export_note = watched
+            .then(|| String::from("The file is in a watched folder: it shows up in the log."));
         // A folder that cannot be made is shown as a failed export.
         self.export = crate::exporter::Export::start(
             segments,
@@ -798,6 +848,8 @@ impl LogView {
         let Some(export) = &self.export else {
             if self.export_dirs.is_some() {
                 let mut chosen = None;
+                let mut save_as = None;
+                let before = self.export_options;
                 ui.menu_button("Export", |ui| {
                     if ui.button("CSV").clicked() {
                         chosen = Some(Format::Csv);
@@ -807,14 +859,45 @@ impl LogView {
                         chosen = Some(Format::JsonLines);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Save CSV as...").clicked() {
+                        save_as = Some(Format::Csv);
+                        ui.close();
+                    }
+                    if ui.button("Save JSON Lines as...").clicked() {
+                        save_as = Some(Format::JsonLines);
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.export_options.bom,
+                        "CSV: byte order mark (for Excel)",
+                    );
+                    ui.checkbox(
+                        &mut self.export_options.excel_safe,
+                        "CSV: Excel-safe (prefix formula-like cells)",
+                    );
                 });
+                if self.export_options != before {
+                    events.push(ViewEvent::ExportOptionsChanged(self.export_options));
+                }
                 if let Some(format) = chosen {
                     self.start_export(format);
+                }
+                if let (Some(format), Some((_, exports))) = (save_as, &self.export_dirs) {
+                    events.push(ViewEvent::SaveAs {
+                        format,
+                        folder: exports.clone(),
+                        file_name: self.export_name(format),
+                    });
                 }
             }
             return;
         };
         let mut dismiss = false;
+        if let Some(note) = &self.export_note {
+            ui.label(note);
+        }
         match export.state() {
             State::Running => {
                 ui.label(format!(

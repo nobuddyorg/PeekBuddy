@@ -210,6 +210,10 @@ fn saved_of<'a, K: ToString + 'a, V: 'a>(
         .collect()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one strategy that sets every key of the file"
+)]
 fn arb_settings() -> impl Strategy<Value = Settings> {
     let presets = [
         "browser-caches",
@@ -282,6 +286,8 @@ fn arb_settings() -> impl Strategy<Value = Settings> {
                 compact: viewer.4,
                 oldest_first: viewer.6,
                 saved_filters: saved_of(&viewer.5),
+                export_bom: viewer.6,
+                export_excel_safe: viewer.4,
                 column_widths: viewer
                     .5
                     .into_iter()

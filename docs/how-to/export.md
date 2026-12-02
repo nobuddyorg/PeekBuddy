@@ -17,6 +17,16 @@ the new one gets `(2)`, `(3)`, ... That folder is part of the data directory,
 which PeekBuddy never watches, so writing the file does not make events of its
 own.
 
+**Save CSV as...** and **Save JSON Lines as...** ask where to put the file
+instead, in the usual Windows "Save as" dialog, which opens in the `exports`
+folder and asks before it replaces a file. A file saved in a watched folder is
+a change like any other: the bar says that the export shows up in the log.
+
+The menu also has the two CSV options below, **CSV: byte order mark (for
+Excel)** and **CSV: Excel-safe (prefix formula-like cells)**. Both are off by
+default, apply to every CSV export from the viewer, and are remembered in
+`settings.toml` (`[viewer] export_bom` and `export_excel_safe`).
+
 While it runs, the bar shows "Exporting N of about M rows" (a count of at most
 ten updates a second) and **Cancel export**. Cancelling, closing the viewer or
 a failed write deletes the partial file. When it is done the bar offers **Show
