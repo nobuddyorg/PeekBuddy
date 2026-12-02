@@ -466,7 +466,7 @@ const TREE_FOLDERS: usize = 10;
 /// Files in each of those folders.
 const TREE_FILES: usize = 10;
 
-/// The workload column of the startup and idle rows: what [`launch::seed`]
+/// The workload column of the startup and idle rows: what `launch::seed`
 /// writes. A test holds `perf/budgets.toml` to it, and the notes name it.
 fn workload() -> String {
     format!(
