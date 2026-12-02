@@ -961,6 +961,22 @@ fn resumed(reader: &Reader, filter: &Filter) -> (Vec<String>, usize) {
     }
 }
 
+/// The first page of `request` that is more than a step of building the
+/// node set of a subtree or name filter (#657): a call that only builds
+/// scans nothing, finds nothing and resumes where it began.
+fn past_the_build(reader: &Reader, request: &PageRequest) -> Page {
+    let cancel = CancelFlag::new();
+    let mut calls = 0;
+    loop {
+        let page = reader.page(request, &cancel).unwrap();
+        if page.scanned > 0 || !page.rows.is_empty() || page.resume.is_none() {
+            return page;
+        }
+        calls += 1;
+        assert!(calls < 10_000, "the node set is never built");
+    }
+}
+
 #[test]
 fn a_rare_pattern_stops_at_the_time_budget_and_resumes() {
     let dir = Dir::new("scanstep");
@@ -1026,13 +1042,12 @@ fn a_broad_filter_on_old_rows_is_scanned_in_windows_and_resumes() {
         kinds: Some(KindSet::of(&[Kind::Deleted])),
         ..Filter::default()
     };
-    // No time at all: one window per call.
+    // No time at all: one step of the node set's build per call, then one
+    // window per call.
     let tight = Reader::new(dir.path()).with_scan_budget(Duration::ZERO);
     let ordinary = Reader::new(dir.path());
     for (label, filter) in [("name", &by_name), ("subtree", &by_subtree)] {
-        let first = tight
-            .page(&PageRequest::newest(1, filter.clone()), &CancelFlag::new())
-            .unwrap();
+        let first = past_the_build(&tight, &PageRequest::newest(1, filter.clone()));
         assert!(
             first.resume.is_some(),
             "{label}: one window is not the end: scanned {}, more {}, rows {}",
@@ -1105,13 +1120,112 @@ fn a_window_that_finds_a_whole_page_does_not_scan_the_rest() {
         name: Some(String::from("f2")),
         ..Filter::default()
     };
+    // Time enough to build the node set in one call, which a debug build
+    // of SQLite may not manage within the real budget.
     let page = Reader::new(dir.path())
+        .with_scan_budget(Duration::from_secs(60))
         .page(&PageRequest::newest(1, filter), &CancelFlag::new())
         .unwrap();
     assert_eq!(page.rows.len(), PAGE_SIZE);
     assert!(page.more);
     // Nowhere near the whole store was looked at to fill a page.
     assert!(page.scanned < 30_000, "{}", page.scanned);
+}
+
+/// #657: the node set of a filter is kept between calls, and nodes the writer
+/// adds to the open segment afterwards are matched by the next call.
+#[test]
+fn nodes_written_after_the_node_set_was_built_are_matched() {
+    let dir = Dir::new("late-nodes");
+    let mut writer = open_writer(dir.path());
+    let write = |writer: &mut Writer, first: u64, names: &[&str]| {
+        let mut batch = Batch::with_capacity(names.len() + 1, 1 << 16);
+        for (index, name) in (first..).zip(names) {
+            batch
+                .push(event(index, Kind::Created), &units(name))
+                .unwrap();
+        }
+        writer.write(&[batch], &[]).unwrap();
+        writer.wait_background();
+    };
+    write(
+        &mut writer,
+        1,
+        &[r"keep\needle-a.txt", r"other\x.txt", "rs.md"],
+    );
+    let reader = Reader::new(dir.path()).with_scan_budget(Duration::from_secs(60));
+    let names = |filter: Filter| -> Vec<String> {
+        let mut names: Vec<String> = all_pages(&reader, &filter, 50, Direction::Older)
+            .into_iter()
+            .flat_map(|page| page.rows)
+            .filter(|row| row.source == Source::Rdcw)
+            .map(|row| text(&row.path))
+            .collect();
+        names.sort();
+        names
+    };
+    let by_name = || Filter {
+        name: Some(String::from("needle")),
+        ..Filter::default()
+    };
+    let by_short = || Filter {
+        name: Some(String::from("rs")),
+        ..Filter::default()
+    };
+    let by_subtree = || Filter {
+        subtree: Some(units(r"C:\Watched\keep")),
+        ..Filter::default()
+    };
+    let path = |rel: &str| format!(r"C:\Watched\{rel}");
+    assert_eq!(names(by_name()), [path(r"keep\needle-a.txt")]);
+    assert_eq!(names(by_short()), [path("rs.md")]);
+    assert_eq!(names(by_subtree()), [path(r"keep\needle-a.txt")]);
+    // New nodes in the same segment: a new file in a kept directory, a new
+    // directory below it, and a new name elsewhere.
+    write(
+        &mut writer,
+        4,
+        &[
+            r"keep\deeper\needle-b.txt",
+            r"keep\plain.txt",
+            r"other\NEEDLE-c.txt",
+            r"other\cars.txt",
+        ],
+    );
+    assert_eq!(
+        segment_files(dir.path()).len(),
+        1,
+        "one segment, still open"
+    );
+    assert_eq!(
+        names(by_name()),
+        [
+            path(r"keep\deeper\needle-b.txt"),
+            path(r"keep\needle-a.txt"),
+            path(r"other\NEEDLE-c.txt"),
+        ]
+    );
+    assert_eq!(names(by_short()), [path(r"other\cars.txt"), path("rs.md")]);
+    assert_eq!(
+        names(by_subtree()),
+        [
+            path(r"keep\deeper\needle-b.txt"),
+            path(r"keep\needle-a.txt"),
+            path(r"keep\plain.txt"),
+        ]
+    );
+    // Both tests at once.
+    let both = Filter {
+        name: Some(String::from("needle")),
+        ..by_subtree()
+    };
+    assert_eq!(
+        names(both),
+        [
+            path(r"keep\deeper\needle-b.txt"),
+            path(r"keep\needle-a.txt")
+        ]
+    );
 }
 
 /// The filter shapes whose query plans are snapshotted.
@@ -1279,7 +1393,9 @@ fn paging_from_any_cursor_equals_a_naive_model() {
             |(plan, days, (kind_picks, needle, subtree), at, older, limit)| {
                 let dir = Dir::new(&format!("prop{}", next_tag()));
                 let model = build_items(&dir, days, &plan);
-                let reader = Reader::new(dir.path());
+                // The model has no resumes: a call has all the time it needs
+                // (a debug build of SQLite is slow).
+                let reader = Reader::new(dir.path()).with_scan_budget(Duration::from_secs(60));
 
                 // The ids of the model rows, in order.
                 let mut stored = real(&reader);
@@ -1494,18 +1610,16 @@ fn a_broad_name_with_a_rare_kind_is_walked_with_a_resume() {
         kinds: Some(KindSet::of(&[Kind::Deleted])),
         ..Filter::default()
     };
-    let page = reader
-        .page(
-            &PageRequest {
-                generation: 1,
-                filter,
-                cursor: None,
-                direction: Direction::Older,
-                limit: 200,
-            },
-            &CancelFlag::new(),
-        )
-        .unwrap();
+    let page = past_the_build(
+        &reader,
+        &PageRequest {
+            generation: 1,
+            filter,
+            cursor: None,
+            direction: Direction::Older,
+            limit: 200,
+        },
+    );
     assert_eq!(page.rows.len(), 0);
     assert!(page.resume.is_some(), "one window, then a resume");
     assert!(page.scanned > 0, "the walk says how far it got");

@@ -140,6 +140,34 @@ fn new_rows_appear_at_the_top_while_following() {
     assert!(harness.query_by_label_contains("new event").is_none());
 }
 
+/// #664: while another tab is shown the tail takes no rows; back on the Log
+/// tab, a view that followed shows the newest rows again, with no pill.
+#[test]
+fn a_hidden_log_takes_no_rows_and_catches_up_when_shown() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.state_mut().view.set_shown(false);
+    harness.step();
+    log.grow(3);
+    for _ in 0..200 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        harness.state().view.held_rows(),
+        PAGE,
+        "no rows while hidden"
+    );
+    harness.state_mut().view.set_shown(true);
+    until(&mut harness, "the newest rows", |v| {
+        v.timeline.row_at(0).is_some_and(|row| row.id == 1_003)
+    });
+    harness.step();
+    assert!(harness.state().view.follow.is_following());
+    assert!(harness.query_by_label_contains("new event").is_none());
+}
+
 #[test]
 fn scrolled_away_the_grid_counts_and_the_pill_goes_back() {
     let log = FakeLog::new(5_000);

@@ -74,7 +74,11 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   backing off to 1 s when nothing happens, one small keyset query each. It
   wakes the UI only when rows arrive, so an idle viewer paints no frame. A
   batch that skips ids (a dropped frame, once the engine pushes) is refused and
-  asked for again from the newest id seen.
+  asked for again from the newest id seen. Rows are formatted only for a Log
+  tab that follows the newest rows (#664). Scrolled away, the worker reads
+  only the ids and tells their count at most once a second. While another
+  tab is shown it keeps the count and wakes nothing, and back on the Log tab a
+  view that followed jumps to the newest rows.
 - **Follow mode.** At the newest row new rows appear at the top. Scrolling away
   stops following; new rows are then only counted ("5 new events"), so the view
   never moves under the pointer. The pill sits inside the grid at the end new

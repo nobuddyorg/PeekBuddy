@@ -994,6 +994,146 @@ how = "criterion bench query/filtered_first_default_1m in the nightly query benc
 arch = ["x86_64"]
 
 [[budget]]
+id = "bench.query.subtree_root_first_1m"
+metric = "calls until the first rows of a subtree at the watch root, with a new reader"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, subtree `C:\\Watched` (every node)"
+how = "criterion bench query/subtree_root_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.subtree_root_scroll_1m"
+metric = "one page call from the middle of the log for a subtree at the watch root"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, subtree `C:\\Watched`, node set built"
+how = "criterion bench query/subtree_root_scroll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.subtree_root_poll_1m"
+metric = "an empty poll for newer rows at the head with a subtree at the watch root"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, subtree `C:\\Watched`, node set built"
+how = "criterion bench query/subtree_root_poll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_dat_first_1m"
+metric = "calls until the first rows of a name every file has, with a new reader"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `dat`"
+how = "criterion bench query/name_dat_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_dat_scroll_1m"
+metric = "one page call from the middle of the log for a name every file has"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `dat`, node set built"
+how = "criterion bench query/name_dat_scroll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_dat_poll_1m"
+metric = "an empty poll for newer rows at the head with a name every file has"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `dat`, node set built"
+how = "criterion bench query/name_dat_poll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_e1_first_1m"
+metric = "calls until the first rows of a two-letter name, with a new reader"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `e1` (one file in nine)"
+how = "criterion bench query/name_e1_first_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_e1_scroll_1m"
+metric = "one page call from the middle of the log for a two-letter name"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `e1`, node set built"
+how = "criterion bench query/name_e1_scroll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.name_e1_poll_1m"
+metric = "an empty poll for newer rows at the head with a two-letter name"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657"
+workload = "1M-row store, name `e1`, node set built"
+how = "criterion bench query/name_e1_poll_1m in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
+id = "bench.query.export_name_1m_rows"
+metric = "a CSV export of a 1M-row log with a name filter every row passes"
+unit = "ns"
+bound = "max"
+class = "timing"
+gate = "nightly-trend"
+scenario = "query-bench"
+status = "provisional"
+source = "#657; the same export without a filter is `bench.query.export_1m_rows`"
+workload = "1M-row store, name `file`, CSV to a file"
+how = "criterion bench query/export_name_1m_rows in the nightly query bench job (series `query benches` on gh-pages, alert at +25 %)"
+arch = ["x86_64"]
+
+[[budget]]
 id = "bench.viewer.scroll_frame_p95"
 metric = "95th percentile of the frame time of the log grid under a scripted scroll"
 unit = "ns"

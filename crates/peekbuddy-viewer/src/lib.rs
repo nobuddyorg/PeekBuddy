@@ -35,6 +35,7 @@ pub mod link;
 pub mod onboarding;
 pub mod order;
 pub mod rows;
+pub mod saves;
 pub mod selection;
 pub mod settings_ui;
 pub mod shell;
