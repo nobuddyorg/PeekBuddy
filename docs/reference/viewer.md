@@ -114,7 +114,7 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
 
 ## Row actions and the details pane
 
-Right-click a row (or select it and press the menu key) for its actions:
+Right-click a row (or select it and press the menu key or Shift+F10) for its actions:
 
 - **Copy path**, **Copy row** (or **Copy N rows**): the rows as tab-separated
   text with a header; `Ctrl+C` does the same, and does nothing without a

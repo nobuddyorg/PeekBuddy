@@ -26,6 +26,10 @@ Button "Compact" 970.3,78.3 67.9x20.0
 Button "Details" 16.0,101.3 55.8x20.0
 Button "Columns" 16.0,124.3 66.4x20.0
 Splitter "Resize panel" 798.0,147.3 6.0x331.7
+Button "Time" 16.0,153.0 28.6x14.7
+Splitter "Resize the Time column" 238.0,144.3 6.0x337.7
+Splitter "Resize the Kind column" 450.5,144.3 6.0x337.7
+Splitter "Resize the Path column" 798.0,144.3 6.0x337.7
 
 [painted, back to front]
 rect 8.0,8.0 1084.0x504.0 fill #1b1b1b
@@ -46,7 +50,7 @@ text 287.8,49.0 47.4x14.7 #d7d7d7 "Settings"
 linesegment 15.5,71.8 1069.0x1.0
 text 16.0,78.3 38.7x20.0 #8c8c8c "Search"
 rect 62.7,78.3 200.0x20.0 fill #0a0a0a
-text 70.7,80.3 93.6x14.7 #8c8c8c99 "name contains..."
+text 70.7,80.3 93.6x14.7 #969696 "name contains..."
 text 70.7,80.3 0.0x14.7 #d7d7d7 ""
 rect 270.7,78.3 62.3x20.0
 text 278.7,81.0 46.3x14.7 #d7d7d7 "Created"

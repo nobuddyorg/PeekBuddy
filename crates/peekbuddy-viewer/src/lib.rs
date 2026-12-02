@@ -206,12 +206,20 @@ pub(crate) mod a11y {
     }
 
     /// Fails when a control on screen has no name, and when there is no
-    /// control at all (a harness that drew nothing would pass otherwise).
+    /// control at all (a harness that drew nothing would pass otherwise). A
+    /// node that takes the keyboard focus counts as a control whatever its
+    /// role (#633).
     pub(crate) fn assert_every_control_is_named<S>(harness: &Harness<'_, S>) {
         let unnamed: Vec<String> = harness
             .root()
             .children_recursive()
-            .filter(|node| CONTROLS.contains(&node.accesskit_node().role()))
+            .filter(|node| {
+                CONTROLS.contains(&node.accesskit_node().role())
+                    || node
+                        .accesskit_node()
+                        .data()
+                        .supports_action(egui::accesskit::Action::Focus)
+            })
             .filter(|node| {
                 node.accesskit_node()
                     .label()
