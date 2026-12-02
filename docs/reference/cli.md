@@ -35,7 +35,7 @@ redirected output) and exits with code 2.
 | Code | Meaning |
 | --- | --- |
 | 0 | The role ran and ended normally. |
-| 1 | The role failed (the reason is in `logs\engine.log` for the engine, which also shows it in a message box unless it runs `--headless`; in `logs\viewer.log` for the viewer; or, for a pipe that is taken, in `logs\ipc-error.log`). |
+| 1 | The role failed (the reason is in `logs\engine.log` for the engine, which also shows it in a message box unless it runs `--headless`; in `logs\viewer.log` for the viewer; or, for a pipe that is taken, in `logs\ipc-error.log`); for an error that has a Windows error code, that code, clamped to a byte (`--ipc-ping` says 5 for access denied). |
 | 2 | The command line was refused; the reason is printed. |
 | 3 | A viewer probe never saw a window (no desktop). |
 | 4 | `--ipc-ping` found no running engine. |

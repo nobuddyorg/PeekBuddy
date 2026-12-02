@@ -318,6 +318,14 @@ fn a_first_start_writes_the_default_settings_and_a_corrupt_file_survives() {
     let window = wait_for_window(&data, &mut second.0);
     assert_eq!(std::fs::read(data.join("settings.toml")).unwrap(), bad);
     quit(window, &mut second.0);
+    // #618: the reason, with its position, is in the engine log.
+    let log = std::fs::read_to_string(data.join("logs").join("engine.log")).unwrap();
+    assert!(log.contains("settings: settings.toml is invalid"), "{log}");
+    assert!(
+        log.lines()
+            .any(|line| line.contains("settings: ") && line.contains("2:")),
+        "{log}"
+    );
 
     // --diagnostics says what is wrong without touching the file.
     let output = Command::new(EXE)
@@ -416,6 +424,33 @@ fn an_engine_with_a_tray_starts_no_viewer_process() {
     let children = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     assert!(children.is_empty(), "the engine started {children}");
     quit(window, &mut engine.0);
+}
+
+/// #623: an engine that cannot open its store exits with an error and says
+/// why in `engine.log`; a headless one shows no message box, so this run
+/// ends on its own.
+#[test]
+fn an_engine_that_cannot_start_says_why_in_its_log() {
+    let dir = TestDir::new("engine-no-start").unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("segments").join("catalog.db")).unwrap();
+    std::fs::write(
+        data.join("settings.toml"),
+        "version = 1\n[general]\nfirst_run = false\n",
+    )
+    .unwrap();
+    let mut child = spawn(&data, &[]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the engine did not exit");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "{status:?}");
+    let log = std::fs::read_to_string(data.join("logs").join("engine.log")).unwrap();
+    assert!(log.contains("engine: could not start:"), "{log}");
 }
 
 /// #628: `--diagnostics` asks the running engine for its watches; the paths
