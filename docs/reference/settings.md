@@ -49,7 +49,7 @@ closes its window, so PeekBuddy does not hold the drive (#85, ADR 0008).
 | `[store] max_age_days` | integer 1-36500 | 30 in a new file | no cap when absent; a segment whose newest event is older goes. A file from an older build without caps keeps none (retention deletes history); the Settings tab says so while every cap is empty |
 | `[store] max_total_mb` | integer >= 1 | 2048 in a new file | no cap when absent; the oldest segments go while the total is over |
 | `[store] max_rows` | integer >= 1 | none | no cap when absent; counted over all segments |
-| `[view] coalesce_ms` | integer 50-500 | 150 | |
+| `[view] coalesce_ms` | integer 50-500 | 150 | the compact view folds changes of one file closer together than this into one group; a save in Settings regroups an open view |
 | `[view] columns` | list of `time`, `kind`, `path`, `size`, `old_path`, `source`, `raw` (`process` and `volume` are reserved) | `time`, `kind`, `path` | no repeats, at least one |
 | `[viewer] x`, `y` | integer | none | window position in virtual-screen pixels; written by the viewer on close |
 | `[viewer] width`, `height` | integer 200-32768 | none | window size in pixels (not maximized) |

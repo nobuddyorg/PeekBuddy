@@ -395,7 +395,7 @@ impl SettingsScreen {
             "Group rapid events of one file within (ms)",
             "view.coalesce_ms",
             Field::Coalesce,
-            "150",
+            &peekbuddy_core::settings::DEFAULT_COALESCE_MS.to_string(),
         );
         ui.label(format!(
             "From {} to {} ms. This only changes how the compact view groups rows; the \

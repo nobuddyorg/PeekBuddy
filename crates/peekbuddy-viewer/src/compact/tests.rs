@@ -221,7 +221,13 @@ fn oldest_first_the_head_sits_below_the_rows_folded_into_it() {
     let rows = rows();
     // Shown oldest first, ids 1..=5 sit at 100..=104; 2 and 3 are folded, and
     // 4 (the newest of the group) is the head below them.
-    let folds = Folds::build_ordered(rows.iter(), 100, &BTreeSet::new(), Order::Ascending);
+    let folds = Folds::build_ordered(
+        rows.iter(),
+        100,
+        &BTreeSet::new(),
+        Order::Ascending,
+        peekbuddy_core::settings::DEFAULT_COALESCE_MS,
+    );
     assert_eq!(folds.folded(), 2);
     assert_eq!(
         folds.of(4),
@@ -243,6 +249,36 @@ fn oldest_first_the_head_sits_below_the_rows_folded_into_it() {
     assert_eq!(folds.shown_before(10_000), 9_998);
     // Opened, nothing is folded.
     let open = BTreeSet::from([4]);
-    let opened = Folds::build_ordered(rows.iter(), 100, &open, Order::Ascending);
+    let opened = Folds::build_ordered(
+        rows.iter(),
+        100,
+        &open,
+        Order::Ascending,
+        peekbuddy_core::settings::DEFAULT_COALESCE_MS,
+    );
     assert_eq!(opened.folded(), 0);
+}
+
+/// #645: the window of the setting decides: two changes of one file 300 ms
+/// apart fold at 500 ms and do not at 50 ms.
+#[test]
+fn the_setting_is_the_window_of_a_group() {
+    use crate::order::Order;
+
+    let rows = [
+        grid(2, 30, Kind::Modified, r"C:\w\a.txt"),
+        grid(1, 0, Kind::Modified, r"C:\w\a.txt"),
+    ];
+    let folded = |window_ms| {
+        Folds::build_ordered(
+            rows.iter(),
+            0,
+            &BTreeSet::new(),
+            Order::Descending,
+            window_ms,
+        )
+        .folded()
+    };
+    assert_eq!(folded(500), 1);
+    assert_eq!(folded(50), 0);
 }

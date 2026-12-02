@@ -431,6 +431,30 @@ fn ctrl_f_finds_the_search_box_and_escape_clears_it() {
     assert_eq!(harness.state().view.spec.name, "");
 }
 
+/// #638: an Esc that closes a menu keeps the search text.
+#[test]
+fn escape_that_closes_a_menu_keeps_the_search() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.get_by_label("Search").focus();
+    harness.run_steps(2);
+    harness.get_by_label("Search").type_text("f9");
+    harness.run_steps(12);
+    assert_eq!(harness.state().view.spec.name, "f9");
+    harness.get_by_label("Columns").click();
+    harness.run_steps(4);
+    assert!(egui::Popup::is_any_open(&harness.ctx), "the menu is open");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(12);
+    assert!(!egui::Popup::is_any_open(&harness.ctx), "the menu closed");
+    assert_eq!(harness.state().view.spec.name, "f9");
+    // With nothing open, Esc clears it as before.
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(12);
+    assert_eq!(harness.state().view.spec.name, "");
+}
+
 #[test]
 fn a_view_without_matches_names_the_filter_that_narrows_it() {
     let log = FakeLog::new(0);
@@ -1194,4 +1218,194 @@ fn end_in_the_compact_grid_lands_on_a_row_that_is_shown() {
     // of the log, not thrown back to the top.
     let cursor = harness.state().view.selection.cursor();
     assert!(cursor.is_some_and(|at| at > 9_900), "{cursor:?}");
+}
+
+fn copies(harness: &Harness<'static, App>) -> Vec<String> {
+    harness
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #636: Ctrl+C without a selection leaves the clipboard alone.
+#[test]
+fn copy_without_a_selection_copies_nothing() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    settle(&mut harness);
+    assert_eq!(harness.state().view.selection.range(), None);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    assert_eq!(copies(&harness), Vec::<String>::new());
+}
+
+/// #636: a selection larger than the held rows copies those, and the status
+/// line and the menu say how many of the selection that is.
+#[test]
+fn a_selection_larger_than_the_held_rows_says_what_was_copied() {
+    let log = FakeLog::new(100_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.step();
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::End);
+    harness.step();
+    assert_eq!(harness.state().view.selection.range(), Some(0..=99_999));
+    let held = harness.state().view.held_rows();
+    assert!(held < 100_000);
+    harness.event(egui::Event::Copy);
+    harness.step();
+    let copied = copies(&harness);
+    assert_eq!(copied.len(), 1);
+    // The header and one line per row copied.
+    let lines = copied[0].lines().count() - 1;
+    harness.step();
+    let status = harness.state_mut().view.status_text().to_owned();
+    assert!(
+        status.contains(&format!("copied {} of them", group_digits(lines as u64))),
+        "{status}"
+    );
+    assert!(status.contains("Export"), "{status}");
+
+    // The menu of a selected row on screen (End showed the oldest) names the
+    // same numbers.
+    settle(&mut harness);
+    open_menu(&mut harness, "f1.txt", "Copy path");
+    harness.get_by_label_contains("loaded of 100 000 rows");
+}
+
+/// #631: the "new events" pill sits inside the grid, over no control of
+/// the filter bar, at the top below the header for newest-first and at the
+/// bottom for oldest-first.
+#[test]
+fn the_new_events_pill_stays_inside_the_grid() {
+    use crate::order::Order;
+
+    for (width, order) in [
+        (1100.0, Order::Descending),
+        (640.0, Order::Descending),
+        (1100.0, Order::Ascending),
+    ] {
+        let log = FakeLog::new(5_000);
+        let view = LogView::new(
+            Arc::clone(&log) as Arc<dyn PageSource>,
+            Arc::new(|_| 0),
+            Arc::new(|| {}),
+            FilterSpec::default(),
+            vec![String::from(r"C:\w")],
+            &names(&["time", "kind", "path"]),
+        )
+        .unwrap();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(width, 520.0))
+            .build_ui_state(
+                |ui, app: &mut App| {
+                    app.view.logic();
+                    for event in app.view.show(ui) {
+                        app.event = Some(event);
+                    }
+                },
+                App { view, event: None },
+            );
+        harness.state_mut().view.set_order(order);
+        until(&mut harness, "the first page", LogView::first_page_ready);
+        settle(&mut harness);
+        // The user scrolls away from the newest rows.
+        harness.state_mut().view.scroll_to = Some((2_500, egui::Align::TOP));
+        until(&mut harness, "the pause", |v| !v.follow.is_following());
+        settle(&mut harness);
+        let pill = harness.get_by_label_contains("Jump to the newest").rect();
+        let grid = harness.state().view.grid_rect.unwrap();
+        assert!(
+            grid.contains_rect(pill),
+            "{width} {order:?}: {pill:?} in {grid:?}"
+        );
+        // No other control of the screen is under it.
+        for node in harness.query_all_by_role(egui::accesskit::Role::Button) {
+            let rect = node.rect();
+            assert!(
+                rect == pill || !rect.intersects(pill) || grid.contains_rect(rect),
+                "{width} {order:?}: the pill covers a control at {rect:?}"
+            );
+        }
+        let middle = grid.center().y;
+        match order {
+            Order::Descending => assert!(pill.center().y < middle, "{pill:?}"),
+            Order::Ascending => assert!(pill.center().y > middle, "{pill:?}"),
+        }
+    }
+}
+
+/// #645: a new `[view] coalesce_ms` (a save in Settings) regroups the open
+/// compact view.
+#[test]
+fn a_new_grouping_window_regroups_the_compact_view() {
+    let log = FakeLog::new(2_000);
+    log.bursts(4);
+    // 100 ms between rows: inside the default window, outside 50 ms.
+    log.shape_rows(|row| row.ts = 134_374_896_000_000_000 + row.ts % 100_000_000 * 100);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.get_by_label("Compact").click();
+    settle(&mut harness);
+    assert!(harness.state().view.folds.folded() > 0);
+    harness.state_mut().view.set_coalesce_ms(50);
+    settle(&mut harness);
+    assert_eq!(harness.state().view.folds.folded(), 0);
+    harness.state_mut().view.set_coalesce_ms(150);
+    settle(&mut harness);
+    assert!(harness.state().view.folds.folded() > 0);
+}
+
+static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn test_clock() -> u64 {
+    CLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// #639: a relative span names the start it was applied with, and "Today"
+/// moves on at local midnight.
+#[test]
+fn relative_spans_say_where_they_start_and_today_rolls_over() {
+    use std::sync::atomic::Ordering;
+
+    use crate::filterspec::Span;
+
+    const MINUTE: u64 = 600_000_000;
+    const DAY: u64 = 1_440 * MINUTE;
+    // 2026-10-26 23:59:00 UTC; the harness's offset is 0.
+    let before_midnight = 134_374_896_000_000_000 + DAY / 2 - MINUTE;
+    CLOCK.store(before_midnight, Ordering::Relaxed);
+    let log = FakeLog::new(100);
+    let mut harness = log_app(&log);
+    harness.state_mut().view.set_clock(test_clock);
+    until(&mut harness, "the first page", LogView::first_page_ready);
+
+    harness.state_mut().view.spec.span = Span::Last5Minutes;
+    harness.state_mut().view.apply_spec();
+    settle(&mut harness);
+    let start = crate::rows::format_time(before_midnight - 5 * MINUTE, 0);
+    harness.get_by_label(&format!("since {start}"));
+    // Ten minutes later the label still names the start it was applied with.
+    CLOCK.store(before_midnight + 10 * MINUTE, Ordering::Relaxed);
+    settle(&mut harness);
+    harness.get_by_label(&format!("since {start}"));
+
+    CLOCK.store(before_midnight, Ordering::Relaxed);
+    harness.state_mut().view.spec.span = Span::Today;
+    harness.state_mut().view.apply_spec();
+    settle(&mut harness);
+    let today = before_midnight + MINUTE - DAY;
+    assert_eq!(harness.state().view.filter.time.from, Some(today));
+    // Two minutes later it is the next day.
+    CLOCK.store(before_midnight + 2 * MINUTE, Ordering::Relaxed);
+    settle(&mut harness);
+    assert_eq!(harness.state().view.filter.time.from, Some(today + DAY));
 }
