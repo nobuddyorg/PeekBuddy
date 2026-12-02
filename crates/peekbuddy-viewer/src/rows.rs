@@ -107,6 +107,8 @@ pub struct GridRow {
     pub is_dir: bool,
     /// The stored row, for the details pane and for copying. Its `name` is
     /// left empty: it is the end of `path` and nothing here reads it (#662).
+    /// Its `path` is empty too when the display path is the same text, as it
+    /// is unless something in it needed escaping: see [`GridRow::path_units`].
     pub raw: Row,
 }
 
@@ -264,6 +266,11 @@ impl GridRow {
         let (path, escaped) = show(&raw.path);
         let (old_path, old_escaped) = show(&raw.old_path);
         let name_start = last_component(&path);
+        if !escaped {
+            // Nothing was escaped: `path` is the exact text, and one copy of
+            // it is enough (#662).
+            raw.path = Vec::new();
+        }
         Self {
             id: raw.id,
             time: format_time(raw.ts, offset(raw.ts)),
@@ -287,6 +294,27 @@ impl GridRow {
     #[must_use]
     pub fn time_utc(&self) -> String {
         iso_utc(self.raw.ts)
+    }
+
+    /// The stored path's exact UTF-16 units.
+    #[must_use]
+    pub fn path_units(&self) -> Vec<u16> {
+        let mut units = Vec::new();
+        self.push_path_units(&mut units);
+        units
+    }
+
+    /// Appends [`GridRow::path_units`] to `out`: no allocation of its own for
+    /// a caller that goes over many rows.
+    pub fn push_path_units(&self, out: &mut Vec<u16>) {
+        if !self.raw.path.is_empty() {
+            out.extend_from_slice(&self.raw.path);
+        } else if self.path.is_ascii() {
+            // Most paths: one unit per byte.
+            out.extend(self.path.bytes().map(u16::from));
+        } else {
+            out.extend(self.path.encode_utf16());
+        }
     }
 
     /// Appends this row as one tab-separated line (no line end).
@@ -364,6 +392,34 @@ mod tests {
             root: units("C:\\x"),
             flags: 0,
         }
+    }
+
+    proptest::proptest! {
+        /// #662: the path is kept once, as text, unless the text is not
+        /// exact; either way its units are the stored ones.
+        #[test]
+        fn the_units_of_a_path_are_the_stored_ones(
+            stored in proptest::collection::vec(
+                proptest::prop_oneof![
+                    0x20_u16..0x7F,
+                    0xA0_u16..0x2100,
+                    0x200B_u16..0x200F,
+                    0xD800_u16..0xE000,
+                ],
+                0..40,
+            ),
+        ) {
+            let grid = GridRow::new(row(Kind::Created, &stored), &|_| 0);
+            proptest::prop_assert_eq!(grid.path_units(), stored);
+        }
+    }
+
+    #[test]
+    fn only_an_escaped_path_is_kept_twice() {
+        let plain = GridRow::new(row(Kind::Created, &units(r"C:\w\a.txt")), &|_| 0);
+        assert_eq!(plain.raw.path, Vec::<u16>::new());
+        let spoof = GridRow::new(row(Kind::Created, &units("a\u{202E}b")), &|_| 0);
+        assert_eq!(spoof.raw.path, units("a\u{202E}b"));
     }
 
     #[test]

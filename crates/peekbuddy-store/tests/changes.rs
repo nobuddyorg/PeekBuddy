@@ -318,6 +318,8 @@ fn a_cancelled_scan_says_so_and_a_finished_one_reports_progress() {
         .unwrap();
     assert!(!done.cancelled);
     assert_eq!(done.summary.rows.len(), 20_000);
+    assert_eq!(done.summary.counts.created, 20_000);
+    assert_eq!(done.left_out(), 0);
     assert!(seen.len() >= 2, "{seen:?}");
     assert_eq!(seen.last().copied(), Some(20_000));
 

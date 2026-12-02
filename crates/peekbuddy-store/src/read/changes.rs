@@ -5,8 +5,10 @@
 //! per segment, so the fold is keyed by a 64-bit hash of the case-folded full
 //! path, which is the same in every segment (a collision of two paths is
 //! about 2^-64 per pair and would merge two rows of the diff, never lose
-//! one). Memory is one fold slot and one exemplar node per distinct path, not
-//! per raw row.
+//! one). While it runs, the memory is one fold slot and one exemplar node per
+//! distinct path, not per raw row. What it returns is smaller and bounded
+//! (#661): at most [`MAX_LINES`] lines of each kind, with the place of each
+//! line's path; the counts are of everything.
 //!
 //! The scan is one indexed pass per segment in id order and runs where the
 //! caller runs it (a worker thread of the viewer): it reports progress and
@@ -16,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use peekbuddy_core::changes::{Fold, Summary, op_for};
+use peekbuddy_core::changes::{Fold, Net, Summary, op_for};
 use peekbuddy_core::event::Kind;
 use peekbuddy_core::name::fold_upper;
 use peekbuddy_core::query::CancelFlag;
@@ -37,6 +39,11 @@ const STEP: u64 = 8_192;
 /// seen, not alphabetically.
 pub const EAGER: usize = 20_000;
 
+/// Lines of one kind (created, deleted, modified, renamed) a diff keeps
+/// (#661). A list longer than this is not read line by line; its counts are.
+/// With four full kinds the kept lines are about 24 MB.
+pub const MAX_LINES: usize = 100_000;
+
 /// Nodes whose path hash one segment pass remembers.
 const KEY_CACHE_NODES: usize = 262_144;
 
@@ -54,17 +61,58 @@ pub struct Progress {
     pub segments: usize,
 }
 
+/// Where the path of a key was first seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    key: PathKey,
+    node: i64,
+    /// The day file.
+    file: u32,
+}
+
+/// Where the paths of the kept lines were first seen, to resolve them later:
+/// sorted by key, 24 bytes each (a hash table took more than twice that,
+/// #661).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Places(Vec<Place>);
+
+impl Places {
+    /// The places of `keys` among all that were seen.
+    fn of(seen: &HashMap<PathKey, (usize, i64)>, keys: impl Iterator<Item = PathKey>) -> Self {
+        let mut places: Vec<Place> = keys
+            .filter_map(|key| {
+                let &(file, node) = seen.get(&key)?;
+                Some(Place {
+                    key,
+                    node,
+                    file: u32::try_from(file).ok()?,
+                })
+            })
+            .collect();
+        places.sort_unstable_by_key(|place| place.key);
+        places.dedup_by_key(|place| place.key);
+        places.shrink_to_fit();
+        Self(places)
+    }
+
+    fn get(&self, key: PathKey) -> Option<(usize, i64)> {
+        let at = self.0.binary_search_by_key(&key, |place| place.key).ok()?;
+        let place = self.0.get(at)?;
+        Some((usize::try_from(place.file).ok()?, place.node))
+    }
+}
+
 /// The net change after an event id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeSet {
-    /// The folded rows, keyed by path hash.
+    /// The folded rows, keyed by path hash: at most [`MAX_LINES`] of each
+    /// kind, those seen first. Its counts are of all of them.
     pub summary: Summary<PathKey>,
     /// The path of every key resolved so far (see [`EAGER`]).
     pub shown: HashMap<PathKey, String>,
-    /// Where each key was first seen: day file index and node, to resolve
-    /// its path later.
-    pub exemplars: HashMap<PathKey, (usize, i64)>,
-    /// The day files the exemplars point into.
+    /// Where the path of each line was first seen.
+    pub places: Places,
+    /// The day files the places point into.
     pub files: Vec<String>,
     /// The watch roots the gaps of the summary name, by [`GapInfo::root`].
     ///
@@ -79,6 +127,13 @@ pub struct ChangeSet {
 }
 
 impl ChangeSet {
+    /// How many lines the diff found and did not keep (see [`MAX_LINES`]).
+    #[must_use]
+    pub fn left_out(&self) -> u64 {
+        let kept = u64::try_from(self.summary.rows.len()).unwrap_or(u64::MAX);
+        self.summary.counts.total().saturating_sub(kept)
+    }
+
     /// The path text of `key`, empty when unknown.
     #[must_use]
     pub fn path(&self, key: PathKey) -> &str {
@@ -214,10 +269,17 @@ impl Reader {
         // Listed in the order the files were first seen: no strings needed.
         let order = |key: PathKey| run.exemplars.get(&key).copied().unwrap_or_default();
         summary.rows.sort_by_cached_key(|r| (r.kind, order(r.key)));
+        cap(&mut summary.rows, MAX_LINES);
+        let keys = summary
+            .rows
+            .iter()
+            .flat_map(|r| std::iter::once(r.key).chain(r.from));
+        let places = Places::of(&run.exemplars, keys);
+        drop(run.exemplars);
         let mut set = ChangeSet {
             summary,
             shown: HashMap::new(),
-            exemplars: run.exemplars,
+            places,
             files,
             roots: run.roots,
             since_id,
@@ -296,7 +358,7 @@ impl Reader {
     /// left out.
     #[must_use]
     pub fn resolve(&self, set: &ChangeSet, keys: &[PathKey]) -> HashMap<PathKey, String> {
-        let (files, exemplars) = (&set.files, &set.exemplars);
+        let (files, places) = (&set.files, &set.places);
         let mut wanted: Vec<PathKey> = keys.to_vec();
         wanted.sort_unstable();
         wanted.dedup();
@@ -305,7 +367,7 @@ impl Reader {
         // one cache of directories.
         let mut by_segment: Vec<(usize, i64, PathKey)> = wanted
             .iter()
-            .filter_map(|key| exemplars.get(key).map(|&(seg, node)| (seg, node, *key)))
+            .filter_map(|key| places.get(*key).map(|(seg, node)| (seg, node, *key)))
             .collect();
         by_segment.sort_unstable();
         for group in by_segment.chunk_by(|a, b| a.0 == b.0) {
@@ -325,6 +387,21 @@ impl Reader {
         }
         shown
     }
+}
+
+/// Keeps the first `most` rows of each kind; `rows` are sorted by kind.
+fn cap(rows: &mut Vec<Net<PathKey>>, most: usize) {
+    let mut kind = None;
+    let mut kept = 0;
+    rows.retain(|row| {
+        if kind != Some(row.kind) {
+            kind = Some(row.kind);
+            kept = 0;
+        }
+        kept += 1;
+        kept <= most
+    });
+    rows.shrink_to_fit();
 }
 
 /// The state of one scan across segments.
@@ -426,5 +503,50 @@ impl Run {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use peekbuddy_core::changes::{Net, NetKind};
+
+    use super::{Places, cap};
+
+    fn net(kind: NetKind, key: u64) -> Net<u64> {
+        Net {
+            kind,
+            key,
+            from: None,
+            modified: false,
+            raw_events: 1,
+        }
+    }
+
+    #[test]
+    fn a_cap_keeps_the_first_rows_of_each_kind() {
+        let mut rows: Vec<Net<u64>> = (0..5)
+            .map(|key| net(NetKind::Created, key))
+            .chain((5..7).map(|key| net(NetKind::Deleted, key)))
+            .chain((7..12).map(|key| net(NetKind::Renamed, key)))
+            .collect();
+        cap(&mut rows, 3);
+        let keys: Vec<u64> = rows.iter().map(|row| row.key).collect();
+        assert_eq!(keys, [0, 1, 2, 5, 6, 7, 8, 9]);
+        cap(&mut rows, 0);
+        assert_eq!(rows, []);
+    }
+
+    #[test]
+    fn places_are_found_by_key_and_only_the_wanted_ones_are_kept() {
+        let seen: HashMap<u64, (usize, i64)> =
+            [(7, (1, 1_000)), (14, (2, 5)), (70, (1, 1_000))].into();
+        let places = Places::of(&seen, [70, 7, 70, 5].into_iter());
+        assert_eq!(places.0.len(), 2);
+        assert_eq!(places.get(7), Some((1, 1_000)));
+        assert_eq!(places.get(70), Some((1, 1_000)));
+        assert_eq!(places.get(14), None);
+        assert_eq!(size_of::<super::Place>(), 24);
     }
 }

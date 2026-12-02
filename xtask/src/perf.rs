@@ -985,13 +985,18 @@ fn viewer_memory_row(budgets: &[Budget], small: &Value, large: &Value) -> Result
     let after = |doc: &Value| number_of(doc, "privateBytesAfter");
     let growth = (after(large)? - after(small)?) / 1_048_576.0;
     let note = format!(
-        "{:.1} MB with {:.0} rows, {:.1} MB with {:.0} rows; {:.0} and {:.0} rows held",
+        "{:.1} MB with {:.0} rows, {:.1} MB with {:.0} rows; {:.0} and {:.0} rows held;          {:.1} MB with {:.0} rows of {:.0}-unit paths held; {:.1} MB for {:.0} changes",
         after(small)? / 1_048_576.0,
         number_of(small, "rows")?,
         after(large)? / 1_048_576.0,
         number_of(large, "rows")?,
         number_of(small, "heldRows")?,
         number_of(large, "heldRows")?,
+        number_of(large, "privateBytesFull")? / 1_048_576.0,
+        number_of(large, "heldRowsFull")?,
+        number_of(large, "pathUnits")?,
+        number_of(large, "changesBytes")? / 1_048_576.0,
+        number_of(large, "changesLines")?,
     );
     Ok(judge(budgets, "viewer.private_bytes.growth", growth, &note))
 }
@@ -1433,7 +1438,7 @@ mod tests {
             row.limit = Some(5.0);
             row
         }];
-        let doc = |rows: u64, after: u64| json!({ "rows": rows, "privateBytesAfter": after, "heldRows": 900 });
+        let doc = |rows: u64, after: u64| json!({ "rows": rows, "privateBytesAfter": after, "heldRows": 900, "privateBytesFull": after, "heldRowsFull": 12800, "pathUnits": 150, "changesBytes": 1, "changesLines": 1 });
         let mb = 1_048_576;
         let small = doc(1_000_000, 100 * mb);
         let within = super::viewer_memory_row(&rows, &small, &doc(10_000_000, 104 * mb)).unwrap();
