@@ -487,3 +487,110 @@ fn a_long_rename_keeps_its_link_on_screen() {
     let path = harness.get_by_label(shown.as_str()).rect();
     assert!(!rect.intersects(path), "{rect:?} over {path:?}");
 }
+
+/// A diff of `rows` files, none of their paths resolved yet except the
+/// first ten.
+fn synthetic(rows: u64) -> super::Diff {
+    let summary = peekbuddy_core::changes::Summary {
+        rows: (0..rows)
+            .map(|key| peekbuddy_core::changes::Net {
+                kind: NetKind::Modified,
+                key,
+                from: None,
+                modified: false,
+                raw_events: 1,
+            })
+            .collect(),
+        transient: 0,
+        raw_events: rows,
+        gaps: Vec::new(),
+    };
+    let set = peekbuddy_store::read::changes::ChangeSet {
+        summary,
+        shown: (0..10)
+            .map(|key| (key, format!(r"C:\w\f{key}.txt")))
+            .collect(),
+        exemplars: std::collections::HashMap::new(),
+        files: Vec::new(),
+        roots: std::collections::HashMap::new(),
+        since_id: 0,
+        last_id: 0,
+        cancelled: false,
+    };
+    super::Diff {
+        since: Since::Minutes(60),
+        totals: totals(&set),
+        gaps: gap_lines(&set),
+        set: Arc::new(set),
+    }
+}
+
+/// The median time of a frame of the panel with `diff` on screen.
+fn frame_time(diff: super::Diff) -> Duration {
+    let dir = std::env::temp_dir().join("pb-changes-none");
+    let mut harness = harness(&dir);
+    harness.state_mut().0.lock().result = Some(diff);
+    harness.run_steps(3);
+    let mut times: Vec<Duration> = (0..9)
+        .map(|_| {
+            let began = Instant::now();
+            harness.step();
+            began.elapsed()
+        })
+        .collect();
+    times.sort();
+    times[4]
+}
+
+/// #661: a frame of the tab costs what is on screen, not what the diff
+/// holds: no totals walk and no copy of the resolved paths per frame.
+#[test]
+fn a_frame_of_a_million_row_diff_costs_what_a_small_one_costs() {
+    let small = frame_time(synthetic(1_000));
+    let large = frame_time(synthetic(1_000_000));
+    assert!(
+        large < small * 3 + Duration::from_millis(5),
+        "1M rows {large:?}, 1k rows {small:?}"
+    );
+}
+
+/// #661: Copy list builds its text on a thread; the next frame puts it on
+/// the clipboard.
+#[test]
+fn copy_list_puts_the_text_on_the_clipboard_from_a_thread() {
+    let dir = std::env::temp_dir().join("pb-changes-none");
+    let mut harness = harness(&dir);
+    harness.state_mut().0.lock().result = Some(synthetic(3));
+    harness.run_steps(2);
+    harness.get_by_label("Copy list").click();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let text =
+        loop {
+            harness.step();
+            let copied =
+                harness.output().platform_output.commands.iter().find_map(
+                    |command| match command {
+                        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                        _ => None,
+                    },
+                );
+            if let Some(text) = copied {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "nothing was copied");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "change\tpath\tfrom\traw events",
+            "Modified\tC:\\w\\f0.txt\t\t1",
+            "Modified\tC:\\w\\f1.txt\t\t1",
+            "Modified\tC:\\w\\f2.txt\t\t1",
+        ]
+    );
+    // Clear lets go of the diff.
+    harness.get_by_label("Clear").click();
+    harness.run_steps(2);
+    assert!(harness.state().0.result().is_none());
+}
