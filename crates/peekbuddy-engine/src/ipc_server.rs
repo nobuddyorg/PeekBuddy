@@ -278,6 +278,16 @@ pub fn handle(ctx: &Shared, message: &Message, reply: &mut Reply) {
             ctx.pause.resume_all();
             reply.send(&command_result(true, "resumed"));
         }
+        Message::Command(Command::PauseAllFor { seconds }) => {
+            ctx.pause.pause_all_for(*seconds);
+            // The window thread arms the timer that resumes (#648).
+            #[cfg(windows)]
+            crate::tray_win::request_refresh();
+            reply.send(&command_result(
+                true,
+                format!("paused for {}", crate::tray_model::span(*seconds)),
+            ));
+        }
         Message::Command(Command::SetWatchPaused { id, paused }) => {
             reply.send(&match ctx.pause.set_watch(id, *paused) {
                 Ok(()) => command_result(true, if *paused { "paused" } else { "resumed" }),

@@ -43,7 +43,7 @@ use crate::order::Order;
 use crate::rows::{GridRow, OffsetFn, RowClass};
 use crate::selection::{Selection, Step};
 use crate::source::PageSource;
-use crate::timeline::{Extent, Fetch, Tail, Timeline};
+use crate::timeline::{Extent, Fetch, MAX_ROWS, PAGE, Tail, Timeline};
 use crate::worker::{Job, Reply, TailMode, Worker};
 
 /// Height of a row in points. Fixed, so the scroll maths is O(1).
@@ -207,6 +207,19 @@ pub enum ViewEvent {
         /// Select the item instead of opening its folder.
         select: bool,
     },
+    /// The CSV options of an export changed, for `[viewer] export_bom` and
+    /// `export_excel_safe` (#650).
+    ExportOptionsChanged(peekbuddy_core::export::Options),
+    /// "Save as": the app asks where, starting in `folder` with `file_name`,
+    /// and hands the answer to [`LogView::export_to`] (#650).
+    SaveAs {
+        /// The format to write.
+        format: peekbuddy_core::export::Format,
+        /// The folder the dialog opens in: the exports folder.
+        folder: std::path::PathBuf,
+        /// The name the dialog suggests.
+        file_name: String,
+    },
 }
 
 /// What a row's context menu asked for.
@@ -344,6 +357,11 @@ pub struct LogView {
     export_dirs: Option<(std::path::PathBuf, std::path::PathBuf)>,
     /// Why the last export could not start (#646).
     export_failed: Option<String>,
+    /// The CSV options of an export (#650).
+    export_options: peekbuddy_core::export::Options,
+    /// What the user should know about the target of the export: one in a
+    /// watched folder shows up in the log.
+    export_note: Option<String>,
     /// The export that runs or has just ended.
     export: Option<crate::exporter::Export>,
     /// How a file is hashed on demand (#85); `None` where nothing can read
@@ -502,6 +520,8 @@ impl LogView {
             details: true,
             export_dirs: None,
             export_failed: None,
+            export_options: peekbuddy_core::export::Options::default(),
+            export_note: None,
             export: None,
             hasher: None,
             hashing: None,
@@ -767,19 +787,49 @@ impl LogView {
     }
 
     /// Starts an export of the current view in `format`.
-    fn start_export(&mut self, format: peekbuddy_core::export::Format) {
-        let Some((segments, exports)) = &self.export_dirs else {
-            return;
-        };
+    /// The name an export of `format` gets now.
+    fn export_name(&self, format: peekbuddy_core::export::Format) -> String {
         let now = filetime_now();
         let stamp = crate::rows::format_time(now, (self.offset)(now));
-        let target =
-            crate::exporter::free_target(exports, &crate::exporter::file_name(&stamp, format));
+        crate::exporter::file_name(&stamp, format)
+    }
+
+    fn start_export(&mut self, format: peekbuddy_core::export::Format) {
+        let Some((_, exports)) = &self.export_dirs else {
+            return;
+        };
+        let target = crate::exporter::free_target(exports, &self.export_name(format));
+        self.export_to(target, format);
+    }
+
+    /// The CSV options an export uses (from `[viewer]`, #650).
+    pub const fn set_export_options(&mut self, options: peekbuddy_core::export::Options) {
+        self.export_options = options;
+    }
+
+    /// Exports the rows of the filter to `target`: the file "Save as" chose,
+    /// or a free name in the exports folder (#650).
+    pub fn export_to(
+        &mut self,
+        target: std::path::PathBuf,
+        format: peekbuddy_core::export::Format,
+    ) {
+        let Some((segments, _)) = &self.export_dirs else {
+            return;
+        };
         let job = peekbuddy_store::export::Job {
             filter: self.filter.clone(),
             format,
-            options: crate::exporter::default_options(),
+            options: self.export_options,
         };
+        // A file in a watched folder is a change like any other.
+        let text = target.to_string_lossy().to_lowercase();
+        let watched = self.roots.iter().any(|root| {
+            let root = root.trim_start_matches(r"\\?\").to_lowercase();
+            !root.is_empty() && text.trim_start_matches(r"\\?\").starts_with(&root)
+        });
+        self.export_note = watched
+            .then(|| String::from("The file is in a watched folder: it shows up in the log."));
         // A folder that cannot be made is shown as a failed export.
         match crate::exporter::Export::start(
             segments,
@@ -796,24 +846,38 @@ impl LogView {
         }
     }
 
+    /// Why the last export could not start, with Dismiss (#646). Returns
+    /// whether it is shown.
+    fn export_failure(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.export.is_some() {
+            return false;
+        }
+        let Some(error) = &self.export_failed else {
+            return false;
+        };
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            format!("Export failed: {error}"),
+        );
+        if ui.button("Dismiss").clicked() {
+            self.export_failed = None;
+        }
+        true
+    }
+
     /// The export menu, or the state of the export.
     fn export_ui(&mut self, ui: &mut egui::Ui, events: &mut Vec<ViewEvent>) {
         use crate::exporter::State;
         use peekbuddy_core::export::Format;
 
-        if let (None, Some(error)) = (&self.export, &self.export_failed) {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("Export failed: {error}"),
-            );
-            if ui.button("Dismiss").clicked() {
-                self.export_failed = None;
-            }
+        if self.export_failure(ui) {
             return;
         }
         let Some(export) = &self.export else {
             if self.export_dirs.is_some() {
                 let mut chosen = None;
+                let mut save_as = None;
+                let before = self.export_options;
                 ui.menu_button("Export", |ui| {
                     if ui.button("CSV").clicked() {
                         chosen = Some(Format::Csv);
@@ -823,14 +887,45 @@ impl LogView {
                         chosen = Some(Format::JsonLines);
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Save CSV as...").clicked() {
+                        save_as = Some(Format::Csv);
+                        ui.close();
+                    }
+                    if ui.button("Save JSON Lines as...").clicked() {
+                        save_as = Some(Format::JsonLines);
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.checkbox(
+                        &mut self.export_options.bom,
+                        "CSV: byte order mark (for Excel)",
+                    );
+                    ui.checkbox(
+                        &mut self.export_options.excel_safe,
+                        "CSV: Excel-safe (prefix formula-like cells)",
+                    );
                 });
+                if self.export_options != before {
+                    events.push(ViewEvent::ExportOptionsChanged(self.export_options));
+                }
                 if let Some(format) = chosen {
                     self.start_export(format);
+                }
+                if let (Some(format), Some((_, exports))) = (save_as, &self.export_dirs) {
+                    events.push(ViewEvent::SaveAs {
+                        format,
+                        folder: exports.clone(),
+                        file_name: self.export_name(format),
+                    });
                 }
             }
             return;
         };
         let mut dismiss = false;
+        if let Some(note) = &self.export_note {
+            ui.label(note);
+        }
         match export.state() {
             State::Running => {
                 ui.label(format!(
@@ -1786,14 +1881,16 @@ impl LogView {
                     .range(48.0..=col.max_width())
             })
             .collect();
+        // The table is given the shown rows only: a folded row would still
+        // cost it a row and a cell `Ui` each frame (#655).
         let mut table = Table::new()
             .id_salt("events")
-            .num_rows(self.timeline.total())
+            .num_rows(self.timeline.total().saturating_sub(self.folds.folded()))
             .columns(columns)
             .headers(vec![HeaderRow::new(HEADER_HEIGHT)])
             .auto_size_mode(AutoSizeMode::Always);
         if let Some((row, align)) = self.scroll_to.take() {
-            table = table.scroll_to_row(row, Some(align));
+            table = table.scroll_to_row(self.folds.raw_to_shown(row), Some(align));
         }
         let table_id = table.get_id(ui);
         if !self.widths.is_empty() && TableState::load(ui.ctx(), table_id).is_none() {
@@ -2030,14 +2127,14 @@ struct Grid<'a> {
 impl Grid<'_> {
     /// What the row menu of `cell` needs: whether the keyboard opened it,
     /// and how many rows are selected and held.
-    fn menu_facts(&self, cell: &CellInfo) -> MenuFacts {
+    fn menu_facts(&self, cell: &CellInfo, row_nr: u64) -> MenuFacts {
         let range = self.selection.range();
         MenuFacts {
             keyed: cell.col_nr == 0
                 && self
                     .key_menu
                     .as_ref()
-                    .is_some_and(|menu| menu.row == cell.row_nr),
+                    .is_some_and(|menu| menu.row == row_nr),
             many: range
                 .as_ref()
                 .map_or(1, |range| range.end() - range.start() + 1),
@@ -2144,14 +2241,34 @@ fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {
     }
 }
 
+impl Grid<'_> {
+    /// The virtual rows behind a range of shown rows of the table (#655).
+    fn raw_range(&self, shown: &Range<u64>) -> Range<u64> {
+        let start = self.folds.shown_to_raw(shown.start);
+        let end = if shown.end > shown.start {
+            self.folds.shown_to_raw(shown.end - 1).saturating_add(1)
+        } else {
+            start
+        };
+        start..end
+    }
+}
+
 impl TableDelegate for Grid<'_> {
     fn prepare(&mut self, info: &PrefetchInfo) {
-        *self.visible = info.visible_rows.clone();
+        let mut visible = self.raw_range(&info.visible_rows);
+        // A folded group can stand for more rows than the island holds: then
+        // it holds what fits from the top of the view, and the rows after it
+        // wait, instead of fetching one end and trimming the other every
+        // frame (#655).
+        let fits = u64::try_from(MAX_ROWS.saturating_sub(2 * PAGE)).unwrap_or(u64::MAX);
+        visible.end = visible.end.min(visible.start.saturating_add(fits));
+        *self.visible = visible.clone();
         if self.frozen {
             return;
         }
-        self.timeline.keep_near(&info.visible_rows);
-        for fetch in self.timeline.plan(&info.visible_rows) {
+        self.timeline.keep_near(&visible);
+        for fetch in self.timeline.plan(&visible) {
             self.worker.send(Job::Page {
                 generation: self.generation,
                 fetch,
@@ -2160,7 +2277,7 @@ impl TableDelegate for Grid<'_> {
             });
         }
         if !self.timeline.is_empty() && !self.pinned {
-            let at_edge = self.timeline.at_follow_edge(&info.visible_rows);
+            let at_edge = self.timeline.at_follow_edge(&visible);
             self.follow.moved(at_edge);
         }
     }
@@ -2201,29 +2318,31 @@ impl TableDelegate for Grid<'_> {
         let Some(col) = self.columns.get(cell.col_nr).copied() else {
             return;
         };
+        // The table counts shown rows; the rest of the view, virtual rows.
+        let row_nr = self.folds.shown_to_raw(cell.row_nr);
         let rect = ui.max_rect();
         if self
             .timeline
-            .row_at(cell.row_nr)
+            .row_at(row_nr)
             .is_some_and(|row| self.folds.of(row.id) == Fold::Folded)
         {
             // Folded away: no height, nothing to draw.
             return;
         }
-        if self.selection.contains(cell.row_nr) {
+        if self.selection.contains(row_nr) {
             ui.painter()
                 .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
             // The default text colour is 2.2:1 on the dark selection (#637).
             let text = crate::theme::selected_text(ui.visuals());
             ui.visuals_mut().override_text_color = Some(text);
         }
-        let Some(row) = self.timeline.row_at(cell.row_nr) else {
+        let Some(row) = self.timeline.row_at(row_nr) else {
             if col == Col::Path || cell.col_nr == 0 {
                 ui.weak("...");
             }
             return;
         };
-        if !self.selection.contains(cell.row_nr)
+        if !self.selection.contains(row_nr)
             && let Some(tint) = row_tint(ui, row.class)
         {
             ui.painter().rect_filled(rect, 0.0, tint);
@@ -2233,10 +2352,10 @@ impl TableDelegate for Grid<'_> {
         // (#633).
         let response = ui.interact(
             rect,
-            ui.scope_id().with(("row", cell.row_nr)),
+            ui.scope_id().with(("row", row_nr)),
             egui::Sense::CLICK,
         );
-        if cell.col_nr == 0 && self.selection.cursor() == Some(cell.row_nr) {
+        if cell.col_nr == 0 && self.selection.cursor() == Some(row_nr) {
             cursor_node(ui, rect, row, std::mem::take(self.focus_row));
         }
         match col {
@@ -2290,27 +2409,17 @@ impl TableDelegate for Grid<'_> {
         }
         if response.clicked() {
             let shift = ui.input(|input| input.modifiers.shift);
-            self.selection.click(cell.row_nr, shift);
+            self.selection.click(row_nr, shift);
         }
-        if response.secondary_clicked() && !self.selection.contains(cell.row_nr) {
-            self.selection.click(cell.row_nr, false);
+        if response.secondary_clicked() && !self.selection.contains(row_nr) {
+            self.selection.click(row_nr, false);
         }
-        let facts = self.menu_facts(cell);
+        let facts = self.menu_facts(cell, row_nr);
         row_menu_popup(&response, row, &facts, self.action, self.key_menu);
     }
 
     fn default_row_height(&self) -> f32 {
         ROW_HEIGHT
-    }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a scroll offset; the default of egui_table rounds the same way"
-    )]
-    fn row_top_offset(&self, _ctx: &egui::Context, _table_id: egui::Id, row_nr: u64) -> f32 {
-        // Folded rows have no height. Past the held rows the count stops, so
-        // the offset stays a multiple of the row height.
-        self.folds.shown_before(row_nr) as f32 * ROW_HEIGHT
     }
 }
 

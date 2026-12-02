@@ -10,6 +10,9 @@
 //!
 //! The frame is the UI pass only, with the textures dropped: the hosted
 //! runners have no GPU, so the rasteriser is not part of the number (F12).
+//!
+//! `viewer/compact_scroll_frame_p95` runs the same script in the compact
+//! view over bursts of 500 changes to one file each (#655).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,9 +33,13 @@ struct Screen {
 }
 
 impl Screen {
-    fn new() -> Option<Self> {
-        let view = LogView::new(
-            FakeLog::new(10_000_000),
+    fn new(burst: Option<i64>) -> Option<Self> {
+        let log = FakeLog::new(10_000_000);
+        if let Some(rows) = burst {
+            log.bursts(rows);
+        }
+        let mut view = LogView::new(
+            log,
             Arc::new(|_| 0),
             Arc::new(|| {}),
             FilterSpec::default(),
@@ -40,6 +47,7 @@ impl Screen {
             &["time", "kind", "path"].map(String::from),
         )
         .ok()?;
+        view.set_compact(burst.is_some());
         let mut screen = Self {
             ctx: egui::Context::default(),
             view,
@@ -104,11 +112,23 @@ fn percentile(sorted: &[Duration], permille: usize) -> Duration {
 }
 
 fn scroll(c: &mut Criterion) {
-    let Some(mut screen) = Screen::new() else {
-        return;
-    };
     let mut group = c.benchmark_group("viewer");
-    for (name, permille) in [("scroll_frame_p95", 950), ("scroll_frame_p99", 990)] {
+    let runs = [
+        (None, "scroll_frame_p95", 950),
+        (None, "scroll_frame_p99", 990),
+        (Some(500), "compact_scroll_frame_p95", 950),
+    ];
+    let mut screens: Vec<(Option<i64>, Screen)> = Vec::new();
+    for (burst, name, permille) in runs {
+        if !screens.iter().any(|(made, _)| *made == burst) {
+            let Some(screen) = Screen::new(burst) else {
+                return;
+            };
+            screens.push((burst, screen));
+        }
+        let Some((_, screen)) = screens.iter_mut().find(|(made, _)| *made == burst) else {
+            return;
+        };
         group.bench_function(name, |b| {
             b.iter_custom(|iters| {
                 let mut frames: Vec<Duration> = (0..iters).map(|_| screen.scroll_frame()).collect();

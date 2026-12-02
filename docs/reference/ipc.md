@@ -51,7 +51,7 @@ stream cannot be resynchronised.
 | 7 | `Counters` | engine to viewer | six `u64`: events received, rows persisted, overflows, gaps, ring high-water, last batch size |
 | 8 | `WatchState` | engine to viewer | `u32 index`, `u8 state` (0 live, 1 paused, 2 gap, 3 lost) |
 | 9 | `Resync` | engine to viewer | `u64 from_id`: live-tail frames were dropped, re-query from this row |
-| 10 | `Command` | viewer to engine | `u8 kind` then fields: 0 pause all, 1 resume all, 2 set watch paused (string id, `u8`), 3 add watch (string path), 4 remove watch (string id), 5 apply settings (string TOML), 6 mark now (string name), 7 rename marker (`u64` event id, string name) |
+| 10 | `Command` | viewer to engine | `u8 kind` then fields: 0 pause all, 1 resume all, 2 set watch paused (string id, `u8`), 3 add watch (string path), 4 remove watch (string id), 5 apply settings (string TOML), 6 mark now (string name), 7 rename marker (`u64` event id, string name), 8 pause all for a while (`u32` seconds) |
 | 11 | `CommandResult` | engine to viewer | `u8 ok`, string message |
 | 12 | `ListWatches` | viewer to engine | none |
 | 13 | `WatchList` | engine to viewer | `u32 count`, then per watch: string id, string path, `u8 recursive`, `u8 state` (index into the F19 states, `WatchState::ALL`), `u8 armed`, `u64 missed_while_paused` |
@@ -86,7 +86,11 @@ are applied by the running store, and the result says "the retention caps
 apply now" (#625). `PauseAll`, `ResumeAll` and
 `SetWatchPaused` pause and resume (#63, ADR 0016) and answer `ok: true`, or
 `ok: false` with the reason (an unknown id, a settings file that cannot be
-written).
+written). `PauseAllFor { seconds }` pauses every watch like `PauseAll` and
+resumes them by itself once the time is up, with the usual `Live` rows and
+missed counts; it answers "paused for 15 minutes" (#648). A later
+`PauseAll`, `ResumeAll` or `PauseAllFor` replaces the end, and like any
+global pause it does not survive an engine restart.
 
 Watch management (#68): `AddWatch { path, confirmed }` validates the path
 with `peekbuddy_core::settings::edit` (the data directory, the exports folder
@@ -125,3 +129,4 @@ after 5 s and drops the client.
 | 1 | First version: the messages above. |
 | 1 (still, unreleased) | #68 adds `ListWatches`, `WatchList` and the `confirmed` flag of `AddWatch`. The first release is the first shipped protocol version. |
 | 1 (still, unreleased) | #82 adds `MarkNow` and `RenameMarker` commands. |
+| 1 (still, unreleased) | #648 adds `PauseAllFor`. |

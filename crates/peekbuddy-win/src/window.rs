@@ -156,6 +156,23 @@ impl WindowHandle {
         Ok(())
     }
 
+    /// Arms the window's one-shot timer, as
+    /// [`HiddenWindow::set_one_shot_timer`], from an event handler of the
+    /// window (#648).
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS error when the timer cannot be set, for example from
+    /// a thread that does not own the window.
+    pub fn set_one_shot_timer(self, milliseconds: u32) -> std::io::Result<()> {
+        // SAFETY: SetTimer checks the handle and the calling thread and fails
+        // cleanly; a null procedure posts WM_TIMER.
+        if unsafe { SetTimer(self.hwnd(), TIMER_ID, milliseconds, None) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Sends a message and waits up to `timeout_ms` for the answer.
     ///
     /// # Errors
@@ -390,8 +407,9 @@ impl HiddenWindow {
     }
 
     /// Arms a one-shot timer that delivers [`WindowEvent::Timer`] once after
-    /// `milliseconds`. It is the only timer the engine owns, and only the
-    /// perf probe uses it (F6).
+    /// `milliseconds`. It is the only timer the engine owns: the perf probe's
+    /// exit and the end of a timed pause (#648) use it, and it is armed only
+    /// while one of them is due (F6).
     ///
     /// # Errors
     ///

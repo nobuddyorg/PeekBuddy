@@ -101,6 +101,10 @@ fn log_view(
     )?;
     view.set_details(!settings.viewer.details_hidden);
     view.set_compact(settings.viewer.compact);
+    view.set_export_options(peekbuddy_core::export::Options {
+        bom: settings.viewer.export_bom,
+        excel_safe: settings.viewer.export_excel_safe,
+    });
     view.set_order(if settings.viewer.oldest_first {
         Order::Ascending
     } else {
@@ -402,6 +406,11 @@ struct ViewerApp {
     restart_due: Option<Instant>,
     /// The folder picker's thread, while its dialog is open.
     picker: Option<Receiver<std::io::Result<Vec<String>>>>,
+    /// The "Save as" dialog of an export, while it is open (#650).
+    save_target: Option<(
+        peekbuddy_core::export::Format,
+        Receiver<std::io::Result<Option<String>>>,
+    )>,
     /// Wakes the UI from another thread.
     waker: Arc<dyn Fn() + Send + Sync>,
     settings: Settings,
@@ -736,7 +745,8 @@ impl ViewerApp {
         let file = SettingsFile::read(&self.options.data_dir);
         self.shell.settings_problem = file.problem();
         let settings = file.base_for_save().unwrap_or_default();
-        self.settings_screen.load(&settings);
+        // A form with unsaved changes stays as it is (#640).
+        self.settings_screen.open(&settings);
         self.settings_screen
             .set_usage(directory_size(&self.options.segments));
     }
@@ -900,6 +910,73 @@ impl ViewerApp {
                 });
             }
             ViewEvent::Open { path, select } => open_in_explorer(path, select),
+            ViewEvent::ExportOptionsChanged(options) => {
+                self.update_settings("the export options", |settings| {
+                    settings.viewer.export_bom = options.bom;
+                    settings.viewer.export_excel_safe = options.excel_safe;
+                });
+            }
+            ViewEvent::SaveAs {
+                format,
+                folder,
+                file_name,
+            } => self.save_as(format, &folder, file_name),
+        }
+    }
+
+    /// Asks where to save an export, on a thread of its own (#650).
+    fn save_as(
+        &mut self,
+        format: peekbuddy_core::export::Format,
+        folder: &Path,
+        file_name: String,
+    ) {
+        if self.save_target.is_some() {
+            return;
+        }
+        let owner = self.hwnd.unwrap_or(0);
+        let folder = folder.to_string_lossy().into_owned();
+        let extension = crate::exporter::extension(format);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        let started = std::thread::Builder::new()
+            .name(String::from("save-as"))
+            .spawn(move || {
+                // The exports folder may not exist yet; the dialog opens there.
+                let _ = std::fs::create_dir_all(&folder);
+                let _ = sender.send(peekbuddy_win::picker::pick_save_file(
+                    owner,
+                    "Save the export as",
+                    &folder,
+                    &file_name,
+                    extension,
+                ));
+                waker();
+            });
+        if started.is_ok() {
+            self.save_target = Some((format, receiver));
+        }
+    }
+
+    /// Takes the "Save as" answer, if it is there.
+    fn saved_as(&mut self) {
+        let Some((format, receiver)) = &self.save_target else {
+            return;
+        };
+        let format = *format;
+        let answer = match receiver.try_recv() {
+            Ok(answer) => answer,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Ok(None),
+        };
+        self.save_target = None;
+        match answer {
+            Ok(Some(path)) => self.view.export_to(std::path::PathBuf::from(path), format),
+            Ok(None) => {}
+            Err(error) => append_log(
+                &self.options.data_dir,
+                &format!("the save dialog failed: {error}"),
+            ),
         }
     }
 
@@ -1055,6 +1132,7 @@ impl eframe::App for ViewerApp {
         self.view.set_shown(self.tab == Tab::Log);
         self.view.logic();
         self.picked();
+        self.saved_as();
         self.diagnostics_ready();
         self.restart_step();
         if let Some(theme) = self.theme_pending.take() {
@@ -1390,6 +1468,28 @@ fn fail(data_dir: &Path, error: &str) -> std::io::Result<()> {
 
 /// Builds the app once the renderer is up. `created` says that it ran, so a
 /// failure before it can be retried with another renderer.
+/// The Changes and Stats tabs over the segments of `options`.
+fn panels(
+    options: &Options,
+    settings: &Settings,
+    waker: &Arc<dyn Fn() + Send + Sync>,
+) -> (ChangesPanel, StatsPanel) {
+    let mut changes = ChangesPanel::new(
+        options.segments.clone(),
+        Arc::clone(waker),
+        Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
+        (today, crate::view::filetime_now),
+    );
+    changes.set_max_age_days(settings.store.max_age_days);
+    let stats = StatsPanel::new(
+        options.segments.clone(),
+        Arc::clone(waker),
+        Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
+        crate::view::filetime_now,
+    );
+    (changes, stats)
+}
+
 fn creator(
     options: Options,
     (settings, settings_problem): (Settings, Option<String>),
@@ -1431,19 +1531,7 @@ fn creator(
         let view = log_view(&options, &settings, &waker)?;
         let (settings_screen, onboarding) =
             first_screens(&options, &settings, settings_problem.is_some());
-        let mut changes = ChangesPanel::new(
-            options.segments.clone(),
-            Arc::clone(&app_waker),
-            Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
-            (today, crate::view::filetime_now),
-        );
-        changes.set_max_age_days(settings.store.max_age_days);
-        let stats = StatsPanel::new(
-            options.segments.clone(),
-            Arc::clone(&app_waker),
-            Arc::new(peekbuddy_win::localtime::utc_offset_seconds),
-            crate::view::filetime_now,
-        );
+        let (changes, stats) = panels(&options, &settings, &app_waker);
         let link = Link::start(
             PipeConnector {
                 name: options.pipe_name.clone(),
@@ -1477,6 +1565,7 @@ fn creator(
             next_refresh: Instant::now(),
             restart_due: None,
             picker: None,
+            save_target: None,
             waker: Arc::clone(&app_waker),
             settings,
             show_requested,

@@ -95,6 +95,12 @@ pub enum Command {
     PauseAll,
     /// Resume every watch.
     ResumeAll,
+    /// Pause every watch for `seconds`, then resume by itself (#648). Like
+    /// [`Command::PauseAll`] it does not survive an engine restart.
+    PauseAllFor {
+        /// How long, at least 1.
+        seconds: u32,
+    },
     /// Pause or resume one watch by its stable id.
     SetWatchPaused {
         /// The watch id.
@@ -319,6 +325,7 @@ fn command_kind(command: &Command) -> u8 {
         Command::ApplySettings { .. } => 5,
         Command::MarkNow { .. } => 6,
         Command::RenameMarker { .. } => 7,
+        Command::PauseAllFor { .. } => 8,
     }
 }
 
@@ -335,6 +342,7 @@ fn encode_command(w: &mut Writer<'_>, command: &Command) {
             w.u8(u8::from(*confirmed));
         }
         Command::RemoveWatch { id } => w.text(id),
+        Command::PauseAllFor { seconds } => w.u32(*seconds),
         Command::ApplySettings { toml } => w.text(toml),
         Command::MarkNow { name } => w.text(name),
         Command::RenameMarker { event_id, name } => {
@@ -497,6 +505,7 @@ fn decode_command(r: &mut Reader<'_>) -> Result<Command, DecodeError> {
             event_id: r.u64()?,
             name: r.text()?,
         },
+        8 => Command::PauseAllFor { seconds: r.u32()? },
         _ => return Err(DecodeError::BadValue("command")),
     })
 }
@@ -629,6 +638,7 @@ mod tests {
         prop_oneof![
             Just(Command::PauseAll),
             Just(Command::ResumeAll),
+            any::<u32>().prop_map(|seconds| Command::PauseAllFor { seconds }),
             (text(), any::<bool>()).prop_map(|(id, paused)| Command::SetWatchPaused { id, paused }),
             (text(), any::<bool>())
                 .prop_map(|(path, confirmed)| Command::AddWatch { path, confirmed }),

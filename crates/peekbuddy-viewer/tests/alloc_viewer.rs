@@ -8,6 +8,8 @@
 //! and egui do for the screen, not what the test builds to drive it. Pages
 //! arrive on the worker thread and are not part of a steady-state frame: the
 //! test waits until the island stops growing before it counts.
+//! It runs twice: the raw view, and the compact view over bursts of 500
+//! changes to one file each (#655).
 //! `harness = false`: libtest itself allocates.
 
 use std::alloc::System;
@@ -26,6 +28,9 @@ static ALLOC: CountingAlloc<System> = CountingAlloc::new(System);
 
 /// The budget `alloc.viewer_per_frame` in `perf/budgets.toml`.
 const BUDGET: u64 = 1100;
+/// The budget `alloc.viewer_compact_per_frame`: the compact view still makes
+/// its folds again whenever the held rows change, once per row (#659).
+const BUDGET_COMPACT: u64 = 15_000;
 const FRAMES: u64 = 200;
 
 struct Screen {
@@ -78,7 +83,25 @@ fn main() -> ExitCode {
     if answer_nextest_list("alloc_viewer") {
         return ExitCode::SUCCESS;
     }
+    let runs = [
+        ("raw", None, BUDGET),
+        ("compact, bursts of 500", Some(500), BUDGET_COMPACT),
+    ];
+    for (label, burst, budget) in runs {
+        if run(label, burst, budget) == ExitCode::FAILURE {
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Counts the allocations per frame of the log screen; `burst` switches on
+/// the compact view over groups of that many rows.
+fn run(label: &str, burst: Option<i64>, budget: u64) -> ExitCode {
     let log = FakeLog::new(10_000_000);
+    if let Some(rows) = burst {
+        log.bursts(rows);
+    }
     let Ok(mut view) = LogView::new(
         log,
         Arc::new(|_| 0),
@@ -89,6 +112,7 @@ fn main() -> ExitCode {
     ) else {
         return ExitCode::FAILURE;
     };
+    view.set_compact(burst.is_some());
     let mut screen = Screen {
         ctx: egui::Context::default(),
         time: 0.0,
@@ -133,13 +157,13 @@ fn main() -> ExitCode {
     let per_frame = with_view.allocs.saturating_sub(without.allocs) / FRAMES;
     let _ = writeln!(
         std::io::stderr(),
-        "alloc_viewer: {} allocations per frame with the log screen, {} without (the test's own); \
-         {per_frame} for the screen (budget {BUDGET}); {} rows held",
+        "alloc_viewer ({label}): {} allocations per frame with the log screen, {} without \
+         (the test's own); {per_frame} for the screen (budget {budget}); {} rows held",
         with_view.allocs / FRAMES,
         without.allocs / FRAMES,
         view.held_rows()
     );
-    if per_frame > BUDGET {
+    if per_frame > budget {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS

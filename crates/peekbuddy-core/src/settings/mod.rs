@@ -180,7 +180,7 @@ pub const MAX_FILTER_TEXT: usize = 4096;
 #[serde(default)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "independent remembered switches of the file format: maximized, raw, details, compact, order"
+    reason = "independent remembered switches of the file format: maximized, raw, details, compact, order, export options"
 )]
 pub struct Viewer {
     /// Left edge of the window.
@@ -214,6 +214,12 @@ pub struct Viewer {
     /// default.
     #[serde(skip_serializing_if = "is_false")]
     pub oldest_first: bool,
+    /// A CSV export starts with a byte order mark, for Excel (#650).
+    #[serde(skip_serializing_if = "is_false")]
+    pub export_bom: bool,
+    /// A CSV export prefixes formula-like cells for Excel (#650).
+    #[serde(skip_serializing_if = "is_false")]
+    pub export_excel_safe: bool,
     /// Widths of the grid columns the user resized, in pixels, by column
     /// name (#347). A column without an entry gets its natural width. The
     /// table comes last: TOML wants plain values before tables.
@@ -313,6 +319,8 @@ pub(crate) const VIEWER_KEYS: &[&str] = &[
     "details_hidden",
     "compact",
     "oldest_first",
+    "export_bom",
+    "export_excel_safe",
     "column_widths",
 ];
 pub(crate) const FILTER_KEYS: &[&str] = &["exclude_globs", "exclude_regex", "presets"];
