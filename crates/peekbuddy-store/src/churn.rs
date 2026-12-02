@@ -152,6 +152,10 @@ impl Churn {
             }
         }
         self.pairs.retain(|(hour, _), _| *hour >= newest);
+        // A label lives as long as a sketch counts its key: unique tails
+        // (`x.tmp.83271`) would otherwise pile up for the uptime (#670).
+        let Self { pairs, labels, .. } = self;
+        labels.retain(|key, _| pairs.values().any(|pair| pair.exts.contains(*key)));
         Ok(())
     }
 }
@@ -193,7 +197,53 @@ fn write_pair(
 
 #[cfg(test)]
 mod tests {
-    use super::extension;
+    use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
+    use rusqlite::Connection;
+
+    use super::{Churn, K, extension};
+    use crate::schema::TICKS_PER_HOUR;
+
+    /// #670: unique extensions over two hours leave no more labels than the
+    /// live sketches count.
+    #[test]
+    fn labels_are_kept_for_the_keys_the_sketches_count() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::migrate(&mut conn).unwrap();
+        let mut churn = Churn::default();
+        for hour in 0..2_i64 {
+            for index in 0..5_000_i64 {
+                let ts = u64::try_from(hour * TICKS_PER_HOUR + index).unwrap();
+                let event = Event {
+                    ts,
+                    qpc: ts,
+                    src_ts: 0,
+                    source: Source::Rdcw,
+                    kind: Kind::Modified,
+                    raw_mask: 3,
+                    source_info: 0,
+                    is_dir: false,
+                    size: 1,
+                    attrs: 0x20,
+                    reparse_tag: 0,
+                    file_id: u128::try_from(index).unwrap(),
+                    parent_file_id: 5,
+                    usn: 0,
+                    vol: VolIdx(0),
+                    root: RootIdx(0),
+                    name: NameRef::EMPTY,
+                    name_kind: NameKind::Long,
+                    flags: Flags::NONE,
+                };
+                churn.observe(1, index, &event, &units(&format!("x.tmp{index}")));
+            }
+            let tx = conn.transaction().unwrap();
+            churn
+                .flush(&tx, hour * TICKS_PER_HOUR + 5_000, true)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(churn.labels.len() <= K, "{} labels", churn.labels.len());
+    }
 
     fn units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()

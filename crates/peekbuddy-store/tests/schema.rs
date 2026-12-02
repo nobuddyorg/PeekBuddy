@@ -556,12 +556,23 @@ fn the_interner_hits_in_memory_and_finds_nodes_after_a_restart() {
     assert_eq!(first.lookup(TOP_LEVEL, key.name), Some(id));
     assert_eq!(first.intern(&conn, &key).unwrap(), id);
     // `LIKE` on an external-content table can fall back to reading `node`,
-    // so count the index's own per-row bookkeeping instead.
-    let fts_rows = |conn: &Connection| -> i64 {
-        conn.query_row("SELECT count(*) FROM node_fts_docsize", [], |r| r.get(0))
-            .unwrap()
+    // so ask the index itself: a node indexed twice fails FTS5's own check,
+    // and its phrase finds the node once (the index keeps no per-row size
+    // table to count, #670).
+    let fts_consistent = |conn: &Connection| {
+        conn.execute_batch("INSERT INTO node_fts(node_fts) VALUES('integrity-check')")
+            .is_ok()
     };
-    assert_eq!(fts_rows(&conn), 1, "a new node is indexed once");
+    let fts_hits = |conn: &Connection| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM node_fts WHERE node_fts MATCH '\"report\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(fts_consistent(&conn));
+    assert_eq!(fts_hits(&conn), 1, "a new node is indexed once");
     assert_eq!(first.stats().entries, 1);
     assert_eq!(first.stats().name_bytes, name.len() * 2);
     // A new process starts cold and still gets the same id, and the search

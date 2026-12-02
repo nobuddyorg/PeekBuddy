@@ -658,6 +658,10 @@ impl SegmentQuery {
             let low = bind(Value::Integer(low));
             let high = bind(Value::Integer(high));
             clauses.push(format!("e.id BETWEEN ?{low} AND ?{high}"));
+            // The hour buckets bound the ids; `ts` refines within them, and
+            // an hour of many rows can hide the first match behind all of
+            // them: walk it in windows with the budget like any scan (#670).
+            windowed = true;
             if let Some(from) = filter.time.from {
                 let at = bind(Value::Integer(to_i64(from)));
                 clauses.push(format!("e.ts >= ?{at}"));
@@ -883,12 +887,21 @@ fn statements(
 ) -> (String, Option<(String, String)>) {
     let mut sql = format!("{prefix}{select} WHERE e.id {{cmp}} ?1 AND e.id {{win}} ?3");
     let mut index = format!("{prefix}{select} WHERE e.id {{cmp}} ?1");
+    // The probe counts the events of the matching nodes alone, so it visits
+    // at most `SELECTIVE_EVENTS + 1` of them whatever the other clauses
+    // reject; then the index statement visits no more either (#667).
     let mut probe = String::from("SELECT count(*) FROM (SELECT 1 FROM event e WHERE 1");
     for clause in clauses {
-        for text in [&mut sql, &mut index, &mut probe] {
-            text.push_str(" AND ");
-            text.push_str(clause);
+        sql.push_str(" AND ");
+        sql.push_str(clause);
+        // The index statement goes by `event_node`: a root clause written
+        // plainly would make the planner walk the root through `event_root`
+        // instead, every event of the watch (#666).
+        index.push_str(" AND ");
+        if clause.starts_with("e.root_id") {
+            index.push('+');
         }
+        index.push_str(clause);
     }
     for clause in nodes {
         // The unary plus keeps the planner from the `event_node` index:

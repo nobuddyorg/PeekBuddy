@@ -1089,15 +1089,9 @@ fn a_window_that_finds_a_whole_page_does_not_scan_the_rest() {
     assert!(page.scanned < 30_000, "{}", page.scanned);
 }
 
-#[test]
-fn the_query_plans_use_an_index() {
-    let dir = Dir::new("plans");
-    build(&dir, 1, 24);
-    let newest = segment_files(dir.path()).into_iter().max().unwrap();
-    let conn =
-        Connection::open_with_flags(dir.path().join(newest), OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
-    let shapes: Vec<(&str, Filter)> = vec![
+/// The filter shapes whose query plans are snapshotted.
+fn plan_shapes() -> Vec<(&'static str, Filter)> {
+    vec![
         ("none", Filter::default()),
         (
             "kinds",
@@ -1144,7 +1138,35 @@ fn the_query_plans_use_an_index() {
                 ..Filter::default()
             },
         ),
-    ];
+        // #666: with a root as well, the node index still decides.
+        (
+            "root and name",
+            Filter {
+                root: Some(units(ROOT)),
+                name: Some(String::from("main")),
+                ..Filter::default()
+            },
+        ),
+        (
+            "root and subtree",
+            Filter {
+                root: Some(units(ROOT)),
+                subtree: Some(units(r"C:\Watched\proj")),
+                ..Filter::default()
+            },
+        ),
+    ]
+}
+
+#[test]
+fn the_query_plans_use_an_index() {
+    let dir = Dir::new("plans");
+    build(&dir, 1, 24);
+    let newest = segment_files(dir.path()).into_iter().max().unwrap();
+    let conn =
+        Connection::open_with_flags(dir.path().join(newest), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let shapes = plan_shapes();
     let mut out = String::new();
     for (label, filter) in &shapes {
         for direction in [Direction::Older, Direction::Newer] {
@@ -1169,10 +1191,12 @@ fn the_query_plans_use_an_index() {
     // A filter on nodes with few events takes the other statement: the index
     // finds them and a sort orders them. It is chosen per segment by a capped
     // count (`SELECTIVE_EVENTS`), so the sort never has much to sort.
-    for (label, filter) in shapes
-        .iter()
-        .filter(|(label, _)| matches!(*label, "subtree" | "name" | "short name"))
-    {
+    for (label, filter) in shapes.iter().filter(|(label, _)| {
+        matches!(
+            *label,
+            "subtree" | "name" | "short name" | "root and name" | "root and subtree"
+        )
+    }) {
         for direction in [Direction::Older, Direction::Newer] {
             let plan = explain_selective(&conn, filter, direction).unwrap();
             assert!(
@@ -1343,4 +1367,100 @@ fn a_page_that_holds_exactly_what_is_left_has_nothing_more() {
     assert_eq!((some.rows.len(), some.more), (9, true));
     let more = page(11);
     assert_eq!((more.rows.len(), more.more), (10, false));
+}
+
+/// #670: a time range alone walks the segment in windows with the scan
+/// budget, so a range at the far end of a busy hour returns with a resume
+/// instead of skipping every row of the hour in one call.
+#[test]
+fn a_time_range_alone_is_walked_in_windows() {
+    let dir = Dir::new("time-windows");
+    let names: Vec<Vec<u16>> = (0..50_000).map(|i| units(&format!("f{i}.txt"))).collect();
+    named(&dir, &names);
+    let reader = Reader::new(dir.path()).with_scan_budget(Duration::ZERO);
+    let filter = Filter {
+        time: TimeRange {
+            from: None,
+            to: Some(10),
+        },
+        ..Filter::default()
+    };
+    let cancel = CancelFlag::new();
+    let mut request = PageRequest {
+        generation: 1,
+        filter,
+        cursor: None,
+        direction: Direction::Older,
+        limit: 200,
+    };
+    let first = reader.page(&request, &cancel).unwrap();
+    assert!(first.rows.is_empty(), "{:?}", first.rows.len());
+    assert!(first.resume.is_some(), "one window, then a resume");
+    // Following the resumes finds the rows of the range, oldest last.
+    let mut ids = Vec::new();
+    let mut page = first;
+    let mut steps = 0;
+    while let Some(next) = page.resume {
+        request.cursor = Some(next);
+        page = reader.page(&request, &cancel).unwrap();
+        ids.extend(page.rows.iter().map(|row| row.id));
+        steps += 1;
+        assert!(steps < 10_000, "the walk does not end");
+    }
+    assert_eq!(ids, (1..=10).rev().collect::<Vec<i64>>());
+}
+
+/// #670: the name index keeps no per-row size table (nothing ranks), and
+/// stays consistent.
+#[test]
+fn the_name_index_keeps_no_docsize_table() {
+    let dir = Dir::new("fts-docsize");
+    named(&dir, &[units("alpha.txt"), units("beta.txt")]);
+    let file = segment_files(dir.path()).pop().unwrap();
+    let conn = Connection::open(dir.path().join(file)).unwrap();
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = 'node_fts_docsize'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    conn.execute_batch("INSERT INTO node_fts(node_fts) VALUES('integrity-check')")
+        .unwrap();
+    let reader = Reader::new(dir.path());
+    assert_eq!(found(&reader, "alpha"), ["alpha.txt"]);
+}
+
+/// #667: a name every node has, with a kind no row has, is walked in
+/// windows with a resume instead of counting and fetching every event of
+/// the matching nodes in one call.
+#[test]
+fn a_broad_name_with_a_rare_kind_is_walked_with_a_resume() {
+    let dir = Dir::new("broad-rare");
+    let names: Vec<Vec<u16>> = (0..30_000)
+        .map(|i| units(&format!("file{i}.txt")))
+        .collect();
+    named(&dir, &names);
+    let reader = Reader::new(dir.path()).with_scan_budget(Duration::ZERO);
+    let filter = Filter {
+        name: Some(String::from("file")),
+        kinds: Some(KindSet::of(&[Kind::Deleted])),
+        ..Filter::default()
+    };
+    let page = reader
+        .page(
+            &PageRequest {
+                generation: 1,
+                filter,
+                cursor: None,
+                direction: Direction::Older,
+                limit: 200,
+            },
+            &CancelFlag::new(),
+        )
+        .unwrap();
+    assert_eq!(page.rows.len(), 0);
+    assert!(page.resume.is_some(), "one window, then a resume");
+    assert!(page.scanned > 0, "the walk says how far it got");
 }
