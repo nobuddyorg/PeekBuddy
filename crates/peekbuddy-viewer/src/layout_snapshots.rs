@@ -72,6 +72,8 @@ fn screen(log: &Arc<FakeLog>, look: Look) -> Harness<'static, Screen> {
             },
             state,
         );
+    crate::theme::install(&harness.ctx);
+
     let deadline = Instant::now() + Duration::from_secs(20);
     while harness.state().view.held_rows() < PAGE.min(log_len(log)) {
         harness.step();
@@ -131,6 +133,8 @@ fn the_welcome_screen_in_every_look() {
                 },
                 Onboarding::default(),
             );
+        crate::theme::install(&harness.ctx);
+
         harness.run();
         let region = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 900.0));
         check(

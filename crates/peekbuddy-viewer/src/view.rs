@@ -1312,7 +1312,9 @@ impl LogView {
             changed |= search.changed();
             for chip in Chip::ALL {
                 let on = self.spec.kinds.contains(&chip);
-                if ui.selectable_label(on, chip.label()).clicked() {
+                let response = ui.selectable_label(on, chip.label());
+                crate::theme::mark_on(ui, &response, on);
+                if response.clicked() {
                     if on {
                         self.spec.kinds.remove(&chip);
                     } else {
@@ -1925,6 +1927,9 @@ impl TableDelegate for Grid<'_> {
         if self.selection.contains(cell.row_nr) {
             ui.painter()
                 .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
+            // The default text colour is 2.2:1 on the dark selection (#637).
+            let text = crate::theme::selected_text(ui.visuals());
+            ui.visuals_mut().override_text_color = Some(text);
         }
         let Some(row) = self.timeline.row_at(cell.row_nr) else {
             if col == Col::Path || cell.col_nr == 0 {

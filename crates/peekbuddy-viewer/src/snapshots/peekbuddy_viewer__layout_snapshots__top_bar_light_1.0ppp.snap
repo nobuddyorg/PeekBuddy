@@ -46,7 +46,7 @@ text 287.8,48.5 47.4x15.0 #3c3c3c "Settings"
 linesegment 15.5,71.5 1069.0x1.0
 text 16.0,78.0 38.7x20.0 #505050 "Search"
 rect 62.7,78.0 200.0x20.0 fill #ffffff
-text 70.7,80.0 93.6x15.0 #50505099 "name contains..."
+text 70.7,80.0 93.6x15.0 #6a6a6a "name contains..."
 text 70.7,80.0 0.0x15.0 #3c3c3c ""
 rect 270.7,78.0 62.3x20.0
 text 278.7,80.5 46.3x15.0 #3c3c3c "Created"
