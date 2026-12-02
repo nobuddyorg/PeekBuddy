@@ -28,7 +28,9 @@
 //! While the matched nodes are at most [`SELECTIVE_EVENTS`], the build also
 //! counts their events up to that number: few events take the index
 //! statement and a sort instead of the id walk, decided once per segment and
-//! filter instead of once per call.
+//! filter instead of once per call. Once the set is complete, the events
+//! written since are counted as they come ([`NodeSet::count_new_events`]):
+//! in the open segment an old node can gain events.
 
 use rusqlite::Connection;
 
@@ -38,6 +40,10 @@ use super::SELECTIVE_EVENTS;
 pub const STEP_NODES: i64 = 8_192;
 /// Nodes one step takes from the recursive CTE or the trigram index.
 pub const STEP_HITS: i64 = 2_048;
+/// New event ids a call counts for a set with few events; more than these
+/// at once and the set is taken for one with many (the walk is right for
+/// any filter, the index statement only fast for a selective one).
+pub const CATCH_UP_IDS: i64 = 65_536;
 
 /// The node tests of a filter, resolved against one segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +119,9 @@ pub struct NodeSet {
     few: Option<Vec<i64>>,
     /// The events of the nodes in `few`.
     events: i64,
+    /// Once the set was first complete: the event id up to which `events`
+    /// counts the segment's rows.
+    counted_to: Option<i64>,
 }
 
 impl NodeSet {
@@ -128,6 +137,7 @@ impl NodeSet {
             covered: base.saturating_sub(1),
             few: Some(Vec::new()),
             events: 0,
+            counted_to: None,
             spec,
         }
     }
@@ -326,7 +336,9 @@ impl NodeSet {
         self.matched_nodes(conn, &found)
     }
 
-    /// Counts the events of newly matched nodes while they are few.
+    /// Counts the events of newly matched nodes while they are few. Nodes
+    /// matched after the set was first complete are new: their events are
+    /// counted with the other new rows by [`NodeSet::count_new_events`].
     fn matched_nodes(&mut self, conn: &Connection, found: &[i64]) -> rusqlite::Result<()> {
         let Some(few) = self.few.as_mut() else {
             return Ok(());
@@ -334,6 +346,9 @@ impl NodeSet {
         few.extend_from_slice(found);
         if few.len() > usize::try_from(SELECTIVE_EVENTS).unwrap_or(usize::MAX) {
             self.few = None;
+            return Ok(());
+        }
+        if self.counted_to.is_some() {
             return Ok(());
         }
         let mut count = conn.prepare_cached(
@@ -346,6 +361,44 @@ impl NodeSet {
             if self.events > SELECTIVE_EVENTS {
                 self.few = None;
                 break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl NodeSet {
+    /// Counts the events up to `high` (the segment's newest id, read before
+    /// the set was extended) that were written since the last count and
+    /// whose node is in the set, while the set has few. The first call after
+    /// the build only notes `high`.
+    ///
+    /// # Errors
+    ///
+    /// SQLite's error.
+    pub fn count_new_events(&mut self, conn: &Connection, high: i64) -> rusqlite::Result<()> {
+        let Some(from) = self.counted_to.filter(|from| *from < high) else {
+            self.counted_to = Some(self.counted_to.map_or(high, |from| from.max(high)));
+            return Ok(());
+        };
+        self.counted_to = Some(high);
+        if self.few.is_none() {
+            return Ok(());
+        }
+        if high.saturating_sub(from) > CATCH_UP_IDS {
+            self.few = None;
+            return Ok(());
+        }
+        let mut statement =
+            conn.prepare_cached("SELECT node_id FROM event WHERE id > ?1 AND id <= ?2")?;
+        let mut rows = statement.query([from, high])?;
+        while let Some(row) = rows.next()? {
+            if self.contains(row.get(0)?) {
+                self.events = self.events.saturating_add(1);
+                if self.events > SELECTIVE_EVENTS {
+                    self.few = None;
+                    break;
+                }
             }
         }
         Ok(())
@@ -370,5 +423,115 @@ mod tests {
             assert!(!bits.contains(id), "{id}");
         }
         assert_eq!(bits.words.len(), (1_000 - 10) / 64 + 1);
+    }
+
+    /// A segment with the columns the build reads: directory 1 holds files
+    /// 2 and 3, node 4 is elsewhere; file 2 has five events.
+    fn segment() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE node (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, \
+             name TEXT NOT NULL);
+             CREATE TABLE event (id INTEGER PRIMARY KEY, node_id INTEGER NOT NULL);
+             CREATE INDEX event_node ON event(node_id, id);
+             INSERT INTO node VALUES (1, 0, 'dir'), (2, 1, 'a.txt'), (3, 1, 'b.txt'),
+               (4, 0, 'c.txt');
+             INSERT INTO event (node_id) VALUES (2), (2), (2), (2), (2);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn events(conn: &Connection, node: i64, count: i64) -> i64 {
+        let mut insert = conn
+            .prepare("INSERT INTO event (node_id) VALUES (?1)")
+            .unwrap();
+        for _ in 0..count {
+            insert.execute([node]).unwrap();
+        }
+        conn.query_row("SELECT max(id) FROM event", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn built(conn: &Connection, spec: NodeSpec) -> NodeSet {
+        let mut set = NodeSet::new(spec);
+        assert!(set.extend(conn, &mut || false).unwrap());
+        set.count_new_events(conn, 5).unwrap();
+        set
+    }
+
+    #[test]
+    fn a_subtree_and_a_name_take_the_nodes_they_match() {
+        let conn = segment();
+        let subtree = built(
+            &conn,
+            NodeSpec {
+                subtree: Some(1),
+                name: None,
+            },
+        );
+        assert_eq!(
+            (1..=4).map(|id| subtree.contains(id)).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
+        let both = built(
+            &conn,
+            NodeSpec {
+                subtree: Some(1),
+                name: Some(NameTest::Like(String::from("%.txt"))),
+            },
+        );
+        assert_eq!(
+            (1..=4).map(|id| both.contains(id)).collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
+        assert!(subtree.selective() && both.selective());
+    }
+
+    #[test]
+    fn nodes_added_later_are_classified_by_the_next_extend() {
+        let conn = segment();
+        let mut set = built(
+            &conn,
+            NodeSpec {
+                subtree: Some(1),
+                name: None,
+            },
+        );
+        conn.execute_batch("INSERT INTO node VALUES (5, 1, 'new'), (6, 5, 'deeper'), (7, 4, 'x');")
+            .unwrap();
+        assert!(!set.knows(5));
+        assert!(set.extend(&conn, &mut || false).unwrap());
+        assert!(set.knows(7));
+        assert_eq!(
+            (5..=7).map(|id| set.contains(id)).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+    }
+
+    /// In the open segment an old node can gain events: a set that had few
+    /// counts the new rows and turns into one with many.
+    #[test]
+    fn new_events_of_old_nodes_turn_a_selective_set_broad() {
+        let conn = segment();
+        let spec = NodeSpec {
+            subtree: Some(1),
+            name: None,
+        };
+        let mut set = built(&conn, spec.clone());
+        // Rows of a node outside the set change nothing.
+        let high = events(&conn, 4, SELECTIVE_EVENTS + 10);
+        set.count_new_events(&conn, high).unwrap();
+        assert!(set.selective());
+        let high = events(&conn, 3, SELECTIVE_EVENTS);
+        set.count_new_events(&conn, high).unwrap();
+        assert!(!set.selective(), "5 + 20,000 events");
+        // More new rows at once than a call counts: taken for many, even
+        // when none of them is the set's.
+        let conn = segment();
+        let mut set = built(&conn, spec);
+        let high = events(&conn, 4, CATCH_UP_IDS + 1);
+        set.count_new_events(&conn, high).unwrap();
+        assert!(!set.selective());
     }
 }

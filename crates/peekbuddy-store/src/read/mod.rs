@@ -15,8 +15,8 @@
 //! | kinds | `kind / 256 IN (...)` |
 //! | root | the root id in this segment by path, then `event_root` |
 //! | time | `stats` bounds the id range per hour, then `ts` refines |
-//! | subtree | the segment's nodes below the directory, a [`nodes::NodeSet`] |
-//! | name | the trigram index for three characters or more, else `LIKE`, a [`nodes::NodeSet`] |
+//! | subtree | the segment's nodes below the directory, a `nodes::NodeSet` |
+//! | name | the trigram index for three characters or more, else `LIKE`, a `nodes::NodeSet` |
 //! | hide | `flags & mask = 0`; [`Reader::hidden`] counts the other side |
 //!
 //! A glob or regex runs in Rust over the reconstructed path, in chunks of
@@ -28,7 +28,7 @@
 //! budget, not after a row count.
 //!
 //! The subtree and name filters resolve to a set of node ids per segment, a
-//! [`nodes::NodeSet`] built in budgeted steps and kept between calls (#657).
+//! `nodes::NodeSet` built in budgeted steps and kept between calls (#657).
 //! The id walk reads the ids in order without a node clause and tests each
 //! row's node against the set, so SQLite never sorts every match (`USE TEMP
 //! B-TREE FOR ORDER BY`) and never builds the set again: a page costs about
@@ -60,7 +60,6 @@ mod nodes;
 pub mod stats;
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -372,7 +371,7 @@ impl Pages<'_> {
             match conn {
                 Ok(conn) if path.exists() => {
                     let cache = reader.take_cache(&segment.file);
-                    let (result, cache) = walk.segment(&conn, cache, segment.sealed);
+                    let (result, cache) = walk.segment(&conn, cache);
                     reader.keep_cache(&segment.file, cache);
                     result?;
                     open = Some((segment.file.clone(), conn));
@@ -520,13 +519,12 @@ impl<'a> Walk<'a> {
         &mut self,
         conn: &Connection,
         mut cache: PathCache,
-        sealed: bool,
     ) -> (Result<(), CatalogError>, PathCache) {
         // The node set is held apart while the rows are completed, which
         // borrows the rest of the cache.
         let mut node_set = cache.node_set.take();
         let mut paths = Paths::with_cache(conn, cache);
-        let result = self.scan(conn, &mut paths, &mut node_set, sealed);
+        let result = self.scan(conn, &mut paths, &mut node_set);
         let mut cache = paths.into_cache();
         cache.node_set = node_set;
         (result, cache)
@@ -563,7 +561,9 @@ impl<'a> Walk<'a> {
         let complete = set.extend(conn, &mut || {
             started.elapsed() >= budget || cancel.is_cancelled()
         })?;
-        if !complete {
+        if complete {
+            set.count_new_events(conn, high)?;
+        } else {
             // The set is built in steps: the next call goes on with it from
             // the same place (#657).
             self.page.cancelled = cancel.is_cancelled();
@@ -581,7 +581,6 @@ impl<'a> Walk<'a> {
         conn: &Connection,
         paths: &mut Paths<'_>,
         kept: &mut Option<NodeSet>,
-        sealed: bool,
     ) -> Result<(), CatalogError> {
         let Some(mut query) = SegmentQuery::new(conn, &self.request.filter)? else {
             return Ok(());
@@ -593,7 +592,7 @@ impl<'a> Walk<'a> {
         {
             return Ok(());
         }
-        query.choose(conn, kept.as_ref().filter(|_| by_set), sealed)?;
+        query.choose(kept.as_ref().filter(|_| by_set));
         // The index statement tests the nodes itself.
         let by_set = by_set && !query.use_index;
         // Queries that cannot start from an index scan in windows of ids.
@@ -745,9 +744,9 @@ struct SegmentQuery {
     /// (`+node_id`): no sort, cost proportional to the ids it looks at.
     sql: String,
     /// For a filter on nodes: the statement that finds the events of the
-    /// matching nodes through `event_node` and sorts them; and the one that
-    /// counts them (capped), to tell which of the two is cheaper.
-    indexed: Option<(String, String)>,
+    /// matching nodes through `event_node` and sorts them, for a node set
+    /// with few events.
+    indexed: Option<String>,
     params: Vec<Value>,
     /// The parameters the id walk binds: the node tests' come last, and the
     /// id walk of a page leaves them to a [`NodeSet`].
@@ -874,30 +873,10 @@ impl SegmentQuery {
 
     /// Picks the statement for this segment: a node filter whose events are
     /// few is answered through the index and a sort, any other walks the ids.
-    /// The set counted the events while it was built; in the segment the
-    /// writer has open, a set that counted few is checked again with the
-    /// capped count, since its nodes may have had events since (a set that
-    /// counted many stays right).
-    fn choose(
-        &mut self,
-        conn: &Connection,
-        set: Option<&NodeSet>,
-        sealed: bool,
-    ) -> rusqlite::Result<()> {
-        self.use_index = false;
-        if let (Some((_, probe)), Some(set)) = (&self.indexed, set)
-            && set.selective()
-        {
-            self.use_index = sealed || {
-                let head = [Value::Null, Value::Null, Value::Null];
-                let found: i64 = conn.prepare_cached(probe)?.query_row(
-                    params_from_iter(head.iter().chain(self.params.iter())),
-                    |row| row.get(0),
-                )?;
-                found <= SELECTIVE_EVENTS
-            };
-        }
-        Ok(())
+    /// The node set counted the events while it was built and counts the new
+    /// ones of the open segment as they come.
+    fn choose(&mut self, set: Option<&NodeSet>) {
+        self.use_index = self.indexed.is_some() && set.is_some_and(NodeSet::selective);
     }
 
     /// The parameters the statement in use binds after the three of the
@@ -951,7 +930,7 @@ impl SegmentQuery {
             Direction::Newer => (">", "<=", "ASC"),
         };
         let text = match (&self.indexed, self.use_index) {
-            (Some((index, _)), true) => index,
+            (Some(index), true) => index,
             _ => &self.sql,
         };
         text.replace("{cmp}", cmp)
@@ -1130,23 +1109,22 @@ fn blob_at<'r>(row: &'r rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option
 }
 
 /// The two statements of a query: the id walk, and for a filter on nodes the
-/// index statement with the capped count that decides between them.
+/// index statement for a node set with few events.
 fn statements(
     prefix: &str,
     select: &str,
     clauses: &[String],
     nodes: &[String],
     hidden: bool,
-) -> (String, Option<(String, String)>) {
+) -> (String, Option<String>) {
     // The id walk of a page tests the nodes against a `NodeSet` (#657); a
     // count tests them here.
     let walk_prefix = if hidden { prefix } else { "" };
     let mut sql = format!("{walk_prefix}{select} WHERE e.id {{cmp}} ?1 AND e.id {{win}} ?3");
+    // The node set counts the events of the matching nodes alone, so the
+    // index statement visits at most `SELECTIVE_EVENTS` of them whatever the
+    // other clauses reject (#667).
     let mut index = format!("{prefix}{select} WHERE e.id {{cmp}} ?1");
-    // The probe counts the events of the matching nodes alone, so it visits
-    // at most `SELECTIVE_EVENTS + 1` of them whatever the other clauses
-    // reject; then the index statement visits no more either (#667).
-    let mut probe = String::from("SELECT count(*) FROM (SELECT 1 FROM event e WHERE 1");
     for clause in clauses {
         sql.push_str(" AND ");
         sql.push_str(clause);
@@ -1166,10 +1144,8 @@ fn statements(
             sql.push_str(" AND +");
             sql.push_str(clause);
         }
-        for text in [&mut index, &mut probe] {
-            text.push_str(" AND ");
-            text.push_str(clause);
-        }
+        index.push_str(" AND ");
+        index.push_str(clause);
     }
     if !hidden {
         sql.push_str(" ORDER BY e.id {order}");
@@ -1177,8 +1153,7 @@ fn statements(
     }
     sql.push_str(" LIMIT ?2");
     index.push_str(" LIMIT ?2");
-    let _ = write!(probe, " LIMIT {})", SELECTIVE_EVENTS + 1);
-    let indexed = (!nodes.is_empty() && !hidden).then(|| (index, format!("{prefix}{probe}")));
+    let indexed = (!nodes.is_empty() && !hidden).then_some(index);
     (sql, indexed)
 }
 

@@ -24,6 +24,10 @@
 //! | `query/filtered_first_default_1m` | 1M | `bench.query.filtered_first_default_1m` |
 //! | `query/fts_lookup_root_1m` | 1M | `bench.query.fts_lookup_root_1m` |
 //! | `query/broad_name_rare_kind_1m` | 1M | `bench.query.broad_name_rare_kind_1m` |
+//! | `query/{subtree_root,name_dat,name_e1}_first_1m` | 1M | `bench.query.<name>` |
+//! | `query/{subtree_root,name_dat,name_e1}_scroll_1m` | 1M | `bench.query.<name>` |
+//! | `query/{subtree_root,name_dat,name_e1}_poll_1m` | 1M | `bench.query.<name>` |
+//! | `query/export_name_1m_rows` | 1M | `bench.query.export_name_1m_rows` |
 
 use std::sync::Arc;
 
@@ -118,6 +122,110 @@ fn hidden_count(
     });
 }
 
+/// Calls of `request` until one has rows or the log ends.
+fn first_rows(reader: &Reader, request: &PageRequest, cancel: &CancelFlag) -> usize {
+    let mut request = request.clone();
+    loop {
+        let Ok(page) = reader.page(&request, cancel) else {
+            return 0;
+        };
+        if !page.rows.is_empty() {
+            return page.rows.len();
+        }
+        match page.resume {
+            Some(next) => request.cursor = Some(next),
+            None => return 0,
+        }
+    }
+}
+
+/// Broad node filters (#657): a subtree at the watch root, a name every file
+/// has and a two-letter name. For each: the calls to the first rows with a
+/// new reader (the node set is built on the way), one scroll page from the
+/// middle of the log and an empty poll for newer rows at the head, both with
+/// the set built.
+fn node_filters(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    dir: &std::path::Path,
+    cancel: &CancelFlag,
+    at: Option<i64>,
+    newest: Option<i64>,
+) {
+    let filters = [
+        (
+            "subtree_root",
+            Filter {
+                subtree: Some(units(r"C:\Watched")),
+                ..Filter::default()
+            },
+        ),
+        (
+            "name_dat",
+            Filter {
+                name: Some(String::from("dat")),
+                ..Filter::default()
+            },
+        ),
+        (
+            "name_e1",
+            Filter {
+                name: Some(String::from("e1")),
+                ..Filter::default()
+            },
+        ),
+    ];
+    group.throughput(Throughput::Elements(1));
+    for (label, filter) in filters {
+        let first = page_request(None, filter.clone());
+        // Each call builds the node set from nothing.
+        group.sample_size(10);
+        group.bench_function(format!("{label}_first_1m"), |b| {
+            b.iter(|| first_rows(&Reader::new(dir), &first, cancel));
+        });
+        let warm = Reader::new(dir);
+        first_rows(&warm, &first, cancel);
+        let scroll = page_request(at, filter.clone());
+        group.sample_size(100);
+        group.bench_function(format!("{label}_scroll_1m"), |b| {
+            b.iter(|| warm.page(&scroll, cancel));
+        });
+        let poll = PageRequest {
+            direction: Direction::Newer,
+            ..page_request(newest, filter)
+        };
+        group.bench_function(format!("{label}_poll_1m"), |b| {
+            b.iter(|| warm.page(&poll, cancel));
+        });
+    }
+}
+
+/// A CSV export of every row whose name has `file` (all of them): the walk
+/// of the node set's rows instead of the whole log (#657).
+fn export_name(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    reader: &Reader,
+    cancel: &CancelFlag,
+    rows: u64,
+    dir: &std::path::Path,
+) {
+    let job = Job {
+        filter: Filter {
+            name: Some(String::from("file")),
+            ..Filter::default()
+        },
+        format: Format::Csv,
+        options: Options::default(),
+    };
+    let target = dir.join("export-name-bench.csv");
+    let offset = |_: u64| 0_i32;
+    group.throughput(Throughput::Elements(rows));
+    group.sample_size(10);
+    group.bench_function("export_name_1m_rows", |b| {
+        b.iter(|| export_file(reader, &job, &target, &offset, cancel, &Progress::default()));
+    });
+    let _ = std::fs::remove_file(&target);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "a list of benches, one after the other"
@@ -180,6 +288,11 @@ fn main() {
     }
 
     if rows <= 2_000_000 {
+        let newest = reader
+            .page(&PageRequest::newest(0, Filter::default()), &cancel)
+            .ok()
+            .and_then(|page| page.newest_id());
+        node_filters(&mut group, &dir, &cancel, at, newest);
         // The newest page of the default view: what the viewer asks first
         // and on every tail poll (#654).
         let newest = page_request(None, Filter::default_view());
@@ -263,6 +376,7 @@ fn main() {
             hidden_count(&mut group, &reader, &cancel, "hidden_count_1m");
             changes_since(&mut group, &reader, &cancel, rows);
             export_all(&mut group, &reader, &cancel, rows, &dir);
+            export_name(&mut group, &reader, &cancel, rows, &dir);
             // Time to the first filtered rows with a glob that one row in a
             // thousand matches: calls until one has a row.
             let glob =

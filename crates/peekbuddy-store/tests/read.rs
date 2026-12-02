@@ -966,13 +966,15 @@ fn resumed(reader: &Reader, filter: &Filter) -> (Vec<String>, usize) {
 /// scans nothing, finds nothing and resumes where it began.
 fn past_the_build(reader: &Reader, request: &PageRequest) -> Page {
     let cancel = CancelFlag::new();
-    for _ in 0..10_000 {
+    let mut calls = 0;
+    loop {
         let page = reader.page(request, &cancel).unwrap();
         if page.scanned > 0 || !page.rows.is_empty() || page.resume.is_none() {
             return page;
         }
+        calls += 1;
+        assert!(calls < 10_000, "the node set is never built");
     }
-    panic!("the node set is never built");
 }
 
 #[test]
