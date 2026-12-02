@@ -1050,6 +1050,7 @@ impl eframe::App for ViewerApp {
         if let Some(due) = self.saves.tick(now) {
             ctx.request_repaint_after(due.saturating_duration_since(now));
         }
+        self.view.set_shown(self.tab == Tab::Log);
         self.view.logic();
         self.picked();
         self.diagnostics_ready();
