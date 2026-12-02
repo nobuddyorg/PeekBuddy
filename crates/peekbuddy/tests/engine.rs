@@ -145,13 +145,44 @@ fn a_second_engine_exits_zero_within_a_second_and_leaves_the_first_running() {
 
 #[test]
 fn a_refused_command_line_exits_with_two() {
-    let status = Command::new(EXE).arg("--no-such-flag").status().unwrap();
-    assert_eq!(status.code(), Some(2));
-    let status = Command::new(EXE)
+    // #627: the reason and the usage are printed too.
+    let output = Command::new(EXE).arg("--no-such-flag").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("unknown argument --no-such-flag"), "{text}");
+    assert!(text.contains("Usage: peekbuddy"), "{text}");
+    let output = Command::new(EXE)
         .args(["--data-dir", "x"])
-        .status()
+        .output()
         .unwrap();
-    assert_eq!(status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("--data-dir is only accepted"),
+        "{output:?}"
+    );
+}
+
+/// #627: `--help` and `--version` print and exit 0; `--ipc-ping` without an
+/// engine has a code of its own, not the 2 of a refused command line.
+#[test]
+fn help_version_and_a_missing_engine_answer_with_their_own_codes() {
+    let help = Command::new(EXE).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: peekbuddy"));
+    let version = Command::new(EXE).arg("--version").output().unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&version.stdout);
+    assert!(
+        text.starts_with(&format!("peekbuddy {} (", env!("CARGO_PKG_VERSION"))),
+        "{text}"
+    );
+    let dir = TestDir::new("engine-no-ping").unwrap();
+    let ping = Command::new(EXE)
+        .args(["--ipc-ping", "--data-dir"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(ping.status.code(), Some(4), "{ping:?}");
 }
 
 #[test]
@@ -417,4 +448,53 @@ fn an_engine_that_cannot_start_says_why_in_its_log() {
     assert!(!status.success(), "{status:?}");
     let log = std::fs::read_to_string(data.join("logs").join("engine.log")).unwrap();
     assert!(log.contains("engine: could not start:"), "{log}");
+}
+
+/// #628: `--diagnostics` asks the running engine for its watches; the paths
+/// appear only with `--full`. No placeholder is left.
+#[test]
+fn diagnostics_list_the_watches_of_the_running_engine() {
+    let dir = TestDir::new("engine-diag").unwrap();
+    let data = dir.path().join("data");
+    let watched = dir.path().join("watched");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&watched).unwrap();
+    std::fs::write(
+        data.join("settings.toml"),
+        format!(
+            "version = 1\n[general]\nfirst_run = false\n[store]\nmax_age_days = 7\n[[watch]]\nid = \"w\"\npath = '{}'\n",
+            watched.display()
+        ),
+    )
+    .unwrap();
+    let mut engine = Kill(spawn(&data, &[]));
+    let window = wait_for_window(&data, &mut engine.0);
+    let diagnostics = |full: bool| {
+        let mut command = Command::new(EXE);
+        command.arg("--diagnostics");
+        if full {
+            command.arg("--full");
+        }
+        let output = command.arg("--data-dir").arg(&data).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let mut text = diagnostics(false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !text.contains("watches: 1 (live)") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        text = diagnostics(false);
+    }
+    assert!(text.contains("watches: 1 (live)"), "{text}");
+    assert!(!text.contains(&watched.display().to_string()), "{text}");
+    assert!(!text.contains("yet (#"), "a placeholder is left: {text}");
+    assert!(
+        text.contains("retention: 7 days, no size cap, no row cap"),
+        "{text}"
+    );
+    assert!(text.contains("store: "), "{text}");
+    assert!(text.contains("logs: 0 crash log(s)"), "{text}");
+    let full = diagnostics(true);
+    assert!(full.contains(&watched.display().to_string()), "{full}");
+    quit(window, &mut engine.0);
 }

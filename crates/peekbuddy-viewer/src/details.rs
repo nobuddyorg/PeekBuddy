@@ -24,6 +24,7 @@ fn flag_names(bits: u16) -> String {
         (Flags::SHORT_DUP, "8.3 short name duplicate"),
         (Flags::NAME_UNRESOLVED, "name unresolved"),
         (Flags::GAP_FOLLOWS, "a gap row follows"),
+        (Flags::EXCLUDED, "hidden by a filter"),
     ];
     let names: Vec<&str> = all
         .iter()

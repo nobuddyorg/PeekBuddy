@@ -60,9 +60,9 @@ closes its window, so PeekBuddy does not hold the drive (#85, ADR 0008).
 | `[viewer] compact` | bool | false | the Compact toggle is on (#347) |
 | `[viewer] oldest_first` | bool | false | the grid shows the oldest rows first; a click on the Time header flips it (#347) |
 | `[viewer.column_widths]` | table of column name to integer 24-4096 | empty | widths in pixels of the columns the user resized, written after a pause (#347); a column without an entry gets its natural width; names are `[view] columns` names |
-| `[filters] exclude_globs` | list of globs | empty | gitignore style, see [filters](filters.md) |
+| `[filters] exclude_globs` | list of globs | empty | gitignore style, see [filters](filters.md); hidden in views, still recorded |
 | `[filters] exclude_regex` | list of regexes | empty | searched anywhere in the path |
-| `[filters] presets` | list of preset ids | empty | embedded presets |
+| `[filters] presets` | list of preset ids | empty | embedded presets; hidden in views, still recorded |
 | `[[watch]] id` | `a-z0-9-_`, 1-64 | required | stable, unique |
 | `[[watch]] path` | absolute path | required | stored as written, used as `\?\...` |
 | `[[watch]] recursive` | bool | true | |

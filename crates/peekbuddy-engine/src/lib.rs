@@ -673,10 +673,11 @@ mod run {
         use crate::reconciler::{Reconciler, RootSpec, StoreRows};
 
         let (watches, volumes) = watches_and_volumes(&loaded.settings);
+        let filters = filters_from_settings(&loaded.settings).map(Arc::new);
         let sink = Box::new(
             StoreSink::new(
                 producer.clone(),
-                filters_from_settings(&loaded.settings),
+                filters.clone(),
                 Arc::clone(counters),
             )
             // Rules and their notification shortcut are set up at start for
@@ -705,7 +706,7 @@ mod run {
                 .and_then(|snapshot| {
                     Reconciler::start_with_live(
                         snapshot,
-                        StoreRows::new(producer.clone()),
+                        StoreRows::new(producer.clone()).with_filters(filters),
                         specs,
                         crate::pause_ctl::now_ticks,
                         Host::observer(bind),

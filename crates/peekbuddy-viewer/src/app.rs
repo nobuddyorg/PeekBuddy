@@ -491,6 +491,16 @@ impl ViewerApp {
                             }
                         }
                     }
+                    // Removing a watch can change the rules that name it
+                    // (#617): the panel and the settings form read them back.
+                    if ok
+                        && let Some(saved) = load_settings(&self.options.data_dir)
+                        && saved.rules != self.settings.rules
+                    {
+                        self.panel.rules.clone_from(&saved.rules);
+                        self.settings.rules.clone_from(&saved.rules);
+                        self.settings_screen.load(&self.settings);
+                    }
                     self.link.request_watches();
                 } else if self.settings_tag == Some(tag) {
                     self.settings_tag = None;
@@ -498,6 +508,7 @@ impl ViewerApp {
                     self.settings_screen.on_result(ok, &message, saved.as_ref());
                     if let (true, Some(saved)) = (ok, saved) {
                         self.theme_pending = Some(saved.general.theme);
+                        self.panel.rules.clone_from(&saved.rules);
                         self.settings = saved;
                     }
                 }
@@ -640,6 +651,7 @@ impl ViewerApp {
                             Some(&current),
                         );
                         self.theme_pending = Some(current.general.theme);
+                        self.panel.rules.clone_from(&current.rules);
                         self.settings = current;
                     }
                     Err(error) => self.settings_screen.on_result(
@@ -1372,7 +1384,7 @@ fn creator(
             link,
             view,
             tab: Tab::default(),
-            panel: WatchPanel::default(),
+            panel: WatchPanel::with_rules(settings.rules.clone()),
             changes,
             stats,
             marker_tags: std::collections::HashSet::new(),

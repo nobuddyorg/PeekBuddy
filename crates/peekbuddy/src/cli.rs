@@ -21,7 +21,29 @@ pub enum Role {
     /// Connect to the running engine's pipe and say hello (`--ipc-ping`);
     /// exits with the Windows error code on failure.
     Ping,
+    /// Print the usage and exit (`--help`, `-h`, `/?`).
+    Help,
+    /// Print the version and commit and exit (`--version`).
+    Version,
 }
+
+/// What `--help` prints, and what follows the reason of a refused command
+/// line (#627).
+pub const USAGE: &str = "\
+Usage: peekbuddy [--viewer | --diagnostics [--full] | --ipc-ping | --help | --version]
+
+  (no arguments)   run PeekBuddy: the engine with its tray icon
+  --viewer         open the PeekBuddy window
+  --diagnostics    print what support needs to know; --full adds paths
+  --ipc-ping       check that the engine answers on its pipe
+  --help, -h, /?   print this text
+  --version        print the version and the commit
+
+Exit codes: 0 done, 1 failed (see logs\\engine.log or logs\\viewer.log),
+2 command line refused, 3 viewer probe saw no window, 4 no engine is
+running (--ipc-ping), 5 access denied (--ipc-ping), other: a Windows error
+code. See docs/reference/cli.md.
+";
 
 /// A parsed command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +58,18 @@ pub struct Invocation {
     pub viewer_probe: Option<ViewerProbe>,
 }
 
+impl Invocation {
+    /// A role that takes no options.
+    fn only(role: Role) -> Self {
+        Self {
+            role,
+            engine: Options::default(),
+            full: false,
+            viewer_probe: None,
+        }
+    }
+}
+
 /// Why the command line was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -46,7 +80,7 @@ pub enum Error {
     /// A value that is not a whole number of seconds.
     BadSeconds(String),
     /// `--data-dir` is for tests and the perf harness: it needs `--headless`,
-    /// `--perf-probe`, `--ipc-ping` or `--viewer`.
+    /// `--perf-probe`, `--ipc-ping`, `--viewer` or `--diagnostics`.
     DataDirNeedsHeadless,
     /// `--perf-probe-out` without `--perf-probe`, or `--full` without
     /// `--diagnostics`.
@@ -63,7 +97,8 @@ impl std::fmt::Display for Error {
             Self::BadSeconds(value) => write!(f, "{value} is not a number of seconds"),
             Self::DataDirNeedsHeadless => write!(
                 f,
-                "--data-dir is only accepted with --headless, --perf-probe, --ipc-ping or --viewer"
+                "--data-dir is only accepted with --headless, --perf-probe, --ipc-ping, --viewer \
+                 or --diagnostics"
             ),
             Self::OrphanFlag(flag) => write!(f, "{flag} needs its command"),
             Self::RoleFlagsMixed => write!(
@@ -117,6 +152,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            // Asking for help or the version wins over anything else.
+            "--help" | "-h" | "/?" => return Ok(Invocation::only(Role::Help)),
+            "--version" => return Ok(Invocation::only(Role::Version)),
             "--viewer" => viewer = true,
             "--headless" => options.headless = true,
             "--tray" => options.tray = true,
@@ -173,6 +211,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
         && options.probe.is_none()
         && !ping
         && !viewer
+        && !diagnostics
     {
         return Err(Error::DataDirNeedsHeadless);
     }
@@ -183,19 +222,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation, Error
         (false, false, false) => Role::Engine,
         _ => return Err(Error::RoleFlagsMixed),
     };
-    // `--data-dir` selects which engine to ping; nothing else is allowed.
-    let ping_options = Options {
+    // `--data-dir` selects the engine a ping, the viewer or the diagnostics
+    // talk to (an isolated one); no other engine flag goes with those roles.
+    let isolated = Options {
         data_dir: options.data_dir.clone(),
         ..Options::default()
     };
-    if role == Role::Ping && options != ping_options {
-        return Err(Error::RoleFlagsMixed);
-    }
-    // The viewer takes `--data-dir` (an isolated engine's directory) too.
-    if role == Role::Viewer && options != ping_options {
-        return Err(Error::RoleFlagsMixed);
-    }
-    if !matches!(role, Role::Engine | Role::Ping | Role::Viewer) && options != Options::default() {
+    if role != Role::Engine && options != isolated {
         return Err(Error::RoleFlagsMixed);
     }
     Ok(Invocation {
@@ -221,6 +254,20 @@ mod tests {
         let invocation = parse(args(&[])).unwrap();
         assert_eq!(invocation.role, Role::Engine);
         assert!(!invocation.engine.headless);
+    }
+
+    /// #627: help and the version answer whatever else is on the line.
+    #[test]
+    fn help_and_version_are_roles_of_their_own() {
+        for help in ["--help", "-h", "/?"] {
+            assert_eq!(parse(args(&[help])).unwrap().role, Role::Help);
+        }
+        assert_eq!(
+            parse(args(&["--viewer", "--help"])).unwrap().role,
+            Role::Help
+        );
+        assert_eq!(parse(args(&["--version"])).unwrap().role, Role::Version);
+        assert!(super::USAGE.contains("--ipc-ping"));
     }
 
     #[test]
