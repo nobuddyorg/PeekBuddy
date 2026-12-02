@@ -44,6 +44,9 @@ pub struct TrayState {
     pub rate: f64,
     /// The watches, in settings order.
     pub watches: Vec<WatchEntry>,
+    /// What is wrong, in a few words, when something the user must fix is
+    /// (a settings file the engine cannot use, #618).
+    pub problem: Option<String>,
 }
 
 impl Default for TrayState {
@@ -52,6 +55,7 @@ impl Default for TrayState {
             health: Health::Live,
             rate: 0.0,
             watches: Vec::new(),
+            problem: None,
         }
     }
 }
@@ -126,10 +130,13 @@ pub fn truncate_units(text: &str, max_units: usize) -> String {
 }
 
 /// The tooltip: `PeekBuddy - Live - 1.2k ev/s` while events flow, `PeekBuddy -
-/// Live` when idle. Fits `szTip`.
+/// Live` when idle, `PeekBuddy - Problem - <what>` when the user must fix
+/// something. Fits `szTip`.
 #[must_use]
 pub fn tooltip(state: &TrayState) -> String {
-    let text = if state.rate >= 0.5 && state.health == Health::Live {
+    let text = if let Some(problem) = &state.problem {
+        format!("PeekBuddy - Problem - {problem}")
+    } else if state.rate >= 0.5 && state.health == Health::Live {
         format!(
             "PeekBuddy - {} - {}",
             state.health.word(),
@@ -276,8 +283,15 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
             enabled: true,
         })
         .collect();
-    vec![
-        open,
+    let mut items = vec![open];
+    // #618: what is wrong, first; it opens the folder with settings.toml.
+    if state.problem.is_some() {
+        items.push(item(
+            Command::OpenDataFolder,
+            "settings.toml has a problem: open the data folder",
+        ));
+    }
+    items.extend([
         MenuItem::Separator,
         pause,
         MenuItem::Submenu {
@@ -291,7 +305,8 @@ pub fn menu(state: &TrayState) -> Vec<MenuItem> {
         item(Command::OpenSettings, "Settings"),
         MenuItem::Separator,
         item(Command::Quit, "Quit"),
-    ]
+    ]);
+    items
 }
 
 /// The effects a tray command can have. The engine implements it with real
@@ -461,6 +476,7 @@ mod tests {
     fn state(health: Health, watches: &[(&str, bool)]) -> TrayState {
         TrayState {
             health,
+            problem: None,
             rate: 0.0,
             watches: watches
                 .iter()
@@ -523,6 +539,7 @@ mod tests {
             health: Health::Live,
             rate: 1.0e12,
             watches: Vec::new(),
+            problem: None,
         };
         assert!(tooltip(&long).encode_utf16().count() < TIP_UNITS);
         assert_eq!(truncate_units("", 0), "");
@@ -756,5 +773,33 @@ mod tests {
         let mut problem = self::state(Health::Problem, &[("A", false)]);
         super::dispatch(&mut problem, Command::PauseAll, &mut actions);
         assert_eq!(problem.health, Health::Problem);
+    }
+
+    /// #618: a settings problem is in the tooltip and on a menu line of its
+    /// own that opens the data folder.
+    #[test]
+    fn a_settings_problem_is_named_in_the_tooltip_and_the_menu() {
+        let mut broken = state(Health::Problem, &[]);
+        broken.problem = Some(String::from(
+            "settings.toml 3:1: unknown key `autostrat`, did you mean `autostart`?",
+        ));
+        let tip = tooltip(&broken);
+        assert!(
+            tip.starts_with("PeekBuddy - Problem - settings.toml 3:1"),
+            "{tip}"
+        );
+        assert!(tip.encode_utf16().count() < TIP_UNITS);
+        let items = menu(&broken);
+        assert!(matches!(
+            items.get(1),
+            Some(MenuItem::Item { id, label, .. })
+                if *id == Command::OpenDataFolder.id() && label.contains("settings.toml has a problem")
+        ));
+        // Without a problem the line is not there.
+        let fine = state(Health::Live, &[]);
+        assert!(!menu(&fine).iter().any(|item| matches!(
+            item,
+            MenuItem::Item { label, .. } if label.contains("has a problem")
+        )));
     }
 }

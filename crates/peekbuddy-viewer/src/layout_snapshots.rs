@@ -52,6 +52,7 @@ fn screen(log: &Arc<FakeLog>, look: Look) -> Harness<'static, Screen> {
             link: LinkState::Connected {
                 build: String::from("peekbuddy 0.0.0"),
             },
+            settings_problem: None,
         },
         tab: Tab::Log,
         view,
