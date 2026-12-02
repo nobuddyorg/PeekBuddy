@@ -366,6 +366,9 @@ pub struct LogView {
     /// The hidden count is to be asked for once the first page is on its
     /// way: it reads the whole log and must not go first (#658).
     hidden_due: bool,
+    /// A row menu asked for from the keyboard (#632): the menu key or
+    /// Shift+F10 on the cursor row.
+    key_menu: Option<KeyMenu>,
     /// The advanced row of the bar is open.
     more: bool,
     /// The text form being edited, and what is wrong with it.
@@ -502,6 +505,7 @@ impl LogView {
             reloading: false,
             hidden: None,
             hidden_due: false,
+            key_menu: None,
             more: false,
             text_error: None,
             range_from: String::new(),
@@ -1128,6 +1132,19 @@ impl LogView {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        // The menu key or Shift+F10 opens the cursor row's menu, as the
+        // right mouse button does (#632).
+        let menu = ctx.input(|input| {
+            input.key_pressed(egui::Key::Menu)
+                || (input.modifiers.shift && input.key_pressed(egui::Key::F10))
+        });
+        if menu && let Some(row) = self.selection.cursor() {
+            self.key_menu = Some(KeyMenu {
+                row,
+                at: None,
+                fresh: true,
+            });
+        }
         if ctx.input(|input| {
             input
                 .events
@@ -1685,6 +1702,7 @@ impl LogView {
             visible: &mut self.visible,
             frozen: self.reloading,
             action: &mut self.action,
+            key_menu: &mut self.key_menu,
             folds: &self.folds,
             toggle: &mut toggle,
             order: self.order,
@@ -1825,6 +1843,15 @@ fn span_menu(ui: &mut egui::Ui, span: &mut Span, custom: &mut bool) -> bool {
 }
 
 /// The table's delegate: borrows what a frame needs from the view.
+/// A row menu opened from the keyboard: for which row, where (fixed when it
+/// is first drawn), and whether it still has to be opened.
+#[derive(Debug, Clone, Copy)]
+struct KeyMenu {
+    row: u64,
+    at: Option<egui::Pos2>,
+    fresh: bool,
+}
+
 struct Grid<'a> {
     timeline: &'a mut Timeline<GridRow>,
     worker: &'a Worker,
@@ -1839,6 +1866,8 @@ struct Grid<'a> {
     frozen: bool,
     /// Where a context menu leaves what the user asked for.
     action: &'a mut Option<RowAction>,
+    /// A row menu opened from the keyboard.
+    key_menu: &'a mut Option<KeyMenu>,
     /// The groups folded in the held rows (none in the raw view).
     folds: &'a Folds,
     /// The head whose group the user opened or closed.
@@ -1850,6 +1879,65 @@ struct Grid<'a> {
     /// The grid is being scrolled to the newest row this frame: do not read
     /// the position before the scroll as the user leaving it.
     pinned: bool,
+}
+
+impl Grid<'_> {
+    /// What the row menu of `cell` needs: whether the keyboard opened it,
+    /// and how many rows are selected and held.
+    fn menu_facts(&self, cell: &CellInfo) -> MenuFacts {
+        let range = self.selection.range();
+        MenuFacts {
+            keyed: cell.col_nr == 0
+                && self
+                    .key_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.row == cell.row_nr),
+            many: range
+                .as_ref()
+                .map_or(1, |range| range.end() - range.start() + 1),
+            held: range.as_ref().map_or(1, |range| {
+                held_in(range, self.timeline.top(), self.timeline.len())
+            }),
+        }
+    }
+}
+
+/// What a row menu needs to know about the selection.
+struct MenuFacts {
+    /// The cell is in the first column of the cursor row.
+    keyed: bool,
+    /// Rows selected, and of them held in memory.
+    many: u64,
+    held: u64,
+}
+
+/// The row menu of a cell: on the right mouse button, or from the keyboard
+/// on the cursor row (#632), at the row since there is no pointer position
+/// to open it at.
+fn row_menu_popup(
+    response: &egui::Response,
+    row: &GridRow,
+    facts: &MenuFacts,
+    action: &mut Option<RowAction>,
+    key_menu: &mut Option<KeyMenu>,
+) {
+    let mut popup = egui::Popup::context_menu(response);
+    if facts.keyed
+        && let Some(menu) = key_menu.as_mut()
+    {
+        popup = popup.at_position(*menu.at.get_or_insert(response.rect.left_bottom()));
+        if std::mem::take(&mut menu.fresh) {
+            popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
+        }
+    }
+    let shown = popup.show(|ui| {
+        if let Some(chosen) = row_menu(ui, row, facts.many, facts.held) {
+            *action = Some(chosen);
+        }
+    });
+    if facts.keyed && shown.is_none() {
+        *key_menu = None;
+    }
 }
 
 fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {
@@ -2002,18 +2090,8 @@ impl TableDelegate for Grid<'_> {
         if response.secondary_clicked() && !self.selection.contains(cell.row_nr) {
             self.selection.click(cell.row_nr, false);
         }
-        let range = self.selection.range();
-        let many = range
-            .as_ref()
-            .map_or(1, |range| range.end() - range.start() + 1);
-        response.context_menu(|ui| {
-            let held = range.as_ref().map_or(1, |range| {
-                held_in(range, self.timeline.top(), self.timeline.len())
-            });
-            if let Some(action) = row_menu(ui, row, many, held) {
-                *self.action = Some(action);
-            }
-        });
+        let facts = self.menu_facts(cell);
+        row_menu_popup(&response, row, &facts, self.action, self.key_menu);
     }
 
     fn default_row_height(&self) -> f32 {

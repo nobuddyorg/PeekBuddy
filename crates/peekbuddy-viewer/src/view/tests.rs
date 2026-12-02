@@ -1459,3 +1459,27 @@ fn relative_spans_say_where_they_start_and_today_rolls_over() {
     settle(&mut harness);
     assert_eq!(harness.state().view.filter.time.from, Some(today + DAY));
 }
+
+/// #632: the menu key and Shift+F10 open the cursor row's menu; Esc closes
+/// it and leaves the search alone (#638).
+#[test]
+fn the_row_menu_opens_from_the_keyboard() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness.key_press(egui::Key::ArrowDown);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Copy path").is_none());
+    harness.key_press(egui::Key::Menu);
+    harness.run_steps(3);
+    harness.get_by_label("Copy path");
+    harness.key_press(egui::Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Copy path").is_none());
+    harness.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    harness.run_steps(3);
+    harness.get_by_label("Copy path");
+    harness.get_by_label("Show in Explorer").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Copy path").is_none());
+}
