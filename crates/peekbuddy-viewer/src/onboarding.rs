@@ -252,9 +252,9 @@ impl Onboarding {
             ui.label("No folder is watched yet. Add one in the Watches tab whenever you like.");
         } else {
             ui.label(format!(
-                "{} folder{} will be recorded once PeekBuddy's engine has started with them.",
+                "{} folder{} recorded from now on.",
                 watches.len(),
-                if watches.len() == 1 { "" } else { "s" }
+                if watches.len() == 1 { " is" } else { "s are" }
             ));
         }
         ui.label("The log opens next; new changes appear at the top as they happen.");

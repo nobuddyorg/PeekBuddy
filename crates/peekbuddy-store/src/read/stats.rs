@@ -72,6 +72,33 @@ fn root_text(conn: &Connection, id: i64) -> String {
 }
 
 impl Reader {
+    /// The oldest hour (FILETIME ticks) the stats tables count events in:
+    /// where the Stats tab's **Earlier hour** stops (#641). `None` without
+    /// any.
+    ///
+    /// # Errors
+    ///
+    /// The catalog's error; a segment that cannot be read is skipped.
+    pub fn oldest_hour(&self) -> Result<Option<i64>, CatalogError> {
+        let catalog = Catalog::open_for_reading(&self.dir.join("catalog.db"))?;
+        for segment in catalog.list()? {
+            let Ok(conn) = Connection::open_with_flags(
+                self.dir.join(&segment.file),
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) else {
+                continue;
+            };
+            // The first column of the primary key: one lookup, not a scan.
+            let oldest: Option<i64> = conn
+                .query_row("SELECT min(hour_ts) FROM stats", [], |row| row.get(0))
+                .unwrap_or(None);
+            if oldest.is_some() {
+                return Ok(oldest);
+            }
+        }
+        Ok(None)
+    }
+
     /// Events per hour and root since `from_hour` (FILETIME ticks), oldest
     /// first. A segment from before the table existed, or one that cannot be
     /// opened, adds nothing.

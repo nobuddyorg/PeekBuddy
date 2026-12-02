@@ -346,11 +346,15 @@ impl<R: Identified> Timeline<R> {
         self.revision += 1;
     }
 
-    /// Whether `total` is an estimate (a filtered view that is still being
-    /// read, or a view with hidden rows).
+    /// Whether `total` is an estimate: a filtered view, or one with hidden
+    /// rows, that is not held from end to end. A view whose every row is
+    /// held counts exactly what it holds (#644).
     #[must_use]
-    pub const fn is_estimate(&self) -> bool {
-        !self.exact
+    pub fn is_estimate(&self) -> bool {
+        let whole = self.at_newest
+            && self.at_oldest
+            && u64::try_from(self.rows.len()).is_ok_and(|held| held == self.total);
+        !self.exact && !whole
     }
 
     /// Whether the island starts at the newest row.

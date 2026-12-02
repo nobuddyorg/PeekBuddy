@@ -356,3 +356,80 @@ fn the_remove_question_names_the_rules_that_name_the_watch() {
     harness.get_by_label_contains("deletes the rule \"config changed\"");
     assert!(harness.query_by_label_contains("unrelated").is_none());
 }
+
+/// #642: a long path is cut to the space the row has; Resume and Remove stay
+/// inside the panel and off the path, which keeps its full text in the
+/// tooltip and the accessible name.
+#[test]
+fn a_long_path_leaves_the_buttons_inside_the_row() {
+    let long = format!(r"C:\{}\last", "a-rather-long-folder-name".repeat(5));
+    assert!(long.len() > 130);
+    let mut paused = watch("w", &long, WatchState::SuspendedByUser, true);
+    paused.recursive = false;
+    paused.missed_while_paused = 12;
+    let mut panel = WatchPanel::default();
+    panel.set_watches(vec![paused]);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(640.0, 400.0))
+        .build_ui_state(
+            |ui, (panel, taken): &mut State| {
+                taken.extend(panel.show(ui));
+            },
+            (panel, Vec::new()),
+        );
+    harness.run();
+    let path = harness.get_by_label(long.as_str()).rect();
+    for button in [
+        format!("Resume the watch on {long}"),
+        format!("Remove the watch on {long}"),
+    ] {
+        let rect = harness.get_by_label(button.as_str()).rect();
+        assert!(rect.max.x <= 640.0, "{button}: {rect:?}");
+        assert!(!rect.intersects(path), "{button}: {rect:?} over {path:?}");
+    }
+    assert!(path.max.x <= 640.0, "{path:?}");
+}
+
+/// #643: without an engine the saved watches are listed as not recording;
+/// the panel does not say that nothing is watched, and no row says Live.
+#[test]
+fn without_an_engine_the_saved_watches_are_listed_as_not_recording() {
+    let saved = [peekbuddy_core::settings::Watch {
+        id: String::from("docs"),
+        path: String::from(r"C:\Users\me\Documents"),
+        ..peekbuddy_core::settings::Watch::default()
+    }];
+    let mut panel = WatchPanel::default();
+    panel.set_watches(vec![watch(
+        "docs",
+        r"C:\Users\me\Documents",
+        WatchState::Live,
+        true,
+    )]);
+    panel.set_offline(&saved);
+    let mut harness = Harness::new_ui_state(
+        |ui, (panel, taken): &mut State| {
+            taken.extend(panel.show(ui));
+        },
+        (panel, Vec::new()),
+    );
+    harness.run();
+    harness.get_by_label(r"C:\Users\me\Documents");
+    harness.get_by_label("Not recording");
+    assert!(harness.query_by_label("Live").is_none());
+    assert!(
+        harness
+            .query_by_label_contains("Nothing is watched")
+            .is_none()
+    );
+    assert!(harness.query_by_label_contains("Restart engine").is_none());
+    // The engine is back: its list replaces the saved one.
+    harness.state_mut().0.set_watches(vec![watch(
+        "docs",
+        r"C:\Users\me\Documents",
+        WatchState::Live,
+        true,
+    )]);
+    harness.run();
+    harness.get_by_label("Live");
+}
