@@ -317,6 +317,24 @@ pub fn forward_show_viewer(name: &str, exe: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Asks the engine on pipe `name` for its watches (`--diagnostics`, #628).
+///
+/// # Errors
+///
+/// The pipe error, or an unexpected answer.
+pub fn list_watches_of(name: &str, exe: &Path) -> std::io::Result<Vec<WatchInfo>> {
+    let mut client = PipeClient::connect(name, Some(exe), Duration::from_secs(3))?;
+    client.send(&hello())?;
+    let _ = client.receive()?;
+    client.send(&Message::ListWatches)?;
+    match client.receive()? {
+        Some(Message::WatchList(list)) => Ok(list),
+        other => Err(std::io::Error::other(format!(
+            "unexpected answer {other:?}"
+        ))),
+    }
+}
+
 /// `peekbuddy --ipc-ping`: connects, says hello, expects hello back.
 ///
 /// # Errors

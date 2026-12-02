@@ -217,8 +217,9 @@ validates, writes it atomically and answers; a refusal is shown under the form
 and next to the field it names, and nothing changes. Without an engine the
 viewer validates with the same code and writes the file itself. **Copy
 diagnostics...** runs `peekbuddy --diagnostics` and shows the text in a
-preview before anything can be copied, because it contains the watched paths;
-nothing is sent anywhere.
+preview before anything can be copied, so you see what you would share (the
+watches' states and the store's size, without the watched paths, which only
+`--full` prints); nothing is sent anywhere.
 
 The first-run screens (welcome and the privacy statement, folders and
 presets, where the tray icon went, autostart, done) are shown when nothing is
