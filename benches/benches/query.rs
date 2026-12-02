@@ -14,6 +14,9 @@
 //! | `query/fts_lookup_10m` | 10M | `bench.query.fts_lookup_10m` |
 //! | `query/subtree_resolve_10m` | 10M | `bench.query.subtree_resolve_10m` |
 //! | `query/regex_post_filter_1m` | 1M | `bench.query.regex_post_filter_1m` |
+//! | `query/regex_post_filter_1m_pages` | 1M | `bench.query.regex_post_filter_1m_pages` |
+//! | `query/hidden_count_1m` | 1M | `bench.query.hidden_count_1m` |
+//! | `query/hidden_count_10m` | 10M | `bench.query.hidden_count_10m` |
 //! | `query/filtered_first_1m` | 1M | `bench.query.filtered_first_1m` (<= 100 ms) |
 //! | `query/changes_since_1m` | 1M | `bench.query.changes_since_1m` (<= 2 s) |
 
@@ -94,6 +97,21 @@ fn export_all(
     let _ = std::fs::remove_file(&target);
 }
 
+/// The "N hidden" count of the default view over the whole log (#658).
+fn hidden_count(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    reader: &Reader,
+    cancel: &CancelFlag,
+    name: &str,
+) {
+    let view = Filter::default_view();
+    group.throughput(Throughput::Elements(1));
+    group.sample_size(10);
+    group.bench_function(name, |b| {
+        b.iter(|| reader.hidden(&view, cancel));
+    });
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "a list of benches, one after the other"
@@ -146,6 +164,7 @@ fn main() {
         group.bench_function("subtree_resolve_10m", |b| {
             b.iter(|| reader.page(&subtree, &cancel));
         });
+        hidden_count(&mut group, &reader, &cancel, "hidden_count_10m");
     }
 
     if rows <= 2_000_000 {
@@ -176,6 +195,25 @@ fn main() {
                     }
                 });
             });
+            // The same scan over one `Pages`, as the viewer's worker reads a
+            // job since #663: the catalog and the segment stay open.
+            group.bench_function("regex_post_filter_1m_pages", |b| {
+                b.iter(|| {
+                    let mut pages = reader.pages();
+                    let mut cursor = None;
+                    loop {
+                        let Ok(page) = pages.page(&page_request(cursor, filter.clone()), &cancel)
+                        else {
+                            return 0;
+                        };
+                        match page.resume {
+                            Some(next) => cursor = Some(next),
+                            None => return page.scanned,
+                        }
+                    }
+                });
+            });
+            hidden_count(&mut group, &reader, &cancel, "hidden_count_1m");
             changes_since(&mut group, &reader, &cancel, rows);
             export_all(&mut group, &reader, &cancel, rows, &dir);
             // Time to the first filtered rows with a glob that one row in a

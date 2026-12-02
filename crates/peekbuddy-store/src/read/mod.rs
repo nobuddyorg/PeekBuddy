@@ -206,9 +206,9 @@ impl Reader {
     }
 
     /// How many rows the filter hides (`filter.hide`) that pass everything
-    /// else in it: the "N hidden" of the view. One `COUNT` per segment; the
-    /// cancel flag is checked between segments, and a cancelled count is
-    /// `None`.
+    /// else in it: the "N hidden" of the view. One `COUNT` per segment, which
+    /// a cancel stops within a few thousand SQLite steps; a cancelled count
+    /// is `None`.
     ///
     /// # Errors
     ///
@@ -218,21 +218,92 @@ impl Reader {
         filter: &Filter,
         cancel: &CancelFlag,
     ) -> Result<Option<u64>, CatalogError> {
+        let mut progress = HiddenCount::default();
+        let flag = cancel.clone();
+        let done = self.hidden_until(filter, &mut progress, move || flag.is_cancelled())?;
+        Ok(done.then(|| progress.total()))
+    }
+
+    /// Counts like [`Reader::hidden`], going on from `progress` (#658):
+    /// segments already in it are not counted again. `stop` is asked between
+    /// segments and every [`STOP_CHECK_STEPS`] SQLite steps inside one; when
+    /// it says so, the count of that segment is dropped and the call returns
+    /// `false`, so the next call starts that segment again. `true` when every
+    /// segment is counted.
+    ///
+    /// The viewer's worker stops the count whenever another job is waiting,
+    /// so a page is never queued behind it.
+    ///
+    /// # Errors
+    ///
+    /// SQLite's error, or the catalog's.
+    pub fn hidden_until<F>(
+        &self,
+        filter: &Filter,
+        progress: &mut HiddenCount,
+        stop: F,
+    ) -> Result<bool, CatalogError>
+    where
+        F: Fn() -> bool + Clone + Send + 'static,
+    {
         let catalog = Catalog::open_for_reading(&self.dir.join("catalog.db"))?;
-        let mut total = 0_u64;
         for segment in catalog.list()? {
-            if cancel.is_cancelled() {
-                return Ok(None);
+            if progress.counted.contains(&segment.file) {
+                continue;
+            }
+            if stop() {
+                return Ok(false);
             }
             let path = self.dir.join(&segment.file);
-            let Ok(conn) = open_segment(&path) else {
+            let Ok(mut conn) = open_segment(&path) else {
                 continue;
             };
-            if let Some(query) = SegmentQuery::hidden(&conn, filter)? {
-                total = total.saturating_add(query.count(&conn)?);
-            }
+            let count = match SegmentQuery::hidden(&conn, filter)? {
+                None => 0,
+                Some(query) => {
+                    conn.progress_handler(STOP_CHECK_STEPS, Some(stop.clone()))?;
+                    match query.count(&conn) {
+                        Ok(count) => count,
+                        Err(rusqlite::Error::SqliteFailure(error, _))
+                            if error.code == rusqlite::ErrorCode::OperationInterrupted =>
+                        {
+                            return Ok(false);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            };
+            progress.total = progress.total.saturating_add(count);
+            progress.counted.push(segment.file);
         }
-        Ok(Some(total))
+        Ok(true)
+    }
+}
+
+/// How often SQLite asks the `stop` of [`Reader::hidden_until`], in virtual
+/// machine steps: a few hundred microseconds of a count.
+pub const STOP_CHECK_STEPS: i32 = 10_000;
+
+/// A count of hidden rows that can stop and go on (#658): the segments
+/// counted so far and their sum.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HiddenCount {
+    counted: Vec<String>,
+    total: u64,
+}
+
+impl HiddenCount {
+    /// The rows counted so far.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Records `rows` hidden rows in `segment` as counted: for sources that
+    /// count some other way (the viewer's in-memory test log).
+    pub fn add(&mut self, segment: &str, rows: u64) {
+        self.total = self.total.saturating_add(rows);
+        self.counted.push(segment.to_owned());
     }
 }
 

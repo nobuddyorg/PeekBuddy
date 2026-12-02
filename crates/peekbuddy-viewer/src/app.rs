@@ -154,6 +154,9 @@ struct ProbeReport {
     first_frame_us: Option<u64>,
     idle_seconds: u64,
     idle_frames: Option<u64>,
+    /// CPU time the process used in the idle window, in ms (#653): a worker
+    /// that polls without a pause shows here and not in the frames.
+    idle_cpu_ms: Option<u64>,
     adapter: Option<Adapter>,
     /// Who asked for the frames painted in the idle window, with counts
     /// (`file:line reason`): when a frame is painted that should not be, this
@@ -238,13 +241,14 @@ impl ProbeReport {
         );
         format!(
             "{{\"role\":\"viewer\",\"frames\":{frames},\"first_frame_us\":{},\
-             \"idle_seconds\":{},\"idle_frames\":{},\"adapter\":{name},\
+             \"idle_seconds\":{},\"idle_frames\":{},\"idle_cpu_ms\":{},\"adapter\":{name},\
              \"backend\":{backend},\"device_type\":{device},\"causes\":{causes},\
              \"scroll\":{scroll}}}\n",
             number(self.first_frame_us),
             self.idle_seconds,
             self.idle_frames
                 .map_or(String::from("null"), |frames| frames.to_string()),
+            number(self.idle_cpu_ms),
         )
     }
 }
@@ -407,8 +411,11 @@ impl ViewerApp {
                         self.restart_due = None;
                         self.link.request_watches();
                     }
-                    LinkState::Gone if self.panel.restarting => {
-                        self.restart_due = Some(Instant::now() + RESTART_DELAY);
+                    LinkState::Gone => {
+                        if self.panel.restarting {
+                            self.restart_due = Some(Instant::now() + RESTART_DELAY);
+                        }
+                        self.panel.set_offline(&self.settings.watches);
                     }
                     _ => {}
                 }
@@ -444,11 +451,19 @@ impl ViewerApp {
                     if let (true, Some(saved)) = (ok, saved) {
                         self.theme_pending = Some(saved.general.theme);
                         self.panel.rules.clone_from(&saved.rules);
+                        // Markers near their deletion follow the new cap (#643).
+                        self.changes.set_max_age_days(saved.store.max_age_days);
                         self.settings = saved;
                     }
                 }
             }
-            LinkEvent::Watches(list) => self.panel.set_watches(list),
+            LinkEvent::Watches(list) => {
+                // The Log's Watch filter offers a folder added a moment ago
+                // (#643).
+                self.view
+                    .set_roots(list.iter().map(|watch| watch.path.clone()).collect());
+                self.panel.set_watches(list);
+            }
             LinkEvent::Pushed(_) => {}
         }
     }
@@ -1110,14 +1125,17 @@ fn spawn_probe(
             return;
         }
         let before = frames.load(Ordering::Relaxed);
+        let cpu_before = peekbuddy_win::perf::process_cpu_us();
         idle_window.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_secs(seconds));
         idle_window.store(false, Ordering::Relaxed);
         let after = frames.load(Ordering::Relaxed);
+        let cpu_after = peekbuddy_win::perf::process_cpu_us();
         {
             let mut report = report.lock().unwrap_or_else(PoisonError::into_inner);
             report.idle_seconds = seconds;
             report.idle_frames = Some(after.saturating_sub(before));
+            report.idle_cpu_ms = Some(cpu_after.saturating_sub(cpu_before) / 1_000);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     });
@@ -1354,6 +1372,7 @@ mod tests {
             first_frame_us: Some(123_456),
             idle_seconds: 10,
             idle_frames: Some(0),
+            idle_cpu_ms: Some(12),
             adapter: Some(Adapter {
                 name: String::from("Microsoft \"Basic\" Render Driver"),
                 backend: String::from("Dx12"),
@@ -1369,6 +1388,7 @@ mod tests {
         assert!(json.contains("\"frames\":7"), "{json}");
         assert!(json.contains("\"first_frame_us\":123456"), "{json}");
         assert!(json.contains("\"idle_frames\":0"), "{json}");
+        assert!(json.contains("\"idle_cpu_ms\":12"), "{json}");
         assert!(json.contains("\"backend\":\"Dx12\""), "{json}");
         assert!(json.contains("\\\"Basic\\\""), "{json}");
         assert!(

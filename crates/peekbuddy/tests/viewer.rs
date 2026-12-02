@@ -205,3 +205,34 @@ fn a_second_launch_exits_zero_and_there_is_never_a_second_window() {
     first.kill().unwrap();
     first.wait().unwrap();
 }
+
+/// #653: a viewer left alone on a log of more than a page of rows uses
+/// almost no CPU. Its tail worker used to poll without a pause from the
+/// first newest page on, a full core until the next event (budget
+/// `viewer.idle_cpu`). Synthetic events need the `test-panic` build.
+#[cfg(feature = "test-panic")]
+#[test]
+fn an_idle_viewer_on_a_long_log_uses_almost_no_cpu() {
+    let dir = TestDir::new("viewer-idle-cpu").unwrap();
+    let status = Command::new(EXE)
+        .args([
+            "--perf-probe",
+            "0",
+            "--synthetic-events",
+            "1000",
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
+    let (status, report) = probe(dir.path(), 10, false);
+    assert!(status.success(), "{status:?} {report}");
+    let report = parse(&report);
+    let cpu = report["idle_cpu_ms"].as_u64().unwrap();
+    // The number goes into the test log, for the trend.
+    eprintln!("viewer.idle_cpu: {cpu} ms");
+    // 10 s of a busy core would be 10 000 ms.
+    assert!(cpu <= 1_000, "{cpu} ms of CPU in 10 s idle: {report}");
+}

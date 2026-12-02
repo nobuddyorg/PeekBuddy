@@ -262,7 +262,12 @@ impl PageSource for Broken {
         Err(String::from("catalog.db is damaged"))
     }
 
-    fn hidden(&self, _: &Filter, _: &CancelFlag) -> Result<Option<u64>, String> {
+    fn hidden(
+        &self,
+        _: &Filter,
+        _: &mut crate::source::HiddenCount,
+        _: crate::source::Stop,
+    ) -> Result<bool, String> {
         Err(String::from("no"))
     }
 }
@@ -327,6 +332,26 @@ fn the_default_view_filter_does_not_break_the_grid() {
     });
     harness.step();
     harness.get_by_label("about 1 950 events");
+}
+
+/// #658: the hidden count reads the whole log, so the first page is asked
+/// for before it.
+#[test]
+fn the_first_page_is_asked_for_before_the_hidden_count() {
+    let log = FakeLog::new(2_000);
+    log.set_hidden(50);
+    log.slow_hidden(Duration::from_millis(200));
+    let mut harness = app(
+        Arc::clone(&log) as Arc<dyn PageSource>,
+        FilterSpec::default(),
+        &["path"],
+    );
+    until(&mut harness, "the hidden count", |v| {
+        v.held_rows() == PAGE && v.timeline.total() == 1_950
+    });
+    let order = log.order();
+    assert_eq!(order.first(), Some(&"page"), "{order:?}");
+    assert!(order.contains(&"hidden"), "{order:?}");
 }
 
 #[test]
@@ -1194,4 +1219,29 @@ fn end_in_the_compact_grid_lands_on_a_row_that_is_shown() {
     // of the log, not thrown back to the top.
     let cursor = harness.state().view.selection.cursor();
     assert!(cursor.is_some_and(|at| at > 9_900), "{cursor:?}");
+}
+
+/// #644: a log that is held from end to end counts exactly, even in the
+/// default view, which hides cloud churn.
+#[test]
+fn a_fully_loaded_log_says_its_exact_count() {
+    let log = FakeLog::new(20);
+    let mut harness = log_app(&log);
+    until(&mut harness, "all rows", |v| v.held_rows() == 20);
+    harness.step();
+    harness.get_by_label("20 events");
+    assert!(harness.query_by_label("about 20 events").is_none());
+}
+
+/// #643: the Watch filter takes the roots the engine reports now.
+#[test]
+fn the_watch_roots_follow_the_engine() {
+    let log = FakeLog::new(20);
+    let mut harness = log_app(&log);
+    harness.step();
+    harness
+        .state_mut()
+        .view
+        .set_roots(vec![String::from(r"C:\w"), String::from(r"D:\new")]);
+    assert_eq!(harness.state().view.roots, [r"C:\w", r"D:\new"]);
 }
