@@ -32,7 +32,7 @@ use egui_table::{
 use peekbuddy_core::event::Flags;
 use peekbuddy_core::query::{CancelFlag, Filter};
 
-use crate::compact::{Fold, Folds};
+use crate::compact::{Fold, Folds, LiveFolds};
 use crate::debounce::{DELAY, Debounce};
 use crate::filterspec::{
     Chip, Field, FilterSpec, PatternKind, Span, SpecError, format_local_time, parse_local_time,
@@ -411,6 +411,8 @@ pub struct LogView {
     /// Bumped when `expanded` changes.
     expanded_gen: u64,
     folds: Folds,
+    /// The deriver of the held rows, fed as rows arrive (#659).
+    live_folds: Option<LiveFolds>,
     /// What `folds` was made from: timeline revision, mode, `expanded_gen`.
     folds_key: Option<(u64, bool, u64)>,
     /// Which end of the log the grid starts at (F5).
@@ -546,6 +548,7 @@ impl LogView {
             expanded: BTreeSet::new(),
             expanded_gen: 0,
             folds: Folds::default(),
+            live_folds: None,
             folds_key: None,
             order: Order::default(),
             pin_follow: false,
@@ -1771,14 +1774,23 @@ impl LogView {
             return;
         }
         self.folds = if self.compact {
-            Folds::build_ordered(
+            LiveFolds::update(
+                &mut self.live_folds,
                 self.timeline.iter(),
-                self.timeline.display_top(),
-                &self.expanded,
-                self.timeline.order(),
-                self.coalesce_ms,
-            )
+                (self.generation, self.coalesce_ms),
+            );
+            self.live_folds
+                .as_ref()
+                .map_or_else(Folds::default, |live| {
+                    live.folds(
+                        self.timeline.iter(),
+                        self.timeline.display_top(),
+                        &self.expanded,
+                        self.timeline.order(),
+                    )
+                })
         } else {
+            self.live_folds = None;
             Folds::default()
         };
         // Only the heads that are still there stay opened.
