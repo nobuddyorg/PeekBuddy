@@ -56,6 +56,15 @@ fn ctl(tag: &str, watches: Vec<Watch>, writable: bool) -> (Arc<PauseCtl>, Rows, 
 }
 
 fn ctl_of(tag: &str, settings: Settings, writable: bool) -> (Arc<PauseCtl>, Rows, PathBuf) {
+    ctl_at(tag, settings, writable, || (1, 2))
+}
+
+fn ctl_at(
+    tag: &str,
+    settings: Settings,
+    writable: bool,
+    clock: Clock,
+) -> (Arc<PauseCtl>, Rows, PathBuf) {
     let path = temp(tag);
     std::fs::write(&path, to_toml(&settings).unwrap()).unwrap();
     let rows = Rows::default();
@@ -68,7 +77,7 @@ fn ctl_of(tag: &str, settings: Settings, writable: bool) -> (Arc<PauseCtl>, Rows
             crate::settings::State::TooNew { version: 2 }.refusal()
         },
         Box::new(rows.clone()),
-        || (1, 2),
+        clock,
     );
     (ctl, rows, path)
 }
@@ -106,6 +115,46 @@ fn pause_all_and_resume_all_write_one_row_per_watch_with_the_missed_count() {
     assert_eq!(states.get(3), Some(&(1, WatchState::Live, 3)));
     // A global pause is not persisted.
     assert!(reload(&path).watches.iter().all(|w| w.enabled));
+}
+
+/// The clock of the timed pause test, in FILETIME ticks.
+static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000);
+
+fn test_clock() -> (u64, u64) {
+    (NOW.load(std::sync::atomic::Ordering::SeqCst), 0)
+}
+
+/// #648: a timed pause resumes once its time is up, with the usual `Live`
+/// rows and what was missed meanwhile; a pause until resumed has no end.
+#[test]
+fn a_timed_pause_resumes_when_the_time_is_up_with_the_missed_count() {
+    let settings = Settings {
+        watches: vec![watch("a", true), watch("b", true)],
+        ..Settings::default()
+    };
+    let (ctl, rows, _) = ctl_at("timed", settings, true, test_clock);
+    ctl.pause_all_for(60);
+    let until = 1_000 + 60 * 10_000_000;
+    assert_eq!(ctl.paused_until(), Some(until));
+    ctl.pause().note_missed(RootIdx(1));
+    ctl.pause().note_missed(RootIdx(1));
+    NOW.store(until - 1, std::sync::atomic::Ordering::SeqCst);
+    assert!(!ctl.resume_if_due(), "not yet");
+    assert_eq!(rows.states().len(), 2, "only the two pause rows");
+    NOW.store(until, std::sync::atomic::Ordering::SeqCst);
+    assert!(ctl.resume_if_due());
+    let states = rows.states();
+    assert_eq!(states.get(2), Some(&(0, WatchState::Live, 0)));
+    assert_eq!(states.get(3), Some(&(1, WatchState::Live, 2)));
+    assert_eq!(ctl.paused_until(), None);
+    assert!(!ctl.resume_if_due(), "once");
+    // A pause until resumed has no end, and a resume clears a timed one.
+    ctl.pause_all();
+    assert_eq!(ctl.paused_until(), None);
+    ctl.pause_all_for(1);
+    assert!(ctl.paused_until().is_some());
+    ctl.resume_all();
+    assert_eq!(ctl.paused_until(), None);
 }
 
 #[test]

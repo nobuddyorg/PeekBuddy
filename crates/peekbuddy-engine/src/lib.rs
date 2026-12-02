@@ -333,9 +333,12 @@ mod run {
         let hidden = create_window(
             &names.window_class,
             Rc::clone(&shutdown),
-            Rc::clone(&tray_cell),
+            (Rc::clone(&tray_cell), Arc::clone(&pause)),
             (timer_switches, timer_sample),
         )?;
+        // Threads post their refreshes here, with a tray or without one: a
+        // timed pause from the pipe arms its timer on this window (#648).
+        crate::tray_win::bind_refresh(hidden.handle());
         close_on_outside_events(options, &data, &hidden)?;
         start_ipc(
             options,
@@ -415,14 +418,16 @@ mod run {
         probe.then(|| crate::sample::take(&mut switches.borrow_mut()))
     }
 
-    /// The hidden window and the dispatch of its events: tray, shutdown and
-    /// the probe's closing sample.
+    /// The hidden window and the dispatch of its events: tray, shutdown, the
+    /// end of a timed pause and the probe's closing sample.
     fn create_window(
         class: &str,
         shutdown: Rc<RefCell<Shutdown>>,
-        tray: SharedTray,
+        (tray, pause): (SharedTray, Arc<crate::pause_ctl::PauseCtl>),
         (switches, sample): (Rc<RefCell<ContextSwitches>>, Rc<RefCell<Option<Sample>>>),
     ) -> std::io::Result<HiddenWindow> {
+        // The end of the timed pause the timer is armed for, if any.
+        let mut armed: Option<u64> = None;
         HiddenWindow::create(class, move |event, window| match event {
             WindowEvent::TraySelect
             | WindowEvent::TrayMenu
@@ -432,12 +437,22 @@ mod run {
                 if let Some(tray) = tray.borrow_mut().as_mut() {
                     tray.handle(event, window);
                 }
+                // A pause for a while, from the menu or a pipe command (which
+                // posts a refresh), arms the timer that ends it.
+                arm_resume(&pause, window, &mut armed);
             }
             WindowEvent::Close => shutdown.borrow_mut().run(Reason::Quit),
-            // The probe's one-shot exit timer.
+            // A timed pause is over (#648), or the probe's one-shot exit.
             WindowEvent::Timer => {
-                *sample.borrow_mut() = Some(crate::sample::take(&mut switches.borrow_mut()));
-                let _ = window.post_close();
+                if armed.take().is_some() {
+                    if pause.resume_if_due() {
+                        crate::tray_win::request_refresh();
+                    }
+                    arm_resume(&pause, window, &mut armed);
+                } else {
+                    *sample.borrow_mut() = Some(crate::sample::take(&mut switches.borrow_mut()));
+                    let _ = window.post_close();
+                }
             }
             WindowEvent::EndSession { ending: true } => {
                 shutdown.borrow_mut().run(Reason::EndSession);
@@ -474,6 +489,32 @@ mod run {
         });
         steps.register(Stage::CloseDatabase, move |_| store.borrow_mut().release());
         Ok(producer)
+    }
+
+    /// Arms the one-shot timer for the end of a timed pause, unless it is
+    /// armed for it already. Nothing is armed while no timed pause runs
+    /// (F6: no idle timer).
+    fn arm_resume(
+        pause: &crate::pause_ctl::PauseCtl,
+        window: peekbuddy_win::window::WindowHandle,
+        armed: &mut Option<u64>,
+    ) {
+        let Some(until) = pause.paused_until() else {
+            return;
+        };
+        if *armed == Some(until) {
+            return;
+        }
+        let (now, _) = crate::pause_ctl::now_ticks();
+        // FILETIME ticks are 100 ns; a millisecond more, so the timer never
+        // fires before the end.
+        let millis = until.saturating_sub(now) / 10_000 + 1;
+        if window
+            .set_one_shot_timer(u32::try_from(millis).unwrap_or(u32::MAX))
+            .is_ok()
+        {
+            *armed = Some(until);
+        }
     }
 
     /// `--perf-probe`: exit right away for 0 seconds, else after the timer.
@@ -930,6 +971,7 @@ Another PeekBuddy engine of this user owns it, or another program created it fir
                 rate: 0.0,
                 watches,
                 problem: loaded.state.problem(),
+                paused_until: None,
             },
         )
         .with_notes(loaded.state.problem(), crashed);

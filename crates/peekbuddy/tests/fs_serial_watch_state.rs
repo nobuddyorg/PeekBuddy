@@ -658,3 +658,48 @@ fn a_watch_that_moves_up_after_a_removal_writes_no_false_reconcile_rows() {
     );
     quit(window, &mut engine.0);
 }
+
+/// A pause for a while (#648) resumes by itself: the engine's own timer ends
+/// it, the watch is `Live` again, and a file made after that is a row.
+#[test]
+fn a_timed_pause_resumes_by_itself() {
+    use peekbuddy_core::ipc::Command as Cmd;
+
+    let Running {
+        _dir,
+        data,
+        first,
+        mut engine,
+        window,
+        mut client,
+        ..
+    } = run_with_one_watch("watch-timed-pause");
+    client
+        .send(&Message::Command(Cmd::PauseAllFor { seconds: 2 }))
+        .unwrap();
+    let Some(Message::CommandResult { ok, message }) = client.receive().unwrap() else {
+        unreachable!("a command is answered with a result");
+    };
+    assert!(ok, "{message}");
+    assert_eq!(message, "paused for 2 seconds");
+    let began = Instant::now();
+    until(&mut client, "w0 paused", |watch, _| {
+        watch.state == WatchState::SuspendedByUser
+    });
+    until(&mut client, "w0 Live again", |watch, _| {
+        watch.state == WatchState::Live
+    });
+    assert!(
+        began.elapsed() >= Duration::from_millis(1_500),
+        "resumed after {:?}",
+        began.elapsed()
+    );
+    std::fs::write(first.join("after.txt"), b"x").unwrap();
+    wait_for_row(&data, "after.txt");
+    drop(client);
+    quit(window, &mut engine.0);
+    assert_eq!(
+        rows_of(&data, Kind::WatchStateChanged(WatchState::SuspendedByUser)),
+        1
+    );
+}

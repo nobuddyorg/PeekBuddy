@@ -844,6 +844,38 @@ fn the_compact_toggle_folds_bursts_and_the_raw_view_shows_every_row() {
     );
 }
 
+/// #655: on a group larger than the island the compact view settles: no
+/// page is asked for and no frame is requested while nothing happens.
+#[test]
+fn a_compact_view_on_a_huge_group_settles() {
+    let log = FakeLog::new(100_000);
+    log.bursts(20_000);
+    let mut harness = log_app(&log);
+    harness.state_mut().view.set_compact(true);
+    until(&mut harness, "the first page", |v| v.held_rows() > 0);
+    // Time to settle: whatever the island needs is fetched now.
+    for _ in 0..100 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The tail's polls are calls too, so the island's revision says it: no
+    // page came in and nothing was trimmed.
+    let revision = harness.state().view.timeline.revision();
+    for _ in 0..60 {
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        harness.state().view.timeline.revision(),
+        revision,
+        "pages taken in while nothing happens"
+    );
+    assert!(
+        !harness.ctx.has_requested_repaint(),
+        "a frame is requested while nothing happens"
+    );
+}
+
 #[test]
 fn restored_settings_apply_without_a_write_until_the_user_resizes() {
     let log = FakeLog::new(100);

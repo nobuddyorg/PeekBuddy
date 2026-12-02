@@ -107,7 +107,12 @@ struct Inner {
     /// The filters the engine compiled at start: like the rules, filters
     /// saved later take effect at the next start (#625).
     running_filters: peekbuddy_core::settings::Filters,
+    /// When a timed pause of every watch ends, in FILETIME ticks (#648).
+    paused_until: Option<u64>,
 }
+
+/// FILETIME ticks per second.
+const TICKS_PER_SECOND: u64 = 10_000_000;
 
 /// Pause control for the watches of the settings.
 pub struct PauseCtl {
@@ -176,6 +181,7 @@ impl PauseCtl {
                 started: settings.watches.len(),
                 running_rules: settings.rules.clone(),
                 running_filters: settings.filters.clone(),
+                paused_until: None,
                 armed_later: BTreeSet::new(),
                 removed: BTreeSet::new(),
                 settings,
@@ -212,20 +218,50 @@ impl PauseCtl {
         inner.emit(&transitions);
     }
 
-    /// Pauses every watch.
+    /// Pauses every watch until it is resumed.
     pub fn pause_all(&self) {
-        self.set_all(true);
+        self.set_all(true, None);
+    }
+
+    /// Pauses every watch for `seconds`; [`PauseCtl::resume_if_due`] resumes
+    /// them once the time is up (#648). A pause that runs already gets the
+    /// new end.
+    pub fn pause_all_for(&self, seconds: u32) {
+        self.set_all(true, Some(seconds));
     }
 
     /// Resumes every watch that is not paused on its own.
     pub fn resume_all(&self) {
-        self.set_all(false);
+        self.set_all(false, None);
     }
 
-    fn set_all(&self, paused: bool) {
+    /// When a timed pause ends, in FILETIME ticks; `None` without one.
+    #[must_use]
+    pub fn paused_until(&self) -> Option<u64> {
+        self.inner.lock().ok().and_then(|inner| inner.paused_until)
+    }
+
+    /// Resumes every watch when a timed pause is over, with the usual `Live`
+    /// rows and their missed counts. Returns whether it did.
+    pub fn resume_if_due(&self) -> bool {
+        let due = self.inner.lock().is_ok_and(|inner| {
+            let (now, _) = (inner.clock)();
+            inner.paused_until.is_some_and(|until| now >= until)
+        });
+        if due {
+            self.resume_all();
+        }
+        due
+    }
+
+    fn set_all(&self, paused: bool, seconds: Option<u32>) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        inner.paused_until = seconds.map(|seconds| {
+            let (now, _) = (inner.clock)();
+            now.saturating_add(u64::from(seconds.max(1)).saturating_mul(TICKS_PER_SECOND))
+        });
         let roots: Vec<RootIdx> = (0..inner.settings.watches.len()).map(root_of).collect();
         let transitions = self.pause.set_global(paused, &roots);
         inner.emit(&transitions);

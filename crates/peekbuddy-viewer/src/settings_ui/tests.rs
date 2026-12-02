@@ -475,3 +475,82 @@ fn raising_or_clearing_a_cap_does_not_ask() {
     assert_eq!(harness.state().1.len(), 1);
     assert!(harness.query_by_label("Delete and save").is_none());
 }
+
+fn with_watches() -> Settings {
+    let mut settings = one_rule();
+    for (id, path) in [("docs", r"C:\Users\me\Documents"), ("src", r"D:\src")] {
+        settings.watches.push(peekbuddy_core::settings::Watch {
+            id: id.to_owned(),
+            path: path.to_owned(),
+            ..peekbuddy_core::settings::Watch::default()
+        });
+    }
+    settings
+}
+
+/// #640: the rule offers the watches by path and the kinds as chips; what
+/// is ticked is saved as ids and kind names, and the rule validates.
+#[test]
+fn a_rule_picks_watches_by_path_and_kinds_by_chip() {
+    let settings = with_watches();
+    let mut harness = harness(&settings);
+    harness.run();
+    harness.get_by_label(r"Rule 1: D:\src").click();
+    harness.run();
+    harness.get_by_label("Rule 1: kind deleted").click();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    let mut back = settings.clone();
+    sent(&harness).apply_to(&mut back);
+    let rule = &back.rules[0];
+    assert_eq!(rule.watches, ["src"]);
+    assert_eq!(rule.kinds, ["modified", "deleted"]);
+    let ids: Vec<&str> = back.watches.iter().map(|w| w.id.as_str()).collect();
+    assert_eq!(peekbuddy_core::rules::check(rule, &ids), []);
+}
+
+/// #640: a rule that names a watch that is gone says so.
+#[test]
+fn a_watch_id_without_a_watch_is_named() {
+    let mut settings = one_rule();
+    settings.rules[0].watches = vec![String::from("gone")];
+    let harness = harness(&settings);
+    harness.get_by_label("Rule 1: watch id gone (no such watch)");
+}
+
+/// #640: switching tabs does not empty a form with unsaved changes;
+/// Discard goes back to what was saved.
+#[test]
+fn unsaved_changes_survive_the_tab_and_discard_drops_them() {
+    let settings = with_watches();
+    let mut harness = harness(&settings);
+    harness.run();
+    assert!(harness.query_by_label("Unsaved changes").is_none());
+    focus_and_type(&mut harness, "Rule 1: name", " now");
+    harness.get_by_label("Unsaved changes");
+    // The app opens the tab again.
+    harness.state_mut().0.open(&settings);
+    harness.run();
+    assert!(harness.state().0.is_dirty());
+    assert_eq!(
+        harness.get_by_label("Rule 1: name").value().as_deref(),
+        Some("Config changed now")
+    );
+    harness.get_by_label("Discard").click();
+    harness.run();
+    assert!(!harness.state().0.is_dirty());
+    assert_eq!(
+        harness.get_by_label("Rule 1: name").value().as_deref(),
+        Some("Config changed")
+    );
+    // A clean form is filled again when the tab opens.
+    let mut changed = settings.clone();
+    changed.rules[0].name = String::from("Renamed by hand");
+    harness.state_mut().0.open(&changed);
+    harness.run();
+    assert_eq!(
+        harness.get_by_label("Rule 1: name").value().as_deref(),
+        Some("Renamed by hand")
+    );
+}

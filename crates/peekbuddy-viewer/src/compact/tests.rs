@@ -94,6 +94,34 @@ fn folded_rows_are_counted_by_position() {
     assert_eq!(folds.shown_before(10_000), 9_998);
 }
 
+/// #655: the table is given the shown rows; its row numbers map back to
+/// the virtual index and the other way.
+#[test]
+fn shown_rows_map_to_the_virtual_index_and_back() {
+    let rows = rows();
+    let folds = Folds::build(rows.iter(), 100, &BTreeSet::new());
+    // Held 100..105, folded 102 and 103: shown 100, 101, 104.
+    for (shown, raw) in [
+        (0, 0),
+        (99, 99),
+        (100, 100),
+        (101, 101),
+        (102, 104),
+        (103, 105),
+        (9_998, 10_000),
+    ] {
+        assert_eq!(folds.shown_to_raw(shown), raw, "shown {shown}");
+        assert_eq!(folds.raw_to_shown(raw), shown, "raw {raw}");
+    }
+    // A folded row maps to the next shown one.
+    assert_eq!(folds.raw_to_shown(102), 102);
+    assert_eq!(folds.raw_to_shown(103), 102);
+    // Without folds the two are the same.
+    let none = Folds::default();
+    assert_eq!(none.shown_to_raw(42), 42);
+    assert_eq!(none.raw_to_shown(42), 42);
+}
+
 #[test]
 fn only_a_head_is_a_head() {
     let rows = rows();

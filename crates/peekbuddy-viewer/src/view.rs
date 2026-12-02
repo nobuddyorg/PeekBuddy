@@ -43,7 +43,7 @@ use crate::order::Order;
 use crate::rows::{GridRow, OffsetFn, RowClass};
 use crate::selection::{Selection, Step};
 use crate::source::PageSource;
-use crate::timeline::{Extent, Fetch, Tail, Timeline};
+use crate::timeline::{Extent, Fetch, MAX_ROWS, PAGE, Tail, Timeline};
 use crate::worker::{Job, Reply, TailMode, Worker};
 
 /// Height of a row in points. Fixed, so the scroll maths is O(1).
@@ -1858,14 +1858,16 @@ impl LogView {
                     .range(48.0..=col.max_width())
             })
             .collect();
+        // The table is given the shown rows only: a folded row would still
+        // cost it a row and a cell `Ui` each frame (#655).
         let mut table = Table::new()
             .id_salt("events")
-            .num_rows(self.timeline.total())
+            .num_rows(self.timeline.total().saturating_sub(self.folds.folded()))
             .columns(columns)
             .headers(vec![HeaderRow::new(HEADER_HEIGHT)])
             .auto_size_mode(AutoSizeMode::Always);
         if let Some((row, align)) = self.scroll_to.take() {
-            table = table.scroll_to_row(row, Some(align));
+            table = table.scroll_to_row(self.folds.raw_to_shown(row), Some(align));
         }
         let table_id = table.get_id(ui);
         if !self.widths.is_empty() && TableState::load(ui.ctx(), table_id).is_none() {
@@ -2102,14 +2104,14 @@ struct Grid<'a> {
 impl Grid<'_> {
     /// What the row menu of `cell` needs: whether the keyboard opened it,
     /// and how many rows are selected and held.
-    fn menu_facts(&self, cell: &CellInfo) -> MenuFacts {
+    fn menu_facts(&self, cell: &CellInfo, row_nr: u64) -> MenuFacts {
         let range = self.selection.range();
         MenuFacts {
             keyed: cell.col_nr == 0
                 && self
                     .key_menu
                     .as_ref()
-                    .is_some_and(|menu| menu.row == cell.row_nr),
+                    .is_some_and(|menu| menu.row == row_nr),
             many: range
                 .as_ref()
                 .map_or(1, |range| range.end() - range.start() + 1),
@@ -2216,14 +2218,34 @@ fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {
     }
 }
 
+impl Grid<'_> {
+    /// The virtual rows behind a range of shown rows of the table (#655).
+    fn raw_range(&self, shown: &Range<u64>) -> Range<u64> {
+        let start = self.folds.shown_to_raw(shown.start);
+        let end = if shown.end > shown.start {
+            self.folds.shown_to_raw(shown.end - 1).saturating_add(1)
+        } else {
+            start
+        };
+        start..end
+    }
+}
+
 impl TableDelegate for Grid<'_> {
     fn prepare(&mut self, info: &PrefetchInfo) {
-        *self.visible = info.visible_rows.clone();
+        let mut visible = self.raw_range(&info.visible_rows);
+        // A folded group can stand for more rows than the island holds: then
+        // it holds what fits from the top of the view, and the rows after it
+        // wait, instead of fetching one end and trimming the other every
+        // frame (#655).
+        let fits = u64::try_from(MAX_ROWS.saturating_sub(2 * PAGE)).unwrap_or(u64::MAX);
+        visible.end = visible.end.min(visible.start.saturating_add(fits));
+        *self.visible = visible.clone();
         if self.frozen {
             return;
         }
-        self.timeline.keep_near(&info.visible_rows);
-        for fetch in self.timeline.plan(&info.visible_rows) {
+        self.timeline.keep_near(&visible);
+        for fetch in self.timeline.plan(&visible) {
             self.worker.send(Job::Page {
                 generation: self.generation,
                 fetch,
@@ -2232,7 +2254,7 @@ impl TableDelegate for Grid<'_> {
             });
         }
         if !self.timeline.is_empty() && !self.pinned {
-            let at_edge = self.timeline.at_follow_edge(&info.visible_rows);
+            let at_edge = self.timeline.at_follow_edge(&visible);
             self.follow.moved(at_edge);
         }
     }
@@ -2273,29 +2295,31 @@ impl TableDelegate for Grid<'_> {
         let Some(col) = self.columns.get(cell.col_nr).copied() else {
             return;
         };
+        // The table counts shown rows; the rest of the view, virtual rows.
+        let row_nr = self.folds.shown_to_raw(cell.row_nr);
         let rect = ui.max_rect();
         if self
             .timeline
-            .row_at(cell.row_nr)
+            .row_at(row_nr)
             .is_some_and(|row| self.folds.of(row.id) == Fold::Folded)
         {
             // Folded away: no height, nothing to draw.
             return;
         }
-        if self.selection.contains(cell.row_nr) {
+        if self.selection.contains(row_nr) {
             ui.painter()
                 .rect_filled(rect, 0.0, ui.visuals().selection.bg_fill);
             // The default text colour is 2.2:1 on the dark selection (#637).
             let text = crate::theme::selected_text(ui.visuals());
             ui.visuals_mut().override_text_color = Some(text);
         }
-        let Some(row) = self.timeline.row_at(cell.row_nr) else {
+        let Some(row) = self.timeline.row_at(row_nr) else {
             if col == Col::Path || cell.col_nr == 0 {
                 ui.weak("...");
             }
             return;
         };
-        if !self.selection.contains(cell.row_nr)
+        if !self.selection.contains(row_nr)
             && let Some(tint) = row_tint(ui, row.class)
         {
             ui.painter().rect_filled(rect, 0.0, tint);
@@ -2305,10 +2329,10 @@ impl TableDelegate for Grid<'_> {
         // (#633).
         let response = ui.interact(
             rect,
-            ui.scope_id().with(("row", cell.row_nr)),
+            ui.scope_id().with(("row", row_nr)),
             egui::Sense::CLICK,
         );
-        if cell.col_nr == 0 && self.selection.cursor() == Some(cell.row_nr) {
+        if cell.col_nr == 0 && self.selection.cursor() == Some(row_nr) {
             cursor_node(ui, rect, row, std::mem::take(self.focus_row));
         }
         match col {
@@ -2362,27 +2386,17 @@ impl TableDelegate for Grid<'_> {
         }
         if response.clicked() {
             let shift = ui.input(|input| input.modifiers.shift);
-            self.selection.click(cell.row_nr, shift);
+            self.selection.click(row_nr, shift);
         }
-        if response.secondary_clicked() && !self.selection.contains(cell.row_nr) {
-            self.selection.click(cell.row_nr, false);
+        if response.secondary_clicked() && !self.selection.contains(row_nr) {
+            self.selection.click(row_nr, false);
         }
-        let facts = self.menu_facts(cell);
+        let facts = self.menu_facts(cell, row_nr);
         row_menu_popup(&response, row, &facts, self.action, self.key_menu);
     }
 
     fn default_row_height(&self) -> f32 {
         ROW_HEIGHT
-    }
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a scroll offset; the default of egui_table rounds the same way"
-    )]
-    fn row_top_offset(&self, _ctx: &egui::Context, _table_id: egui::Id, row_nr: u64) -> f32 {
-        // Folded rows have no height. Past the held rows the count stops, so
-        // the offset stays a multiple of the row height.
-        self.folds.shown_before(row_nr) as f32 * ROW_HEIGHT
     }
 }
 
