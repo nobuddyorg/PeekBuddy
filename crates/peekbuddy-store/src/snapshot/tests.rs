@@ -223,6 +223,38 @@ fn a_root_without_a_recorded_folder_keeps_what_it_knows() {
     assert_eq!(db.count(3).unwrap(), 1);
 }
 
+/// #676: a file written before `root_path` existed (#564) has version 1
+/// and no such table; opening it adds the table, reopening a complete file
+/// leaves it alone.
+#[test]
+fn a_file_without_root_path_gets_it_and_a_complete_one_is_not_rewritten() {
+    let path = temp("old-schema");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entry (id INTEGER PRIMARY KEY, root INTEGER NOT NULL, \
+             parent INTEGER NOT NULL, name BLOB NOT NULL, file_id BLOB NOT NULL, \
+             attrs INTEGER NOT NULL, tag INTEGER NOT NULL, size INTEGER NOT NULL, \
+             write_time INTEGER NOT NULL, change_time INTEGER NOT NULL) STRICT;\n\
+             CREATE UNIQUE INDEX entry_key ON entry (root, parent, name);\n\
+             CREATE TABLE root_state (root INTEGER PRIMARY KEY, baselined INTEGER NOT NULL) STRICT;\n\
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+    let mut db = SnapshotDb::open(&path).unwrap();
+    db.claim_root(3, &u(r"C:\one")).unwrap();
+    drop(db);
+    let schema = |path: &Path| -> i64 {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row("PRAGMA schema_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = schema(&path);
+    drop(SnapshotDb::open(&path).unwrap());
+    assert_eq!(schema(&path), before, "a complete file was changed");
+}
+
 /// #669: a large baseline (one transaction) and one more commit leave a WAL
 /// below the limit, not one as large as the database.
 #[test]

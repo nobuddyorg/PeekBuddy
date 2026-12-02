@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use peekbuddy_core::event::Kind;
 use peekbuddy_core::filter::KindSet;
 use peekbuddy_core::query::{CancelFlag, Direction, Filter, PageRequest, Row};
-use peekbuddy_core::reconcile::LiveLog;
+use peekbuddy_core::reconcile::{LiveLog, LiveRow};
 use peekbuddy_store::read::Reader;
 
 use crate::reconciler::RootSpec;
@@ -169,7 +169,7 @@ fn plain(root: &[u16]) -> &[u16] {
 }
 
 impl LiveLog for StoreLiveLog {
-    fn created_since_last_walk(&self, root: u16, each: &mut dyn FnMut(&[u16]) -> bool) {
+    fn since_last_walk(&self, root: u16, each: &mut dyn FnMut(&[u16], LiveRow) -> bool) {
         let Some(root_path) = self
             .roots
             .lock()
@@ -194,6 +194,10 @@ impl LiveLog for StoreLiveLog {
                 Kind::RenamedTo,
                 Kind::ReconciledCreated,
                 Kind::ReconciledRenamed,
+                // Their ends, so the walk does not report them again (#675).
+                Kind::Deleted,
+                Kind::RenamedFrom,
+                Kind::ReconciledDeleted,
             ])),
             root: Some(root_path.clone()),
             ..Filter::default()
@@ -212,8 +216,12 @@ impl LiveLog for StoreLiveLog {
             };
             // A page is newest first; the walk wants oldest first.
             for row in page.rows.iter().rev() {
+                let live = match row.kind {
+                    Kind::Deleted | Kind::RenamedFrom | Kind::ReconciledDeleted => LiveRow::Gone,
+                    _ => LiveRow::Created,
+                };
                 if let Some(below) = relative(&row.path, top)
-                    && !each(below)
+                    && !each(below, live)
                 {
                     return;
                 }
@@ -236,7 +244,7 @@ mod tests {
     use std::sync::Arc;
 
     use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
-    use peekbuddy_core::reconcile::LiveLog;
+    use peekbuddy_core::reconcile::{LiveLog, LiveRow};
     use peekbuddy_store::batch::Batch;
     use peekbuddy_store::retention::{Caps, NoViewer};
     use peekbuddy_store::segment::{DayFn, DayKey, Rotation};
@@ -395,8 +403,10 @@ mod tests {
 
     fn created(log: &StoreLiveLog, root: u16) -> Vec<String> {
         let mut names = Vec::new();
-        log.created_since_last_walk(root, &mut |below| {
-            names.push(String::from_utf16_lossy(below));
+        log.since_last_walk(root, &mut |below, row| {
+            if row == LiveRow::Created {
+                names.push(String::from_utf16_lossy(below));
+            }
             true
         });
         names
@@ -491,7 +501,7 @@ mod tests {
             ],
         );
         let mut seen = Vec::new();
-        log.created_since_last_walk(0, &mut |below| {
+        log.since_last_walk(0, &mut |below, _| {
             seen.push(String::from_utf16_lossy(below));
             seen.len() < 2
         });

@@ -144,8 +144,10 @@ impl Decoder {
             vol,
             class,
             excluded,
-            name: vec![0; MAX_NAME_UNITS],
-            folded: vec![0; MAX_NAME_UNITS],
+            // Both grow to the longest name seen: a root whose names are
+            // short never holds the 128 KiB of the longest (#676).
+            name: Vec::new(),
+            folded: Vec::new(),
             owed: [0; GapReason::ALL.len()],
             counters: Counters::default(),
             churn: ChurnCache::new(),
@@ -288,6 +290,14 @@ impl Decoder {
         stamp: Stamp,
         sink: &mut impl EventSink,
     ) -> bool {
+        let need = record.name.len().min(MAX_NAME_UNITS);
+        if self.name.len() < need {
+            self.name.resize(need, 0);
+        }
+        // Only a root with exclusions folds names.
+        if !self.excluded.is_empty() && self.folded.len() < need {
+            self.folded.resize(need, 0);
+        }
         let copied = record.name.copy_into(&mut self.name);
         let len = copied.unwrap_or(0);
         let mut flags = if copied.is_some() {

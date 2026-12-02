@@ -353,12 +353,12 @@ mod run {
         }
         drop(store);
         let _capture = capture;
-        let start = crate::sample::take(&mut switches.borrow_mut());
+        let start = probe_start(options.probe.is_some(), &switches);
         if let Some(probe) = &options.probe {
             arm_probe(&hidden, probe.seconds)?;
         }
         let _ = hidden.run_message_loop();
-        if let Some(probe) = &options.probe {
+        if let (Some(probe), Some(start)) = (&options.probe, start) {
             let end = closing
                 .borrow_mut()
                 .take()
@@ -394,6 +394,12 @@ mod run {
                 .lock()
                 .map_or_else(|_| Vec::new(), |log| log.to_vec()),
         }
+    }
+
+    /// The probe's opening sample. It reads every process of the machine
+    /// into a buffer that is kept, so only a probe run takes it (#676).
+    fn probe_start(probe: bool, switches: &RefCell<ContextSwitches>) -> Option<Sample> {
+        probe.then(|| crate::sample::take(&mut switches.borrow_mut()))
     }
 
     /// The hidden window and the dispatch of its events: tray, shutdown and
