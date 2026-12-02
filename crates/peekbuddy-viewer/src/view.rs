@@ -1380,6 +1380,8 @@ impl LogView {
         });
         if self.more {
             changed |= self.advanced(ui);
+        } else {
+            changed |= self.summary(ui);
         }
         ui.horizontal_wrapped(|ui| {
             events.extend(self.columns_menu(ui));
@@ -1492,6 +1494,50 @@ impl LogView {
     }
 
     /// The text form of the filter. Returns whether the spec changed.
+    /// While "More" is closed, the fields it holds that are set, each with a
+    /// button that removes it, and **Clear filter** whenever any filter is
+    /// set (#634): a filtered view never looks like the whole log. Returns
+    /// whether the spec changed.
+    fn summary(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.spec.is_default() {
+            return false;
+        }
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(root) = self.spec.root.clone()
+                && removable(ui, &format!("Watch: {root}"))
+            {
+                self.spec.root = None;
+                changed = true;
+            }
+            if let Some(folder) = self.spec.subtree.clone()
+                && removable(ui, &format!("In {folder}"))
+            {
+                self.spec.subtree = None;
+                changed = true;
+            }
+            if let Some((kind, text)) = self.spec.pattern.clone() {
+                let shown = match kind {
+                    PatternKind::Glob => format!("glob: {text}"),
+                    PatternKind::Regex => format!("re: {text}"),
+                };
+                if removable(ui, &shown) {
+                    self.spec.pattern = None;
+                    changed = true;
+                }
+            }
+            if ui.button("Clear filter").clicked() {
+                self.spec = FilterSpec::default();
+                self.sync_range_fields();
+                changed = true;
+            }
+        });
+        if changed {
+            self.text = self.spec.to_text();
+        }
+        changed
+    }
+
     fn text_row(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -1938,6 +1984,16 @@ fn row_menu_popup(
     if facts.keyed && shown.is_none() {
         *key_menu = None;
     }
+}
+
+/// A set filter field with a button that removes it; true when clicked.
+fn removable(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.label(text);
+    let remove = ui.small_button("x");
+    remove.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {text}"))
+    });
+    remove.on_hover_text("Remove this filter").clicked()
 }
 
 fn row_tint(ui: &egui::Ui, class: RowClass) -> Option<egui::Color32> {

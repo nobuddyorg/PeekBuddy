@@ -1483,3 +1483,29 @@ fn the_row_menu_opens_from_the_keyboard() {
     harness.run_steps(2);
     assert!(harness.query_by_label("Copy path").is_none());
 }
+
+/// #634: a folder, watch or pattern filter is on screen while "More" is
+/// closed, each removable on its own, with Clear filter next to them.
+#[test]
+fn set_advanced_filters_show_while_more_is_closed() {
+    let log = FakeLog::new(100);
+    let spec = FilterSpec {
+        subtree: Some(String::from(r"C:\w\logs")),
+        root: Some(String::from(r"C:\w")),
+        ..FilterSpec::default()
+    };
+    let mut harness = app(Arc::clone(&log) as Arc<dyn PageSource>, spec, &["path"]);
+    harness.run_steps(3);
+    harness.get_by_label(r"In C:\w\logs");
+    harness.get_by_label(r"Watch: C:\w");
+    harness.get_by_label("Clear filter");
+    harness.get_by_label(r"Remove In C:\w\logs").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label(r"In C:\w\logs").is_none());
+    assert_eq!(harness.state().view.spec.subtree, None);
+    harness.get_by_label(r"Watch: C:\w");
+    harness.get_by_label("Clear filter").click();
+    harness.run_steps(2);
+    assert!(harness.state().view.spec.is_default());
+    assert!(harness.query_by_label("Clear filter").is_none());
+}
