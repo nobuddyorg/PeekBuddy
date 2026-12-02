@@ -101,6 +101,7 @@ fn log_view(
     )?;
     view.set_details(!settings.viewer.details_hidden);
     view.set_compact(settings.viewer.compact);
+    view.set_saved_filters(settings.viewer.saved_filters.clone());
     view.set_export_options(peekbuddy_core::export::Options {
         bom: settings.viewer.export_bom,
         excel_safe: settings.viewer.export_excel_safe,
@@ -908,6 +909,11 @@ impl ViewerApp {
                 });
             }
             ViewEvent::Open { path, select } => open_in_explorer(path, select),
+            ViewEvent::SavedFiltersChanged(saved) => {
+                self.update_settings("the saved filters", |settings| {
+                    settings.viewer.saved_filters = saved;
+                });
+            }
             ViewEvent::ExportOptionsChanged(options) => {
                 self.update_settings("the export options", |settings| {
                     settings.viewer.export_bom = options.bom;

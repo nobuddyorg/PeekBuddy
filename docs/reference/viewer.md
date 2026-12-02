@@ -88,6 +88,11 @@ database connections, and a page that has not arrived is drawn as an ellipsis.
   were applied, and the filter bar says where ("since 2026-10-26 14:05:12").
   "Today" moves on by itself at local midnight. A From or To is read with the UTC offset of its own date, so a
   date across a daylight-saving change matches the Time column.
+- **Saved filters.** The menu next to **Columns** lists the filters saved by
+  name; a click applies one. **Save current as...** asks for a name and saves
+  the filter as its text form; **Remove** lets go of one. They are kept in
+  `[viewer.saved_filters]`. A saved line this build cannot read is listed as
+  "(cannot be read)", with the reason on hover, and kept (#647).
 - **Esc** clears the search, unless it closes an open menu or popup.
 - **Rows.** Names are display-escaped (F17): a right-to-left override or a lone
   surrogate shows as `\u{202E}` or `\u{D800}`, and the row carries a `!`

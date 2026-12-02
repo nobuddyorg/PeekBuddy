@@ -747,6 +747,59 @@ fn the_export_menu_starts_an_export_that_reports_and_can_be_dismissed() {
     assert!(dir.join("exports").is_dir());
 }
 
+/// #647: the current filter is saved under a name, the filter is cleared,
+/// and picking the name brings the same filter back; a saved line that
+/// cannot be read is listed as such and kept when another is saved.
+#[test]
+fn a_saved_filter_comes_back_from_the_menu() {
+    let log = FakeLog::new(1_000);
+    let mut harness = log_app(&log);
+    until(&mut harness, "the first page", |v| v.held_rows() == PAGE);
+    harness
+        .state_mut()
+        .view
+        .set_saved_filters(std::collections::BTreeMap::from([(
+            String::from("broken"),
+            String::from("kind:nonsense"),
+        )]));
+    harness.get_by_label("Deleted").click();
+    harness.run_steps(3);
+    let line = harness.state().view.filter_text();
+    assert!(!line.is_empty(), "the chip set a filter");
+    harness.get_by_label("Saved filters").click();
+    harness.run_steps(3);
+    harness.get_by_label("broken (cannot be read)");
+    harness.get_by_label("Save current as...").click();
+    harness.run_steps(3);
+    // Steps, not `run`: the grid's scroll area may still be settling.
+    harness.get_by_label("Name of the saved filter").focus();
+    harness.run_steps(3);
+    harness
+        .get_by_label("Name of the saved filter")
+        .type_text("deletes");
+    harness.run_steps(3);
+    harness.get_by_label("Save filter").click();
+    harness.run_steps(3);
+    let Some(ViewEvent::SavedFiltersChanged(saved)) = harness.state().event.clone() else {
+        unreachable!("no save: {:?}", harness.state().event);
+    };
+    assert_eq!(
+        saved,
+        std::collections::BTreeMap::from([
+            (String::from("broken"), String::from("kind:nonsense")),
+            (String::from("deletes"), line.clone()),
+        ])
+    );
+    harness.get_by_label("Clear filter").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.filter_text(), "");
+    harness.get_by_label("Saved filters").click();
+    harness.run_steps(3);
+    harness.get_by_label("deletes").click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().view.filter_text(), line);
+}
+
 /// #650: the CSV options of the Export menu reach the job and are reported
 /// for `[viewer]`; "Save as" asks the app where, and the answer is exported
 /// there with the same options.
@@ -1341,6 +1394,10 @@ fn tab_reaches_the_search_box_every_chip_and_the_view_switches_in_order() {
     assert!(details.is_some(), "Details is not reached: {order:?}");
     assert!(search < compact, "the search box comes first: {order:?}");
     assert!(compact < details, "{order:?}");
+    // #647: the saved filters are reached after the view switches.
+    let saved = position("Saved filters");
+    assert!(saved.is_some(), "Saved filters is not reached: {order:?}");
+    assert!(details < saved, "{order:?}");
 }
 
 #[test]

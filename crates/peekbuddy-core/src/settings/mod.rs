@@ -172,6 +172,12 @@ pub const COLUMN_WIDTH: std::ops::RangeInclusive<u32> = 24..=4096;
 /// Longest filter text the viewer keeps, in bytes.
 pub const MAX_FILTER_TEXT: usize = 4096;
 
+/// Most saved filters `[viewer.saved_filters]` holds (#647).
+pub const MAX_SAVED_FILTERS: usize = 50;
+
+/// Characters of the name of a saved filter, at most.
+pub const MAX_SAVED_FILTER_NAME: usize = 80;
+
 /// `[viewer]`: what the viewer remembers between runs. The viewer writes it
 /// when its window closes (through the engine, which owns the file); a
 /// missing table means the defaults. Window pixels are virtual-screen
@@ -222,9 +228,13 @@ pub struct Viewer {
     pub export_excel_safe: bool,
     /// Widths of the grid columns the user resized, in pixels, by column
     /// name (#347). A column without an entry gets its natural width. The
-    /// table comes last: TOML wants plain values before tables.
+    /// tables come last: TOML wants plain values before tables.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub column_widths: BTreeMap<String, u32>,
+    /// Filters the user saved, by name, in the canonical text form of
+    /// `filter` (#647). A line the viewer cannot read is kept, not dropped.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub saved_filters: BTreeMap<String, String>,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde's signature")]
@@ -322,6 +332,7 @@ pub(crate) const VIEWER_KEYS: &[&str] = &[
     "export_bom",
     "export_excel_safe",
     "column_widths",
+    "saved_filters",
 ];
 pub(crate) const FILTER_KEYS: &[&str] = &["exclude_globs", "exclude_regex", "presets"];
 pub(crate) const WATCH_KEYS: &[&str] = &[
@@ -390,6 +401,14 @@ mod tests {
         settings.viewer.oldest_first = true;
         settings.viewer.column_widths.insert("path".into(), 640);
         settings.viewer.column_widths.insert("time".into(), 150);
+        settings
+            .viewer
+            .saved_filters
+            .insert("deletes today".into(), "kind:deleted span:today".into());
+        settings
+            .viewer
+            .saved_filters
+            .insert("gaps only".into(), "kind:gap".into());
         insta::assert_snapshot!(to_toml(&settings).unwrap());
     }
 
