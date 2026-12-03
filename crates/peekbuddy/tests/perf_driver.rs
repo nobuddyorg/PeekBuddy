@@ -806,6 +806,131 @@ fn many_dirs() {
     std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
 }
 
+/// The viewer in a real window on the log of an engine that records about 200
+/// file operations a second, for `PEEKBUDDY_PERF_SECONDS` (default 60): what
+/// the viewer and the engine use meanwhile.
+#[test]
+#[ignore = "run by `cargo xtask perf --scenario viewer-live`"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bytes and ticks of a run, far below 2^52"
+)]
+fn viewer_live() {
+    let Some(out) = out() else {
+        return;
+    };
+    let seconds: u64 = std::env::var("PEEKBUDDY_PERF_SECONDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(60);
+    // Operations a second; 0 is a log at rest, to compare with.
+    let rate: u64 = std::env::var("PEEKBUDDY_PERF_RATE")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(200);
+    let dir = TestDir::new("perf-viewer-live").unwrap();
+    let (data, root) = watched(&dir);
+    for index in 0..ENDURE_DIRS {
+        std::fs::create_dir_all(root.join(format!("d{index}"))).unwrap();
+    }
+    let mut engine = start(&data);
+    let window = wait_for_window(&data, &mut engine.child.0);
+    wait_until_settled(&data, Duration::from_secs(3));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ops = Arc::new(AtomicU64::new(0));
+    let churn = {
+        let (stop, ops) = (Arc::clone(&stop), Arc::clone(&ops));
+        std::thread::spawn(move || {
+            let pace = Duration::from_nanos(1_000_000_000_u64.checked_div(rate).unwrap_or(0));
+            let mut index = 0;
+            while !stop.load(Ordering::Acquire) {
+                if rate == 0 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                endure_op(&root, index);
+                index += 1;
+                ops.store(index as u64, Ordering::Relaxed);
+                std::thread::sleep(pace);
+            }
+        })
+    };
+
+    let report = dir.path().join("viewer-live.json");
+    let mut viewer = std::process::Command::new(engine::exe())
+        .args(["--viewer", "--viewer-probe", &seconds.to_string()])
+        .arg("--perf-probe-out")
+        .arg(&report)
+        .arg("--data-dir")
+        .arg(&data)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let job = Job::new().unwrap();
+    job.assign(viewer.as_handle()).unwrap();
+    let process = metrics::open_process(engine.child.0.id()).unwrap();
+    let ticks = |cpu: metrics::CpuTimes| cpu.user + cpu.kernel;
+    let began = Instant::now();
+    let mut samples: Vec<(f64, u64, u64, u64)> = Vec::new();
+    let status = loop {
+        if let Some(status) = viewer.try_wait().unwrap() {
+            break status;
+        }
+        if let (Ok(memory), Ok(cpu), Ok(engine_cpu)) = (
+            metrics::memory(viewer.as_handle()),
+            metrics::cpu_times(viewer.as_handle()),
+            metrics::cpu_times(process.as_handle()),
+        ) {
+            samples.push((
+                began.elapsed().as_secs_f64(),
+                memory.private_bytes,
+                ticks(cpu),
+                ticks(engine_cpu),
+            ));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(seconds + 120),
+            "the viewer did not exit in time"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    stop.store(true, Ordering::Release);
+    churn.join().unwrap();
+    assert!(status.success(), "the viewer probe failed: {status:?}");
+    wait_until_settled(&data, Duration::from_secs(3));
+    let rows = engine::newest_id(&data);
+    quit(window, &mut engine.child.0);
+
+    // The last two thirds of the viewer's life: it has opened and drawn.
+    let from = samples.len() / 3;
+    assert!(samples.len() > 30, "{} samples", samples.len());
+    let (first, last) = (samples[from], samples[samples.len() - 1]);
+    let wall = last.0 - first.0;
+    let percent = |from: u64, to: u64| to.saturating_sub(from) as f64 / 10_000_000.0 / wall * 100.0;
+    let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+    let sixth = (samples.len() - from) / 4;
+    let least =
+        |part: &[(f64, u64, u64, u64)]| mb(part.iter().map(|sample| sample.1).min().unwrap_or(0));
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let document = json!({
+        "scenario": "viewerLive",
+        "seconds": seconds,
+        "rate": rate,
+        "operations": ops.load(Ordering::Relaxed),
+        "rows": rows,
+        "viewerCpuPercent": percent(first.2, last.2),
+        "engineCpuPercent": percent(first.3, last.3),
+        "viewerPrivateMbEarly": least(&samples[from..from + sixth]),
+        "viewerPrivateMbLate": least(&samples[samples.len() - sixth..]),
+        "viewerPrivateMbPeak": mb(samples.iter().map(|sample| sample.1).max().unwrap_or(0)),
+        "probe": probe,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+}
+
 /// The viewer on a log of `PEEKBUDDY_PERF_ROWS` rows (default 1,000,000),
 /// scrolled with the wheel for `PEEKBUDDY_PERF_SECONDS` (default 20) in a
 /// real window: the time between frames on the GPU of this machine (F9, #84).
