@@ -70,6 +70,19 @@ the ring full, and nothing was lost. A deficit longer than the ring goes to
 the spill file, in order, as before. On the owner PC the ring never holds more
 than about 20 batches in the same run, so nothing changes there.
 
+## Amendment: a longer wait for a trickle (2026-12-03)
+
+At 5 ms nearly every one of 200 file operations a second was committed on its
+own, and the engine used 16 % of a core of the owner PC. A longer wait for all
+streams is no answer: at 3,200 events/s a wait of 50 ms took the p50 of an
+event from 74 to 142 ms and the peak of the engine from 19 to 29 MB (three runs
+each), because the batches are full at 5 ms already. So the wait is 50 ms only
+while events keep coming at less than 1,000 a second, ends when the batch holds
+64 of them, and is 5 ms for the first event after a pause of 200 ms. A killed
+engine loses the events of at most that wait, as before of 5 ms: the bound of
+100 ms is unchanged, and what was lost is found by the reconcile of the next
+start.
+
 ## Evidence
 
 - rusqlite 0.40.2, checked 2026-10-22: <https://crates.io/crates/rusqlite/0.40.2>
