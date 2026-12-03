@@ -135,10 +135,8 @@ impl Onboarding {
     /// Draws the current step. `watches` are the folders added so far.
     pub fn show(&mut self, ui: &mut egui::Ui, watches: &[WatchInfo]) -> Vec<OnboardingAction> {
         let mut actions = Vec::new();
-        ui.horizontal(|ui| {
-            crate::brand::wordmark(ui, 28.0);
-            ui.label(format!("Step {} of 5", self.step.number()));
-        });
+        // No wordmark: the top bar above has it.
+        ui.label(format!("Step {} of 5", self.step.number()));
         ui.separator();
         match self.step {
             Step::Welcome => Self::welcome(ui),

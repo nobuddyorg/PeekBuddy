@@ -171,6 +171,32 @@ mod tests {
         assert!((contrast(Color32::WHITE, Color32::WHITE) - 1.0).abs() < 0.001);
     }
 
+    /// The top bar is on every screen, so a second wordmark on one of them
+    /// shows the name twice.
+    #[test]
+    fn only_the_top_bar_draws_the_wordmark() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![dir];
+        let mut callers = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                let source = path.extension().is_some_and(|ext| ext == "rs");
+                if source && name != "brand.rs" {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let calls = text.matches("wordmark(").count();
+                    callers.extend(std::iter::repeat_n(name, calls));
+                }
+            }
+        }
+        assert_eq!(callers, ["shell.rs"]);
+    }
+
     /// The accent is for the wordmark only: no other module names it.
     #[test]
     fn no_other_source_file_names_the_accent() {

@@ -708,10 +708,8 @@ impl SettingsScreen {
     fn about_section(&mut self, ui: &mut egui::Ui, actions: &mut Vec<SettingsAction>) {
         ui.add_space(8.0);
         ui.heading("About");
-        ui.horizontal(|ui| {
-            crate::brand::wordmark(ui, 22.0);
-            ui.label(&self.about.version);
-        });
+        // Plain text: the wordmark is in the top bar.
+        ui.label(format!("PeekBuddy {}", self.about.version));
         ui.label(format!(
             "Commit {} - {} - {}",
             self.about.git_sha,
