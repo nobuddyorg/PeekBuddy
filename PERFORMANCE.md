@@ -88,7 +88,10 @@ Gate values in `budgets.toml`:
 | `store.bytes_per_event` | <= 90 bytes | deterministic | pr-strict | `ingest` | calibrated | - | churn profile sustained-20k (#25) | segment file size / row count (#35) | F5; set by #35 (76 B measured: interned paths, both indexes, 4 KiB pages; inline paths cost 115 B) |
 | `store.commit.p99` | <= 15 ms | timing | nightly-trend | `owner-run` | calibrated | - | 10k events/s paced in batches of 8, a real on-disk writer (the ignored test ingest_rate of peekbuddy-store); owner PC: write per commit p50 1.0 ms, p99 3.0 to 3.4 ms, max 13 to 15 ms | cargo test --release -p peekbuddy-store --test ingest_rate -- --ignored --nocapture: `write per commit` of the report (CommitInfo::write_us) | #35 (6.3 ms measured on windows-2025; limit is about twice that) |
 | `store.writer.burst` | >= 50000 events/s | timing | nightly-trend | `owner-run` | calibrated | - | the writer bench store/batch_insert_1000 (1,000 rows and a commit per iteration; the trend runs 2.0 to 4.4 ms, 228k to 500k rows/s) | store-bench JSONL, later the writer bench (#26) | #35 (77k to 83k events/s measured; the 100k/s burst needs the ring of about 170k records or the spill, see ADR 0004) |
-| `engine.handles.stable` | <= 0 count | deterministic | pr-strict | `handles` | calibrated | 0 count | add/remove 10 roots three times (#48) | GetProcessHandleCount (#24) | F19 |
+| `engine.handles.stable` | <= 0 count | deterministic | pr-strict | `handles` | calibrated | - | add/remove 10 roots three times (#48) | GetProcessHandleCount (#24) | F19 |
+| `engine.endurance.private_bytes` | <= 1 MB | resource | nightly-strict | `endurance` | calibrated | - | about 200 file operations a second over 2,000 names, a burst of 2,000 and a pause and resume every 30 s; 50 minutes in the nightly | cargo xtask perf --scenario endurance: the lowest private bytes of the first and of the last quarter after 180 s of warm-up or a fifth of the run | owner PC (Intel N150, 2026-12-03, 900 s, 188,000 operations): 9.03 to 9.07 MB, and 8.93 to 9.03 in 720 s; with a leak of 64 bytes an event 12.4 to 19.1 in 720 s |
+| `engine.endurance.handles` | <= 2 count | deterministic | nightly-strict | `endurance` | calibrated | - | about 200 file operations a second over 2,000 names, a burst of 2,000 and a pause and resume every 30 s; 50 minutes in the nightly | cargo xtask perf --scenario endurance: the lowest handle count of the first and of the last quarter after 180 s of warm-up or a fifth of the run | owner PC (Intel N150, 2026-12-03, 900 s, 188,000 operations): 237 to 237; with a handle leaked by every pause and resume 250 to 276 in 720 s |
+| `engine.endurance.cpu` | <= 25 % | timing | nightly-trend | `endurance` | provisional | 0 % | about 200 file operations a second over 2,000 names, a burst of 2,000 and a pause and resume every 30 s; 50 minutes in the nightly | cargo xtask perf --scenario endurance: the CPU time for 1,000 operations of the first and of the last quarter after 180 s of warm-up or a fifth of the run | owner PC (Intel N150, 2026-12-03, 900 s, 188,000 operations): 858 to 844 ms for 1,000 operations (-1.6 %) |
 | `bench.perf.milestone_record` | <= 22 ns | timing | pr-ab | `bench-ab` | calibrated | - | criterion bench perf/milestone_record | cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %) | #26, #21 |
 | `bench.perf.counters_event` | <= 0.54 ns | timing | pr-ab | `bench-ab` | calibrated | - | criterion bench perf/counters_event | cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %) | #26, #21 |
 | `bench.metrics.process_list_300` | <= 1900 ns | timing | pr-ab | `bench-ab` | calibrated | - | criterion bench metrics/process_list_300 | cargo xtask bench-ab (same-runner A/B, warn +15 %, fail +50 %) | #26, #24 |
@@ -316,7 +319,7 @@ dependency list embedded by cargo-auditable.
 
 ## End-to-end harness (#27)
 
-`cargo xtask perf [--scenario startup|idle|memory|ingest|handles|all] [--runs n]
+`cargo xtask perf [--scenario startup|idle|memory|ingest|handles|endurance|all] [--runs n]
 [--idle-secs n] [--profile name]... [--ab <base-exe>] [--expect-fail <row id>]` runs
 the release `peekbuddy.exe` the way a user would and writes
 `target/perf/perf-results.json` (schema-versioned, with the runner label, OS
@@ -331,6 +334,7 @@ failure.
 | idle | `--perf-probe <idle-secs>`; CPU and context switches sampled from outside the process after a settle period and before the exit timer, memory and handles from the probe's closing sample | `engine.idle.cpu`, `engine.idle.wakes`, `engine.private_bytes.idle` |
 | ingest | `crates/peekbuddy/tests/perf_driver.rs::ingest` starts the exe on a watched tree and runs the churn profiles `burst-100k`, `sustained-20k` and `latency-10k` (#25); the ledger gives the achieved rate, the comparator the undetected loss, a 5 ms poller of the log the time from the end of an operation to its row being durable, and a sampler the peak private bytes | `ingest.sustained`, `ingest.undetected_loss`, `event.latency.p50`, `event.latency.p99`, `engine.private_bytes.burst` (from `latency-10k` and `burst-100k`), `capture.rearm_latency` (from the engine log of `latency-10k`) |
 | handles | `perf_driver.rs::handles` pauses and resumes all watches over the pipe three times with churn in between and reads `GetProcessHandleCount` after each cycle | `engine.handles.stable` |
+| endurance | `perf_driver.rs::endurance` keeps the exe under a steady load for `PEEKBUDDY_PERF_SECONDS` (600; the nightly 3,000): file operations over a fixed set of names, bursts, pauses. Every cache is full after the warm-up, so what still grows is a leak. Not part of `all` | `engine.endurance.private_bytes`, `engine.endurance.handles`, `engine.endurance.cpu` |
 
 The last column of the budget table below names the **scenario** of every row:
 one of these, or the check, bench or job that owns it (`bench-ab`,
@@ -346,12 +350,13 @@ reported. An ingest run whose generator did not reach its profile's target
 says `not exercised` for the rate rows: it measured the generator.
 
 **The harness has to be able to fail.** The nightly `perf harness self-check`
-job runs an exe against itself in A/B mode (which must not fail) and three
+job runs an exe against itself in A/B mode (which must not fail) and
 builds with a deliberate regression (`--features inject`, chosen by
 `PEEKBUDDY_INJECT`, compiled into no release: `check-release` looks for the
 variable's name in the exe): `timer` (a thread that wakes every second) must
 fail `engine.idle.wakes`, `handle-leak` (a handle per pause or resume) must
-fail `engine.handles.stable`, and `drop-row` (every 50th event dropped
+fail `engine.handles.stable` and `engine.endurance.handles`, `memory-leak` (64
+bytes an event) must fail `engine.endurance.private_bytes`, and `drop-row` (every 50th event dropped
 without a gap) must fail `ingest.undetected_loss`. `--expect-fail <row>` turns
 the run into that check. The nightly `idle 60 minutes` job runs the idle
 scenario for an hour under the `PeekBuddy.Light` WPR profile and uploads the

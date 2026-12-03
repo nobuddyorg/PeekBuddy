@@ -607,6 +607,51 @@ workload = "add/remove 10 roots three times (#48)"
 how = "GetProcessHandleCount (#24)"
 arch = ["x86_64", "aarch64"]
 
+[[budget]]
+id = "engine.endurance.private_bytes"
+metric = "growth of the private bytes of an engine under a steady load"
+unit = "MB"
+bound = "max"
+limit = 1
+class = "resource"
+gate = "nightly-strict"
+scenario = "endurance"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03, 900 s, 188,000 operations): 9.03 to 9.07 MB, and 8.93 to 9.03 in 720 s; with a leak of 64 bytes an event 12.4 to 19.1 in 720 s"
+workload = "about 200 file operations a second over 2,000 names, a burst of 2,000 and a pause and resume every 30 s; 50 minutes in the nightly"
+how = "cargo xtask perf --scenario endurance: the lowest private bytes of the first and of the last quarter after 180 s of warm-up or a fifth of the run"
+arch = ["x86_64"]
+
+[[budget]]
+id = "engine.endurance.handles"
+metric = "growth of the handle count of an engine under a steady load"
+unit = "count"
+bound = "max"
+limit = 2
+class = "deterministic"
+gate = "nightly-strict"
+scenario = "endurance"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03, 900 s, 188,000 operations): 237 to 237; with a handle leaked by every pause and resume 250 to 276 in 720 s"
+workload = "about 200 file operations a second over 2,000 names, a burst of 2,000 and a pause and resume every 30 s; 50 minutes in the nightly"
+how = "cargo xtask perf --scenario endurance: the lowest handle count of the first and of the last quarter after 180 s of warm-up or a fifth of the run"
+arch = ["x86_64"]
+
+[[budget]]
+id = "engine.endurance.cpu"
+metric = "growth of the CPU time of one operation under a steady load"
+unit = "%"
+bound = "max"
+limit = 25
+class = "timing"
+gate = "nightly-trend"
+scenario = "endurance"
+status = "provisional"
+source = "owner PC (Intel N150, 2026-12-03, 900 s, 188,000 operations): 858 to 844 ms for 1,000 operations (-1.6 %)"
+workload = "about 200 file operations a second over 2,000 names, a burst of 2,000 and a pause and resume every 30 s; 50 minutes in the nightly"
+how = "cargo xtask perf --scenario endurance: the CPU time for 1,000 operations of the first and of the last quarter after 180 s of warm-up or a fifth of the run"
+arch = ["x86_64"]
+
 # Micro-benchmarks (#26): one row per criterion id in benches/benches/,
 # `bench.` + the id with `/` as `.`. `cargo xtask bench-ab` compares base and
 # head on the same runner; there is no absolute limit (F11).
