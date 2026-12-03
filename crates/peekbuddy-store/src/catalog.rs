@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::schema::{APPLICATION_ID, SCHEMA_VERSION};
+use crate::schema::{APPLICATION_ID, SCHEMA_VERSION, TICKS_PER_HOUR, hour_bucket};
 
 const CATALOG_VERSION: i64 = 1;
 
@@ -314,6 +314,82 @@ pub fn is_segment_name(name: &str) -> bool {
     date_ok && extra.is_none_or(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// The rows of a segment: how many, and their first and last id and time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    rows: i64,
+    first_id: i64,
+    last_id: i64,
+    first_ts: i64,
+    last_ts: i64,
+}
+
+/// The extent without reading the event table (#665): the ends by id, and the
+/// rows and hours from `stats`, which every commit keeps with its rows. The
+/// open day file is described at every start, and the events of a busy day
+/// are tens of megabytes. `None` when the counts and the ids do not agree:
+/// then the table says. A row lost between the ends is not seen here; a read
+/// of the log meets it.
+///
+/// The times are those of the first and the last row; rows of an earlier or
+/// later hour than these (a clock that was set) widen them to that hour.
+fn extent_of_stats(conn: &Connection) -> Option<Extent> {
+    let (rows, first_hour, last_hour): (Option<i64>, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT sum(n), min(hour_ts), max(hour_ts) FROM stats",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .ok()?;
+    let end = |order: &str| -> Option<(i64, i64)> {
+        conn.query_row(
+            &format!("SELECT id, ts FROM event ORDER BY id {order} LIMIT 1"),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+    };
+    let (first_id, first_ts) = end("ASC")?;
+    let (last_id, last_ts) = end("DESC")?;
+    let (rows, first_hour, last_hour) = (rows?, first_hour?, last_hour?);
+    if last_id.checked_sub(first_id)?.checked_add(1)? != rows {
+        return None;
+    }
+    Some(Extent {
+        rows,
+        first_id,
+        last_id,
+        first_ts: if first_hour < hour_bucket(first_ts) {
+            first_hour
+        } else {
+            first_ts
+        },
+        last_ts: if last_hour > hour_bucket(last_ts) {
+            last_hour.saturating_add(TICKS_PER_HOUR - 1)
+        } else {
+            last_ts
+        },
+    })
+}
+
+/// The extent from the event table itself, which is read in full.
+fn extent_of_events(conn: &Connection) -> rusqlite::Result<Extent> {
+    conn.query_row(
+        "SELECT count(*), coalesce(min(id), 0), coalesce(max(id), 0), \
+         coalesce(min(ts), 0), coalesce(max(ts), 0) FROM event",
+        [],
+        |row| {
+            Ok(Extent {
+                rows: row.get(0)?,
+                first_id: row.get(1)?,
+                last_id: row.get(2)?,
+                first_ts: row.get(3)?,
+                last_ts: row.get(4)?,
+            })
+        },
+    )
+}
+
 /// Reads a segment file read-only and describes it, or says why not.
 ///
 /// # Errors
@@ -340,27 +416,21 @@ pub fn describe(path: &Path) -> Result<SegmentRow, String> {
     if version > i64::from(SCHEMA_VERSION) {
         return Err(format!("schema version {version} is newer than this build"));
     }
-    let (rows, first_id, last_id, first_ts, last_ts): (i64, Option<i64>, Option<i64>, i64, i64) =
-        conn.query_row(
-            "SELECT count(*), min(id), max(id), coalesce(min(ts), 0), coalesce(max(ts), 0) \
-             FROM event",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .map_err(|error| format!("damaged: {error}"))?;
+    let Extent {
+        rows,
+        first_id,
+        last_id,
+        first_ts,
+        last_ts,
+    } = match extent_of_stats(&conn) {
+        Some(extent) => extent,
+        None => extent_of_events(&conn).map_err(|error| format!("damaged: {error}"))?,
+    };
     let bytes = std::fs::metadata(path).map_or(0, |meta| i64::try_from(meta.len()).unwrap_or(0));
     Ok(SegmentRow {
         file,
-        first_id: first_id.unwrap_or(0),
-        last_id: last_id.unwrap_or(0),
+        first_id,
+        last_id,
         first_ts,
         last_ts,
         rows,
