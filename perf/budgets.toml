@@ -667,6 +667,51 @@ workload = "about 200 file operations a second over 2,000 names, a burst of 2,00
 how = "cargo xtask perf --scenario endurance: the CPU time for 1,000 operations of the first and of the last quarter after 180 s of warm-up or a fifth of the run"
 arch = ["x86_64"]
 
+[[budget]]
+id = "engine.many_dirs.first_start"
+metric = "private bytes once idle after the first start over a large tree, excluding change-notification buffers"
+unit = "MB"
+bound = "max"
+limit = 22
+class = "resource"
+gate = "nightly-strict"
+scenario = "many-dirs"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03): 16.5 and 18.3 MB with 100,000 directories, 12.3 to 12.6 with 20,000; the interner of the writer is full then (131,072 names, about 11 MiB)"
+workload = "100,000 directories with a file each in 10 watches"
+how = "cargo xtask perf --scenario many-dirs: PrivateUsage once the engine used less than 20 ms of CPU in five seconds, minus the buffers of the watched roots"
+arch = ["x86_64"]
+
+[[budget]]
+id = "engine.many_dirs.later_start"
+metric = "private bytes once idle after a later start over a large tree, excluding change-notification buffers"
+unit = "MB"
+bound = "max"
+limit = 15
+class = "resource"
+gate = "nightly-strict"
+scenario = "many-dirs"
+status = "calibrated"
+source = "F8, R5: the 15 MB with 100k watched directories that engine.private_bytes.idle named before #671; owner PC (Intel N150, 2026-12-03): 8.4 and 8.5 MB"
+workload = "100,000 directories with a file each in 10 watches"
+how = "as engine.many_dirs.first_start, after the second start"
+arch = ["x86_64"]
+
+[[budget]]
+id = "engine.many_dirs.cpu"
+metric = "CPU time of a later start for one directory or file of the tree"
+unit = "us"
+bound = "max"
+limit = 300
+class = "timing"
+gate = "nightly-trend"
+scenario = "many-dirs"
+status = "provisional"
+source = "owner PC (Intel N150, Defender on, 2026-12-03): 107 us with 100,000 directories, 120 with 20,000, of which 5 in user mode: opening the directories is what costs"
+workload = "100,000 directories with a file each in 10 watches"
+how = "cargo xtask perf --scenario many-dirs: GetProcessTimes of the second start over the directories and files"
+arch = ["x86_64"]
+
 # Micro-benchmarks (#26): one row per criterion id in benches/benches/,
 # `bench.` + the id with `/` as `.`. `cargo xtask bench-ab` compares base and
 # head on the same runner; there is no absolute limit (F11).

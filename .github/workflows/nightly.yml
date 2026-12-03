@@ -855,10 +855,35 @@ jobs:
           path: target/perf/*.json
           if-no-files-found: warn
 
+  many-dirs:
+    # Two starts over 100,000 watched directories.
+    name: many dirs (windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install && rustup show
+      - run: cargo build --release --locked -p peekbuddy
+      - name: Two starts over a large tree
+        env:
+          PEEKBUDDY_PERF_DIRS: "100000"
+        run: cargo xtask perf --scenario many-dirs --exe target/release/peekbuddy.exe --out target/perf/many-dirs.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: many-dirs
+          path: target/perf/many-dirs.json
+          if-no-files-found: warn
+
   report:
     name: report
     if: always() && github.event_name == 'schedule'
-    needs: [miri, fuzz, proptest-long, stress, soak, vhd, beta, fresh-deps, mutants-scope, mutants, mutation-score, mutants-core-linux, bench-trend, query-bench, viewer-memory, zero-loss, perf-selfcheck, idle-60, endurance]
+    needs: [miri, fuzz, proptest-long, stress, soak, vhd, beta, fresh-deps, mutants-scope, mutants, mutation-score, mutants-core-linux, bench-trend, query-bench, viewer-memory, zero-loss, perf-selfcheck, idle-60, endurance, many-dirs]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

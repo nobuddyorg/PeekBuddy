@@ -1,7 +1,8 @@
 //! The scenarios of `cargo xtask perf` that need the engine's log and its
 //! pipe: **ingest** (the real exe under a churn profile, #25), **handles**
-//! (pause and resume cycles over the pipe, #27, #269) and **endurance** (a
-//! steady load for a long time: what grows). `cargo xtask perf`
+//! (pause and resume cycles over the pipe, #27, #269), **endurance** (a
+//! steady load for a long time: what grows) and **many-dirs** (a start over a
+//! large tree). `cargo xtask perf`
 //! runs them in release mode with `PEEKBUDDY_PERF_EXE` (the exe to measure),
 //! `PEEKBUDDY_PERF_OUT` (the JSON file to write) and `PEEKBUDDY_PERF_PROFILE`
 //! (the churn profile); without these they are ignored tests that do nothing.
@@ -660,6 +661,147 @@ fn endurance() {
         "cpuMsPer1000Early": cpu_per_1000(early),
         "cpuMsPer1000Late": cpu_per_1000(late),
         "curve": curve,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+/// Watches of the many-dirs run.
+const MANY_ROOTS: usize = 10;
+
+/// Builds `dirs` directories with a file each below [`MANY_ROOTS`] roots and
+/// returns the settings that watch them.
+fn many_tree(root: &Path, dirs: usize) -> String {
+    let mut settings = String::new();
+    for index in 0..MANY_ROOTS {
+        use std::fmt::Write as _;
+
+        let path = root.join(format!("w{index}"));
+        std::fs::create_dir_all(&path).unwrap();
+        let path = std::fs::canonicalize(&path).unwrap();
+        let plain = path.to_string_lossy();
+        let plain = plain.trim_start_matches(r"\\?\");
+        writeln!(
+            settings,
+            "[[watch]]\nid = \"w{index}\"\npath = '{plain}'\nbuffer_kib = 1024"
+        )
+        .unwrap();
+    }
+    std::thread::scope(|scope| {
+        for index in 0..MANY_ROOTS {
+            scope.spawn(move || {
+                for number in (index..dirs).step_by(MANY_ROOTS) {
+                    // A hundred to a folder, as deep as a real tree needs.
+                    let dir = root
+                        .join(format!("w{index}"))
+                        .join(format!("a{}", number / 100_000))
+                        .join(format!("b{}", number / 1_000))
+                        .join(format!("c{number}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("f.txt"), b"x").unwrap();
+                }
+            });
+        }
+    });
+    settings
+}
+
+/// One start of the engine over the tree, until it has nothing to do.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bytes and ticks of a run, far below 2^52"
+)]
+fn many_start(data: &Path, probe: &Path) -> serde_json::Value {
+    let began = Instant::now();
+    let mut engine = start(data);
+    let window = wait_for_window(data, &mut engine.child.0);
+    let up = began.elapsed();
+    let process = metrics::open_process(engine.child.0.id()).unwrap();
+    let ticks = |cpu: metrics::CpuTimes| cpu.user + cpu.kernel;
+    // Nothing to do: less than 20 ms of CPU in five seconds.
+    let (mut peak, mut quiet_since) = (0_u64, Instant::now());
+    let mut last = ticks(metrics::cpu_times(process.as_handle()).unwrap());
+    let mut busy = began.elapsed();
+    while quiet_since.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(250));
+        peak = peak.max(metrics::memory(process.as_handle()).unwrap().private_bytes);
+        let now = ticks(metrics::cpu_times(process.as_handle()).unwrap());
+        if now.saturating_sub(last) > 200_000 {
+            quiet_since = Instant::now();
+            busy = began.elapsed();
+            last = now;
+        }
+        assert!(
+            began.elapsed() < Duration::from_mins(30),
+            "the engine was still busy after half an hour"
+        );
+    }
+    let cpu = metrics::cpu_times(process.as_handle()).unwrap();
+    let idle = metrics::memory(process.as_handle()).unwrap().private_bytes;
+    let handles = metrics::handle_count(process.as_handle()).unwrap();
+    // It sees a change in the last directory of the tree.
+    let before = engine::newest_id(data);
+    std::fs::write(probe, b"changed").unwrap();
+    let changed = Instant::now();
+    while engine::newest_id(data) == before {
+        assert!(
+            changed.elapsed() < Duration::from_secs(30),
+            "a change in the tree was not logged"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    quit(window, &mut engine.child.0);
+    let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+    let ms = |ticks: u64| ticks as f64 / 10_000.0;
+    json!({
+        "windowSeconds": up.as_secs_f64(),
+        "busySeconds": busy.as_secs_f64(),
+        "userMs": ms(cpu.user),
+        "kernelMs": ms(cpu.kernel),
+        "peakMb": mb(peak),
+        "idleMb": mb(idle),
+        "handles": handles,
+    })
+}
+
+/// The engine over `PEEKBUDDY_PERF_DIRS` watched directories (default
+/// 20,000; the budget names 100,000) with a file each: the first start, which
+/// records the tree, and the second, which compares it.
+#[test]
+#[ignore = "run by `cargo xtask perf --scenario many-dirs`"]
+fn many_dirs() {
+    let Some(out) = out() else {
+        return;
+    };
+    let dirs: usize = std::env::var("PEEKBUDDY_PERF_DIRS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(20_000);
+    let dir = TestDir::new("perf-many-dirs").unwrap();
+    let data = dir.path().join("data");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(&data).unwrap();
+    let watches = many_tree(&tree, dirs);
+    std::fs::write(
+        data.join("settings.toml"),
+        format!("version = 1\n[general]\nfirst_run = false\n{watches}"),
+    )
+    .unwrap();
+    let last = dirs - 1;
+    let probe = tree
+        .join(format!("w{}", last % MANY_ROOTS))
+        .join(format!("a{}", last / 100_000))
+        .join(format!("b{}", last / 1_000))
+        .join(format!("c{last}"))
+        .join("f.txt");
+    let first = many_start(&data, &probe);
+    let second = many_start(&data, &probe);
+    let document = json!({
+        "scenario": "manyDirs",
+        "dirs": dirs,
+        "roots": MANY_ROOTS,
+        "buffersMb": MANY_ROOTS,
+        "first": first,
+        "second": second,
     });
     std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
 }

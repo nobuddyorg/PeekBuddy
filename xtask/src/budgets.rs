@@ -22,6 +22,7 @@ const SCENARIOS: &[&str] = &[
     "handles",
     "viewer-memory",
     "endurance",
+    "many-dirs",
     "kill-soak",
     "test",
     "query-bench",
