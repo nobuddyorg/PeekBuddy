@@ -17,12 +17,12 @@ limit = 450
 class = "timing"
 gate = "pr-ab"
 scenario = "startup"
-status = "provisional"
-source = "F7; the owner-PC value was measured with 0 watches, calibrate again (#671)"
+status = "calibrated"
+source = "F7; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): medians 240.9 and 247.8 ms"
 workload = "10 roots of 110 entries each, one preset, one rule; warm start"
 how = "TraceLogging milestone + --perf-probe JSON (#21, #24)"
 arch = ["x86_64", "aarch64"]
-owner_pc = 170.261
+owner_pc = 240.932
 
 [[budget]]
 id = "engine.startup.cpu"
@@ -33,12 +33,12 @@ limit = 300
 class = "timing"
 gate = "pr-ab"
 scenario = "startup"
-status = "provisional"
-source = "F7; the owner-PC value was measured with 0 watches, calibrate again (#671)"
+status = "calibrated"
+source = "F7; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): medians 187.5 ms twice"
 workload = "10 roots of 110 entries each, one preset, one rule; warm start"
 how = "GetProcessTimes at the ready milestone (#24)"
 arch = ["x86_64", "aarch64"]
-owner_pc = 62.5
+owner_pc = 187.5
 
 [[budget]]
 id = "engine.startup.disk_read"
@@ -49,12 +49,12 @@ limit = 1
 class = "timing"
 gate = "pr-ab"
 scenario = "startup"
-status = "provisional"
-source = "F7; the owner-PC value was measured with 0 watches, calibrate again (#671)"
+status = "calibrated"
+source = "F7; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): 0.07 MB twice"
 workload = "10 roots of 110 entries each, one preset, one rule; warm start"
 how = "GetProcessIoCounters at the ready milestone (#24)"
 arch = ["x86_64", "aarch64"]
-owner_pc = 0.0165
+owner_pc = 0.069534
 
 [[budget]]
 id = "viewer.first_frame.warm"
@@ -81,8 +81,8 @@ limit = 0.05
 class = "timing"
 gate = "nightly-ab"
 scenario = "idle"
-status = "provisional"
-source = "F6; the owner-PC value was measured with 0 watches, calibrate again (#671)"
+status = "calibrated"
+source = "F6; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): 0 % in four windows of 55 s"
 workload = "10 roots of 110 entries each, one preset, one rule; no events for 60 s"
 how = "GetProcessTimes delta over 60 s (#27)"
 arch = ["x86_64", "aarch64"]
@@ -97,8 +97,8 @@ limit = 2
 class = "deterministic"
 gate = "pr-strict"
 scenario = "idle"
-status = "provisional"
-source = "F6; the owner-PC value was measured with 0 watches, calibrate again (#671)"
+status = "calibrated"
+source = "F6; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): 0 in four windows of 55 s"
 workload = "10 roots of 110 entries each, one preset, one rule; no events for 60 s"
 how = "context switches from a 60 s WPR CPU trace (#27)"
 arch = ["x86_64", "aarch64"]
@@ -106,19 +106,19 @@ owner_pc = 0.0
 
 [[budget]]
 id = "engine.private_bytes.idle"
-metric = "private bytes while idle, change-notification buffers included"
+metric = "private bytes while idle, excluding change-notification buffers"
 unit = "MB"
 bound = "max"
 limit = 15
 class = "resource"
 gate = "nightly-trend"
 scenario = "idle"
-status = "provisional"
-source = "F8, R5; the owner-PC value was measured with 0 watches, calibrate again (#671)"
+status = "calibrated"
+source = "F8, R5; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): 16.4 to 16.5 MB in all, of which 10 MB are the notification buffers of 10 roots"
 workload = "10 roots of 110 entries each, one preset, one rule; no events for 60 s"
-how = "PROCESS_MEMORY_COUNTERS_EX2.PrivateUsage (#24)"
+how = "PROCESS_MEMORY_COUNTERS_EX2.PrivateUsage minus the buffers of the watched roots (#24)"
 arch = ["x86_64", "aarch64"]
-owner_pc = 2.93
+owner_pc = 6.51
 
 [[budget]]
 id = "engine.private_bytes.burst"

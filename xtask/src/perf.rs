@@ -461,6 +461,9 @@ struct External {
 /// The watches the startup and idle scenarios run with: the "10 roots" of
 /// the budget table (#671).
 const WATCHES: usize = 10;
+/// The notification buffer of each watch, in KiB: the engine's default,
+/// written out so that what is subtracted is what was asked for.
+const BUFFER_KIB: usize = 1024;
 /// Folders in each watched tree.
 const TREE_FOLDERS: usize = 10;
 /// Files in each of those folders.
@@ -473,6 +476,13 @@ fn workload() -> String {
         "{WATCHES} roots of {} entries each, one preset, one rule",
         TREE_FOLDERS * (TREE_FILES + 1)
     )
+}
+
+/// The notification buffers of the watches in MB (1,048,576 bytes), which
+/// `engine.private_bytes.idle` excludes. The reader's spare buffer is not
+/// counted, so it stays in the number.
+fn buffers_mb() -> f64 {
+    as_f64((WATCHES * BUFFER_KIB) as u64) / 1_024.0
 }
 
 /// The `settings.toml` of the startup and idle scenarios: [`WATCHES`]
@@ -489,7 +499,10 @@ fn workload_settings(tree: &Path) -> String {
     for index in 0..WATCHES {
         let path = tree.join(format!("w{index}"));
         let quoted = toml::Value::String(path.display().to_string()).to_string();
-        let _ = write!(text, "\n[[watch]]\nid = \"w{index}\"\npath = {quoted}\n");
+        let _ = write!(
+            text,
+            "\n[[watch]]\nid = \"w{index}\"\npath = {quoted}\nbuffer_kib = {BUFFER_KIB}\n"
+        );
     }
     text.push_str("\n[[rule]]\nname = \"New logs\"\nglob = \"*.log\"\nkinds = [\"created\"]\n");
     text
@@ -864,8 +877,12 @@ fn measure_idle(
     rows.push(judge(
         budgets,
         "engine.private_bytes.idle",
-        idle.private_mb,
-        &note,
+        idle.private_mb - buffers_mb(),
+        &format!(
+            "{note}; {:.2} MB less {:.0} MB of notification buffers",
+            idle.private_mb,
+            buffers_mb()
+        ),
     ));
     detail.insert(
         String::from("idle"),
@@ -875,6 +892,7 @@ fn measure_idle(
             "cpuPercent": idle.cpu_percent,
             "wakesPerMin": idle.wakes_per_min,
             "privateMb": idle.private_mb,
+            "buffersMb": buffers_mb(),
             "workingSetMb": idle.working_set_mb,
             "handles": idle.handles,
         }),
@@ -1358,6 +1376,13 @@ mod tests {
         let path = watches[3]["path"].as_str().unwrap();
         assert!(path.starts_with(tree) && path.ends_with("w3"), "{path}");
         assert_eq!(watches[3]["id"].as_str(), Some("w3"));
+        // What the idle row subtracts is what the watches ask for.
+        let kib: i64 = watches
+            .iter()
+            .map(|watch| watch["buffer_kib"].as_integer().unwrap())
+            .sum();
+        assert_eq!(kib, 10_240);
+        assert!((super::buffers_mb() - 10.0).abs() < 1e-9);
         assert_eq!(doc["rule"].as_array().unwrap().len(), 1);
         assert_eq!(doc["filters"]["presets"][0].as_str(), Some("build-dirs"));
         assert_eq!(doc["general"]["first_run"].as_bool(), Some(false));
