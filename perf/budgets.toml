@@ -772,6 +772,66 @@ workload = "a viewer in a real window on the log of an engine that records about
 how = "cargo xtask perf --scenario viewer-live, also part of perf-baremetal.ps1: GetProcessTimes and PrivateUsage over the last two thirds of the run"
 arch = ["x86_64"]
 
+[[budget]]
+id = "ingest.high_rate.undetected_loss"
+metric = "notifications a second watcher was given that have neither a row nor a gap"
+unit = "count"
+bound = "max"
+limit = 0
+class = "deterministic"
+gate = "nightly-strict"
+scenario = "high-rate"
+status = "calibrated"
+source = "F2; owner PC (Intel N150, Defender on, 2026-12-03): 0 in three runs of 300,000 to 423,000 changes. Windows told 3 to 6 changes of them to no watcher"
+workload = "20,000 changes a second for 20 s to the times of 400 open files, by four threads"
+how = "cargo xtask perf --scenario high-rate: rows of the log against what a second watcher was told, file by file"
+arch = ["x86_64"]
+
+[[budget]]
+id = "ingest.high_rate.sustained"
+metric = "changes a second the engine keeps up with: no gap, and its rows in the log within 5 s"
+unit = "changes/s"
+bound = "min"
+limit = 19000
+class = "timing"
+gate = "nightly-trend"
+scenario = "high-rate"
+status = "provisional"
+source = "F2; owner PC (Intel N150, Defender on, 2026-12-03): 19,952 a second, done 0.3 s later; 26,012 without a limit, done 2.8 s later; no hosted run yet"
+workload = "20,000 changes a second for 20 s to the times of 400 open files, by four threads"
+how = "cargo xtask perf --scenario high-rate: rows of the log against what a second watcher was told, file by file"
+arch = ["x86_64"]
+
+[[budget]]
+id = "ingest.high_rate.cpu"
+metric = "CPU time of the engine for one row"
+unit = "us"
+bound = "max"
+limit = 100
+class = "timing"
+gate = "nightly-trend"
+scenario = "high-rate"
+status = "provisional"
+source = "owner PC (Intel N150, Defender on, 2026-12-03): 42 us at 20,000 a second, 76 at 10,000, 117 at 5,000"
+workload = "20,000 changes a second for 20 s to the times of 400 open files, by four threads"
+how = "cargo xtask perf --scenario high-rate: rows of the log against what a second watcher was told, file by file"
+arch = ["x86_64"]
+
+[[budget]]
+id = "ingest.high_rate.private_bytes"
+metric = "peak private bytes of the engine"
+unit = "MB"
+bound = "max"
+limit = 40
+class = "resource"
+gate = "nightly-trend"
+scenario = "high-rate"
+status = "calibrated"
+source = "F8; owner PC (Intel N150, Defender on, 2026-12-03): 16.2 MB at 20,000 a second, 22.6 at 26,000"
+workload = "20,000 changes a second for 20 s to the times of 400 open files, by four threads"
+how = "cargo xtask perf --scenario high-rate: rows of the log against what a second watcher was told, file by file"
+arch = ["x86_64"]
+
 # Micro-benchmarks (#26): one row per criterion id in benches/benches/,
 # `bench.` + the id with `/` as `.`. `cargo xtask bench-ab` compares base and
 # head on the same runner; there is no absolute limit (F11).
