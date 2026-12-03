@@ -206,6 +206,8 @@ pub mod fake {
         threads: Vec<ThreadId>,
         calls: usize,
         extents: usize,
+        /// How often the newest id was asked for.
+        heads: usize,
         hidden: u64,
         /// How long a count takes, asking its stop every millisecond.
         hidden_takes: Duration,
@@ -235,6 +237,7 @@ pub mod fake {
                     threads: Vec::new(),
                     calls: 0,
                     extents: 0,
+                    heads: 0,
                     hidden: 0,
                     hidden_takes: Duration::ZERO,
                     order: Vec::new(),
@@ -307,6 +310,11 @@ pub mod fake {
         /// The threads that asked for pages.
         pub fn threads(&self) -> Vec<ThreadId> {
             self.with(|s| s.threads.clone())
+        }
+
+        /// How often the newest id was asked for.
+        pub fn heads(&self) -> usize {
+            self.with(|s| s.heads)
         }
 
         /// How many page requests were answered.
@@ -427,7 +435,10 @@ pub mod fake {
 
         fn newest_id(&self) -> Result<Option<i64>, String> {
             // Not counted in `extents`: the tests count the view's reads.
-            self.with(|s| Ok((s.last >= s.first).then_some(s.last)))
+            self.with(|s| {
+                s.heads += 1;
+                Ok((s.last >= s.first).then_some(s.last))
+            })
         }
 
         fn extent(&self) -> Result<Option<Extent>, String> {

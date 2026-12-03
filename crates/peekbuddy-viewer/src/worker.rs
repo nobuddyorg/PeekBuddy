@@ -559,6 +559,13 @@ impl Runner {
         }
     }
 
+    /// Waits longer for the next poll, as this one found nothing: from a
+    /// floor, as a zero interval doubled is still zero, and a worker that
+    /// polls without a pause pegs a core (#653).
+    fn back_off(&mut self) {
+        self.interval = (self.interval.max(FAST) * 2).min(SLOW);
+    }
+
     /// One poll of the tail: the rows newer than the cursor, made with
     /// `make`, newest first; `None` when there are none (or a job waits).
     /// `id` gives a made row's id.
@@ -581,6 +588,14 @@ impl Runner {
         } else {
             self.source.newest_id().ok().flatten()
         };
+        if let (Some(head), Some(seen)) = (head, cursor)
+            && head <= seen
+        {
+            // Nothing is newer, and a page would open the store's files again
+            // to say so: a log at rest is polled once a second.
+            self.back_off();
+            return None;
+        }
         let fetch = cursor.map_or(
             Fetch::Seek {
                 index: 0,
@@ -605,9 +620,7 @@ impl Runner {
             watch.cursor = Some(watch.cursor.map_or(head, |seen| seen.max(head)));
         }
         if fetched.rows.is_empty() {
-            // From a floor: a zero interval doubled is still zero, and a
-            // worker that polls without a pause pegs a core (#653).
-            self.interval = (self.interval.max(FAST) * 2).min(SLOW);
+            self.back_off();
             return None;
         }
         let newest = fetched.rows.first().map(&id);
@@ -760,19 +773,19 @@ mod tests {
             cursor: None,
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        while log.scans().len() < 3 {
-            assert!(Instant::now() < deadline, "three polls did not happen");
+        while log.heads() < 4 {
+            assert!(Instant::now() < deadline, "four polls did not happen");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let scans = log.scans();
-        assert_eq!(scans.first(), Some(&10_000), "{scans:?}");
-        assert_eq!(scans.get(1..3), Some(&[0, 0][..]), "{scans:?}");
+        // The first poll scanned all of it, the others asked only for the
+        // newest id.
+        assert_eq!(log.scans(), [10_000]);
         log.grow(5);
-        while log.scans().len() < 4 {
-            assert!(Instant::now() < deadline, "no fourth poll");
+        while log.scans().len() < 2 {
+            assert!(Instant::now() < deadline, "the new rows were not scanned");
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(log.scans().get(3), Some(&5));
+        assert_eq!(log.scans(), [10_000, 5]);
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         assert!(worker.poll().is_none());
         worker.shutdown();
