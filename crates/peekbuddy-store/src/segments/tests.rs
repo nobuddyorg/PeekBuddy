@@ -55,3 +55,52 @@ fn a_seal_context_shows_its_directory_and_caps_in_debug_output() {
     assert!(text.contains("data-dir-name"), "{text}");
     assert!(text.contains("max_age_days: Some(7)"), "{text}");
 }
+
+/// The size of the file is asked for at once, and then once for every 256 KiB
+/// of the cap in rows: 4,096 at the default and at most, each row at a small
+/// one.
+#[test]
+fn the_size_of_a_file_is_asked_for_every_few_thousand_rows() {
+    for (cap, every) in [
+        (crate::segment::DEFAULT_SIZE_CAP, 4_096),
+        (u64::MAX, 4_096),
+        (64 << 20, 256),
+        (256 << 10, 1),
+        (0, 1),
+    ] {
+        assert_eq!(size_check_rows(cap), every, "{cap}");
+        let mut state = SegmentState {
+            rotation: Rotation {
+                dir: PathBuf::new(),
+                day_of: Arc::new(|_| DayKey {
+                    year: 2026,
+                    month: 12,
+                    day: 3,
+                }),
+                size_cap: cap,
+            },
+            context: SealContext {
+                dir: PathBuf::new(),
+                catalog: Arc::new(Mutex::new(Catalog::open_in_memory().unwrap())),
+                caps: Caps::default(),
+                retire: Arc::new(retention::NoViewer),
+                system: Arc::default(),
+            },
+            file: String::new(),
+            day: DayKey {
+                year: 2026,
+                month: 12,
+                day: 3,
+            },
+            first_id: 1,
+            first_ts: 0,
+            last_ts: 0,
+            sized_at: None,
+            sealers: Vec::new(),
+        };
+        assert!(state.size_due(100), "the first time, {cap}");
+        assert!(!state.size_due(100 + every - 1) || every == 1, "{cap}");
+        assert!(state.size_due(100 + 2 * every), "{cap}");
+        assert!(!state.size_due(100 + 2 * every), "asked just now, {cap}");
+    }
+}

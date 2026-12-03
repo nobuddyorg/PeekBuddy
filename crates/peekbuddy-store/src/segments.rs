@@ -73,8 +73,35 @@ pub struct SegmentState {
     pub first_ts: i64,
     /// Timestamp of its last event.
     pub last_ts: i64,
+    /// The next id when its size was last asked for; `None` before the first
+    /// time.
+    pub sized_at: Option<i64>,
     /// Sealing threads still running.
     pub sealers: Vec<JoinHandle<()>>,
+}
+
+/// Rows between two looks at the size of a file with the cap `size_cap`: the
+/// size of a file and of its log are two calls that a virus scanner sees, too
+/// much for each of twenty commits a second, and a row is far below the 256
+/// KiB of the cap that stand for one here.
+#[must_use]
+pub fn size_check_rows(size_cap: u64) -> i64 {
+    i64::try_from((size_cap >> 18).clamp(1, 4_096)).unwrap_or(1)
+}
+
+impl SegmentState {
+    /// Whether the size of the file is to be asked for, now that `next_id` is
+    /// the id of the next row; then it counts as asked.
+    pub fn size_due(&mut self, next_id: i64) -> bool {
+        let every = size_check_rows(self.rotation.size_cap);
+        let due = self
+            .sized_at
+            .is_none_or(|at| next_id.saturating_sub(at) >= every);
+        if due {
+            self.sized_at = Some(next_id);
+        }
+        due
+    }
 }
 
 impl std::fmt::Debug for SegmentState {
