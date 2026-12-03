@@ -32,6 +32,10 @@ A group is committed when it holds 1,000 events, or 5 ms after its **first**
 event, and never later than 100 ms (`policy::Policy`). Restarting the 5 ms at
 every event would never fire under steady arrivals: the spike measured p50
 51 ms for that reading and 3.2 ms for the first-event reading (report 0005).
+While events keep coming at less than 1,000 a second the wait is 50 ms, or
+until the group holds 64 events: at 5 ms nearly every one of 200 changes a
+second had a commit of its own, 16 % of a core. The first event after a pause
+of 200 ms, and a faster stream, are committed after 5 ms.
 The wait exists only while events are pending; an idle writer sleeps without a
 timeout. After a commit the writer arms one 1 s wait to run a single `PASSIVE`
 checkpoint when the burst is over; a live log above 4 MiB is checkpointed between

@@ -83,7 +83,8 @@ flowchart LR
 ```
 
 - **Group commit** (R1): the writer waits a short coalescing window (default
-  5 ms) and commits at the latest after 1,000 events or 100 ms.
+  5 ms; 50 ms while events trickle in at less than 1,000 a second) and commits
+  at the latest after 1,000 events or 100 ms.
 - **Raw is truth** (F3): one row per raw record. Rename stitching, atomic-save
   detection and coalescing are views over the raw rows
   ([ADR 0003](adr/0003-raw-is-truth.md)).
