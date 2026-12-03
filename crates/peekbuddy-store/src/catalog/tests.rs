@@ -257,3 +257,109 @@ fn a_reader_refuses_a_newer_catalog_and_upgrades_an_older_one() {
     drop(catalog);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A segment written by the writer, one row for each time.
+fn written(dir: &Path, name: &str, times: &[u64]) -> PathBuf {
+    use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
+
+    let path = dir.join(name);
+    let mut writer = crate::writer::Writer::open(&path).unwrap();
+    for chunk in times.chunks(7) {
+        let mut batch = crate::batch::Batch::with_capacity(chunk.len(), 4_096);
+        for &ts in chunk {
+            let file: Vec<u16> = format!("file{ts}.txt").encode_utf16().collect();
+            let event = Event {
+                ts,
+                qpc: ts,
+                src_ts: 0,
+                source: Source::Rdcw,
+                kind: Kind::Created,
+                raw_mask: 1,
+                source_info: 0,
+                is_dir: false,
+                size: 1,
+                attrs: 0x20,
+                reparse_tag: 0,
+                file_id: u128::from(ts),
+                parent_file_id: 5,
+                usn: 0,
+                vol: VolIdx(0),
+                root: RootIdx::NONE,
+                name: NameRef::EMPTY,
+                name_kind: NameKind::Long,
+                flags: Flags::NONE,
+            };
+            batch.push(event, &file).unwrap();
+        }
+        writer.write(&[batch], &[]).unwrap();
+    }
+    path
+}
+
+/// The counts of the hours give what the event table gives, without it
+/// (#665); for a clock that went back they give a span around the rows.
+#[test]
+fn the_extent_of_the_stats_is_that_of_the_events() {
+    let dir = scratch("extent");
+    let hour = u64::try_from(TICKS_PER_HOUR).unwrap();
+    let start = 500 * hour + 12_345;
+    for (name, times) in [
+        ("one.db", vec![start]),
+        ("minutes.db", (0..50).map(|n| start + n * 1_000).collect()),
+        (
+            "hours.db",
+            (0..50).map(|n| start + n * hour / 3).collect::<Vec<_>>(),
+        ),
+    ] {
+        let conn = Connection::open(written(&dir, name, &times)).unwrap();
+        assert_eq!(
+            extent_of_stats(&conn),
+            Some(extent_of_events(&conn).unwrap()),
+            "{name}"
+        );
+    }
+    // The clock was set back by three hours in the middle, and on again.
+    let times: Vec<u64> = (0..30)
+        .map(|n| start + n * 1_000 - if (10..20).contains(&n) { 3 * hour } else { 0 })
+        .chain([start + 5 * hour, start + 60_000])
+        .collect();
+    let conn = Connection::open(written(&dir, "clock.db", &times)).unwrap();
+    let (quick, exact) = (
+        extent_of_stats(&conn).unwrap(),
+        extent_of_events(&conn).unwrap(),
+    );
+    assert_eq!(
+        (quick.rows, quick.first_id, quick.last_id),
+        (exact.rows, exact.first_id, exact.last_id)
+    );
+    assert!(quick.first_ts <= exact.first_ts, "{quick:?} {exact:?}");
+    assert!(quick.last_ts >= exact.last_ts, "{quick:?} {exact:?}");
+    assert!(exact.first_ts - quick.first_ts < TICKS_PER_HOUR);
+    assert!(quick.last_ts - exact.last_ts < TICKS_PER_HOUR);
+    drop(conn);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Counts that do not fit the ids are not believed: the table is read, as
+/// before.
+#[test]
+fn counts_that_do_not_fit_the_ids_are_not_believed() {
+    let dir = scratch("extent-unfit");
+    let times: Vec<u64> = (1..=20).collect();
+    for (name, damage, rows) in [
+        ("fewer.db", "DELETE FROM event WHERE id = 20", 19),
+        ("none.db", "DELETE FROM stats", 20),
+        ("more.db", "UPDATE stats SET n = n + 1", 20),
+        ("gone.db", "DROP TABLE stats", 20),
+        ("empty.db", "DELETE FROM event", 0),
+    ] {
+        let path = written(&dir, name, &times);
+        let conn = Connection::open(&path).unwrap();
+        assert!(extent_of_stats(&conn).is_some(), "{name}");
+        conn.execute_batch(damage).unwrap();
+        assert_eq!(extent_of_stats(&conn), None, "{name}");
+        drop(conn);
+        assert_eq!(describe(&path).unwrap().rows, rows, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
