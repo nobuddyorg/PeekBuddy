@@ -604,6 +604,14 @@ impl Writer {
         })
     }
 
+    /// The size of the file being written and of its log.
+    fn file_bytes(&self) -> u64 {
+        self.path.as_ref().map_or(0, |path| {
+            let main = std::fs::metadata(path).map_or(0, |meta| meta.len());
+            main + self.wal_bytes()
+        })
+    }
+
     /// The size of the log's live part after the last commit on this thread.
     /// Unlike [`Writer::wal_bytes`] it falls when the log restarts: the file
     /// keeps its size (`journal_size_limit`) after a checkpoint.
@@ -713,6 +721,7 @@ impl Writer {
             first_id,
             first_ts,
             last_ts,
+            sized_at: None,
             sealers: Vec::new(),
         });
         Ok((writer, skipped))
@@ -807,18 +816,18 @@ impl Writer {
         else {
             return;
         };
-        let Some(seg) = self.segments.as_ref() else {
+        let next_id = self.next_id;
+        let Some(seg) = self.segments.as_mut() else {
             return;
         };
         let day = (seg.rotation.day_of)(ts);
-        let size = self.path.as_ref().map_or(0, |path| {
-            let main = std::fs::metadata(path).map_or(0, |meta| meta.len());
-            main + self.wal_bytes()
-        });
         // An empty file is rotated for a new day (it is dropped) but never
         // for its size: there is nothing to seal.
-        let empty = self.next_id == seg.first_id;
-        let size = if empty { 0 } else { size };
+        let ask = next_id != seg.first_id && seg.size_due(next_id);
+        let size = if ask { self.file_bytes() } else { 0 };
+        let Some(seg) = self.segments.as_ref() else {
+            return;
+        };
         if needs_rotation(seg.day, day, size, seg.rotation.size_cap) {
             let _ = self.rotate(ts, day);
         }
@@ -924,6 +933,7 @@ impl Writer {
         seg.first_id = self.next_id;
         seg.first_ts = 0;
         seg.last_ts = 0;
+        seg.sized_at = None;
         self.path = Some(new_path);
         Ok(())
     }
