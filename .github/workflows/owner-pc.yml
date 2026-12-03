@@ -31,7 +31,13 @@ jobs:
           persist-credentials: false
       - name: Newest report as benchmark points
         run: |
-          report=$(ls perf/owner-runs/*.json | sort | tail -n 1)
+          # The newest by the time its run started: a file name sorts by
+          # version or label. An unreadable report fails the step.
+          set -o pipefail
+          report=$(for file in perf/owner-runs/*.json; do
+            started=$(sed '1s/^\xEF\xBB\xBF//' "$file" | jq -er .startedUtc) || exit 1
+            printf '%s\t%s\n' "$started" "$file"
+          done | sort | tail -n 1 | cut -f 2)
           echo "report: $report" >> "$GITHUB_STEP_SUMMARY"
           mkdir -p target/owner-pc
           # PowerShell writes a byte order mark; the first scenario that has
