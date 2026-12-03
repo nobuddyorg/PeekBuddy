@@ -849,7 +849,8 @@ fn viewer_probe(data: &Path, report: &Path, seconds: u64) -> std::process::Child
 
 /// The viewer in a real window on the log of an engine that records about 200
 /// file operations a second, for `PEEKBUDDY_PERF_SECONDS` (default 60): what
-/// the viewer and the engine use meanwhile.
+/// the viewer and the engine use meanwhile. The profile is the rate; 0 is a
+/// log at rest.
 #[test]
 #[ignore = "run by `cargo xtask perf --scenario viewer-live`"]
 #[expect(
@@ -864,8 +865,7 @@ fn viewer_live() {
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(60);
-    // Operations a second; 0 is a log at rest, to compare with.
-    let rate: u64 = std::env::var("PEEKBUDDY_PERF_RATE")
+    let rate: u64 = std::env::var("PEEKBUDDY_PERF_PROFILE")
         .ok()
         .and_then(|text| text.parse().ok())
         .unwrap_or(200);
@@ -926,8 +926,12 @@ fn viewer_live() {
     let percent = |from: u64, to: u64| to.saturating_sub(from) as f64 / 10_000_000.0 / wall * 100.0;
     let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
     let quarter = (samples.len() - from) / 4;
-    let lowest_mb =
-        |part: &[(f64, u64, u64, u64)]| mb(part.iter().map(|sample| sample.1).min().unwrap_or(0));
+    // The median: a viewer that closes has given back most of it.
+    let middle_mb = |part: &[(f64, u64, u64, u64)]| {
+        let mut bytes: Vec<u64> = part.iter().map(|sample| sample.1).collect();
+        bytes.sort_unstable();
+        mb(bytes[bytes.len() / 2])
+    };
     let probe: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
     let document = json!({
@@ -938,8 +942,8 @@ fn viewer_live() {
         "rows": rows,
         "viewerCpuPercent": percent(first.2, last.2),
         "engineCpuPercent": percent(first.3, last.3),
-        "viewerPrivateMbEarly": lowest_mb(&samples[from..from + quarter]),
-        "viewerPrivateMbLate": lowest_mb(&samples[samples.len() - quarter..]),
+        "viewerPrivateMbEarly": middle_mb(&samples[from..from + quarter]),
+        "viewerPrivateMbLate": middle_mb(&samples[samples.len() - quarter..]),
         "viewerPrivateMbPeak": mb(samples.iter().map(|sample| sample.1).max().unwrap_or(0)),
         "probe": probe,
     });

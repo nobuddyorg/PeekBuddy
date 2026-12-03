@@ -29,7 +29,7 @@ const AB_FAIL: f64 = 0.50;
 /// nothing. A difference below two ticks is not a change.
 const CPU_RESOLUTION_MS: f64 = 31.25;
 
-const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|many-dirs|pr|all] \
+const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|many-dirs|viewer-live|pr|all] \
 [--exe path] [--runs n] [--warmup n] [--idle-secs n] [--profile name]... [--ab <base-exe>] \
 [--expect-fail <row id>] [--out file]";
 
@@ -58,6 +58,9 @@ enum Scenario {
     /// Two starts over `PEEKBUDDY_PERF_DIRS` watched directories. Minutes to
     /// build the tree, so never part of `all`.
     ManyDirs,
+    /// The viewer in a real window on a log that grows and on one at rest: a
+    /// GPU of this machine, and minutes, so never part of `all`.
+    ViewerLive,
     /// What every pull request runs: startup and idle, in minutes (#27).
     Pr,
     All,
@@ -94,6 +97,10 @@ impl Scenario {
 
     fn includes_many_dirs(self) -> bool {
         matches!(self, Self::ManyDirs)
+    }
+
+    fn includes_viewer_live(self) -> bool {
+        matches!(self, Self::ViewerLive)
     }
 }
 
@@ -145,6 +152,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "viewer-frames" => Scenario::ViewerFrames,
                     "endurance" => Scenario::Endurance,
                     "many-dirs" => Scenario::ManyDirs,
+                    "viewer-live" => Scenario::ViewerLive,
                     "pr" => Scenario::Pr,
                     "all" => Scenario::All,
                     other => return Err(format!("unknown scenario {other}\n{USAGE}")),
@@ -1161,6 +1169,51 @@ fn viewer_memory_row(
     Ok(judge(budgets, id, large_mb - small_mb, &note))
 }
 
+/// The rows of the viewer on a log that grows and on one at rest, and what
+/// the engine used to record the first. A run that logged nothing is refused.
+fn viewer_live_rows(budgets: &[Budget], live: &Value, rest: &Value) -> Result<Vec<Row>, String> {
+    let (ops, rows) = (number_of(live, "operations")?, number_of(live, "rows")?);
+    if ops < 1.0 || rows < ops / 2.0 {
+        return Err(format!(
+            "the live run logged {rows:.0} rows for {ops:.0} operations: the log did not grow"
+        ));
+    }
+    let late = number_of(live, "viewerPrivateMbLate")?;
+    let load = format!(
+        "{ops:.0} operations in {:.0} s",
+        number_of(live, "seconds")?
+    );
+    Ok(vec![
+        judge(
+            budgets,
+            "viewer.live.cpu",
+            number_of(live, "viewerCpuPercent")?,
+            &load,
+        ),
+        judge(
+            budgets,
+            "viewer.live.private_bytes",
+            late,
+            &format!(
+                "{load}; {:.1} MB before",
+                number_of(live, "viewerPrivateMbEarly")?
+            ),
+        ),
+        judge(
+            budgets,
+            "viewer.rest.cpu",
+            number_of(rest, "viewerCpuPercent")?,
+            "the same log, nothing happens",
+        ),
+        judge(
+            budgets,
+            "engine.live.cpu",
+            number_of(live, "engineCpuPercent")?,
+            &load,
+        ),
+    ])
+}
+
 /// The rows of a many-dirs run: what the engine holds once it is idle, less
 /// the notification buffers of its roots, after the first start and after a
 /// later one, and the CPU time the later start takes for one entry.
@@ -1350,6 +1403,15 @@ fn measure(options: &Options) -> Result<(Vec<Row>, Value), String> {
         let doc = launch::driver(&options.exe, "many_dirs", "")?;
         rows.extend(many_dirs_rows(&budgets, &doc)?);
         detail.insert(String::from("manyDirs"), doc);
+    }
+    if options.scenario.includes_viewer_live() {
+        let live = launch::driver(&options.exe, "viewer_live", "200")?;
+        let rest = launch::driver(&options.exe, "viewer_live", "0")?;
+        rows.extend(viewer_live_rows(&budgets, &live, &rest)?);
+        detail.insert(
+            String::from("viewerLive"),
+            serde_json::json!({ "live": live, "rest": rest }),
+        );
     }
     Ok((rows, Value::Object(detail)))
 }
@@ -1822,6 +1884,34 @@ mod tests {
         assert!(super::endurance_rows(&budgets, &json!({})).is_err());
         let options = parse_args(&args(&["--scenario", "endurance"])).unwrap();
         assert!(options.scenario.includes_endurance() && !Scenario::All.includes_endurance());
+    }
+
+    #[test]
+    fn a_live_run_has_to_have_grown_its_log() {
+        let budgets = crate::budgets::parse(include_str!("../../perf/budgets.toml"))
+            .unwrap()
+            .budget;
+        let doc = |ops: u64, rows: u64, cpu: f64| {
+            json!({
+                "operations": ops, "rows": rows, "seconds": 60,
+                "viewerCpuPercent": cpu, "engineCpuPercent": 6.0,
+                "viewerPrivateMbEarly": 52.0, "viewerPrivateMbLate": 58.0,
+            })
+        };
+        let rest = doc(0, 2, 1.0);
+        let rows = super::viewer_live_rows(&budgets, &doc(9_000, 10_000, 8.0), &rest).unwrap();
+        let values: Vec<f64> = rows.iter().map(|row| row.value.unwrap()).collect();
+        assert_eq!(values, [8.0, 58.0, 1.0, 6.0]);
+        assert!(
+            rows.iter()
+                .all(|row| row.verdict == Verdict::Report && row.limit.is_some())
+        );
+        for (ops, logged) in [(0, 0), (9_000, 4_000)] {
+            let refused = super::viewer_live_rows(&budgets, &doc(ops, logged, 8.0), &rest);
+            assert!(refused.unwrap_err().contains("did not grow"));
+        }
+        let options = parse_args(&args(&["--scenario", "viewer-live"])).unwrap();
+        assert!(options.scenario.includes_viewer_live() && !Scenario::All.includes_viewer_live());
     }
 
     #[test]
