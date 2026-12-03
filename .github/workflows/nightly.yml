@@ -880,10 +880,39 @@ jobs:
           path: target/perf/many-dirs.json
           if-no-files-found: warn
 
+  high-rate:
+    # 20,000 changes a second, against what a second watcher is told.
+    name: high rate (windows x64)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install && rustup show
+      - name: Build the exe and the exe with the deliberate regressions
+        run: |
+          cargo build --release --locked -p peekbuddy
+          cargo build --release --locked -p peekbuddy --features inject --target-dir target/inject
+      - run: cargo xtask perf --scenario high-rate --exe target/release/peekbuddy.exe --out target/perf/high-rate.json
+      - name: A dropped row without a gap fails it
+        env:
+          PEEKBUDDY_INJECT: drop-row
+        run: cargo xtask perf --scenario high-rate --exe target/inject/release/peekbuddy.exe --expect-fail ingest.high_rate.undetected_loss --out target/perf/high-rate-drop.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: high-rate
+          path: target/perf/high-rate*.json
+          if-no-files-found: warn
+
   report:
     name: report
     if: always() && github.event_name == 'schedule'
-    needs: [miri, fuzz, proptest-long, stress, soak, vhd, beta, fresh-deps, mutants-scope, mutants, mutation-score, mutants-core-linux, bench-trend, query-bench, viewer-memory, zero-loss, perf-selfcheck, idle-60, endurance, many-dirs]
+    needs: [miri, fuzz, proptest-long, stress, soak, vhd, beta, fresh-deps, mutants-scope, mutants, mutation-score, mutants-core-linux, bench-trend, query-bench, viewer-memory, zero-loss, perf-selfcheck, idle-60, endurance, many-dirs, high-rate]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

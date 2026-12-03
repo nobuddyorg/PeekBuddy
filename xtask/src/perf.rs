@@ -29,7 +29,7 @@ const AB_FAIL: f64 = 0.50;
 /// nothing. A difference below two ticks is not a change.
 const CPU_RESOLUTION_MS: f64 = 31.25;
 
-const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|many-dirs|viewer-live|pr|all] \
+const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|many-dirs|viewer-live|high-rate|pr|all] \
 [--exe path] [--runs n] [--warmup n] [--idle-secs n] [--profile name]... [--ab <base-exe>] \
 [--expect-fail <row id>] [--out file]";
 
@@ -61,6 +61,8 @@ enum Scenario {
     /// The viewer in a real window on a log that grows and on one at rest: a
     /// GPU of this machine, and minutes, so never part of `all`.
     ViewerLive,
+    /// The engine under 20,000 changes a second to open files.
+    HighRate,
     /// What every pull request runs: startup and idle, in minutes (#27).
     Pr,
     All,
@@ -101,6 +103,10 @@ impl Scenario {
 
     fn includes_viewer_live(self) -> bool {
         matches!(self, Self::ViewerLive)
+    }
+
+    fn includes_high_rate(self) -> bool {
+        matches!(self, Self::HighRate)
     }
 }
 
@@ -153,6 +159,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "endurance" => Scenario::Endurance,
                     "many-dirs" => Scenario::ManyDirs,
                     "viewer-live" => Scenario::ViewerLive,
+                    "high-rate" => Scenario::HighRate,
                     "pr" => Scenario::Pr,
                     "all" => Scenario::All,
                     other => return Err(format!("unknown scenario {other}\n{USAGE}")),
@@ -1169,6 +1176,63 @@ fn viewer_memory_row(
     Ok(judge(budgets, id, large_mb - small_mb, &note))
 }
 
+/// The rows of a high-rate run. What a second watcher was told and the engine
+/// has no row for is lost without a trace, unless the engine has a gap for it;
+/// a run that made less than half of the changes measured the generator.
+fn high_rate_rows(budgets: &[Budget], doc: &Value) -> Result<Vec<Row>, String> {
+    let number = |key: &str| number_of(doc, key);
+    let (made, rows, gaps) = (
+        number("changesPerSecond")?,
+        number("rows")?,
+        number("gaps")?,
+    );
+    let (missing, drain) = (number("missing")?, number("drainSeconds")?);
+    let load = format!(
+        "{:.0} changes, {made:.0} a second; {rows:.0} rows, {gaps:.0} gaps, {:.0} told to a \
+         second watcher; done {drain:.1} s later",
+        number("changes")?,
+        number("told")?
+    );
+    if rows < 1.0 {
+        return Err(format!("the high-rate run logged nothing: {load}"));
+    }
+    let mut out = vec![judge(
+        budgets,
+        "ingest.high_rate.undetected_loss",
+        if gaps > 0.0 { 0.0 } else { missing },
+        &load,
+    )];
+    if made < number("rate")? / 2.0 {
+        let why = format!("the generator did not reach half of the rate: {load}");
+        for id in ["ingest.high_rate.sustained", "ingest.high_rate.cpu"] {
+            out.push(not_exercised(id, &why));
+        }
+    } else {
+        // A rate that left a gap, or rows to catch up on for long, is not one
+        // the engine sustains.
+        let sustained = if gaps > 0.0 || drain > 5.0 { 0.0 } else { made };
+        out.push(judge(
+            budgets,
+            "ingest.high_rate.sustained",
+            sustained,
+            &load,
+        ));
+        out.push(judge(
+            budgets,
+            "ingest.high_rate.cpu",
+            number("cpuMs")? * 1_000.0 / rows,
+            &load,
+        ));
+    }
+    out.push(judge(
+        budgets,
+        "ingest.high_rate.private_bytes",
+        number("peakMb")?,
+        &load,
+    ));
+    Ok(out)
+}
+
 /// The rows of the viewer on a log that grows and on one at rest, and what
 /// the engine used to record the first. A run that logged nothing is refused.
 fn viewer_live_rows(budgets: &[Budget], live: &Value, rest: &Value) -> Result<Vec<Row>, String> {
@@ -1412,6 +1476,11 @@ fn measure(options: &Options) -> Result<(Vec<Row>, Value), String> {
             String::from("viewerLive"),
             serde_json::json!({ "live": live, "rest": rest }),
         );
+    }
+    if options.scenario.includes_high_rate() {
+        let doc = launch::driver(&options.exe, "high_rate", "20000")?;
+        rows.extend(high_rate_rows(&budgets, &doc)?);
+        detail.insert(String::from("highRate"), doc);
     }
     Ok((rows, Value::Object(detail)))
 }
@@ -1884,6 +1953,47 @@ mod tests {
         assert!(super::endurance_rows(&budgets, &json!({})).is_err());
         let options = parse_args(&args(&["--scenario", "endurance"])).unwrap();
         assert!(options.scenario.includes_endurance() && !Scenario::All.includes_endurance());
+    }
+
+    #[test]
+    fn a_high_rate_run_is_judged_by_what_a_second_watcher_was_told() {
+        use Verdict::{Fail, NotExercised, Pass, Report};
+
+        let budgets = crate::budgets::parse(include_str!("../../perf/budgets.toml"))
+            .unwrap()
+            .budget;
+        let doc = |made: f64, missing: u64, gaps: u64, drain: f64| {
+            json!({
+                "rate": 20_000, "changes": 300_000, "changesPerSecond": made,
+                "rows": 300_000, "told": 300_000, "missing": missing, "gaps": gaps,
+                "drainSeconds": drain, "cpuMs": 12_000.0, "peakMb": 16.2,
+            })
+        };
+        let judged = |doc: &serde_json::Value| super::high_rate_rows(&budgets, doc).unwrap();
+        let verdicts = |doc: &serde_json::Value| -> Vec<Verdict> {
+            judged(doc).iter().map(|row| row.verdict).collect()
+        };
+        let good = doc(19_950.0, 0, 0, 0.3);
+        assert_eq!(verdicts(&good), [Pass, Report, Report, Report]);
+        let values: Vec<f64> = judged(&good).iter().map(|row| row.value.unwrap()).collect();
+        assert_eq!(values, [0.0, 19_950.0, 40.0, 16.2]);
+        // One row that only the other watcher knows of; with a gap it is known.
+        assert_eq!(verdicts(&doc(19_950.0, 1, 0, 0.3))[0], Fail);
+        let gap = judged(&doc(19_950.0, 1, 1, 0.3));
+        assert_eq!(gap[0].verdict, Pass);
+        assert!(gap[1].value.unwrap() < 1.0);
+        // Rows that come long after the changes are not a sustained rate.
+        assert!(judged(&doc(19_950.0, 0, 0, 5.1))[1].value.unwrap() < 1.0);
+        // A slow generator says nothing about the rate.
+        assert_eq!(
+            verdicts(&doc(9_999.0, 0, 0, 0.3)),
+            [Pass, NotExercised, NotExercised, Report]
+        );
+        let mut nothing = good;
+        nothing["rows"] = json!(0);
+        assert!(super::high_rate_rows(&budgets, &nothing).is_err());
+        let options = parse_args(&args(&["--scenario", "high-rate"])).unwrap();
+        assert!(options.scenario.includes_high_rate() && !Scenario::All.includes_high_rate());
     }
 
     #[test]

@@ -2,7 +2,8 @@
 //! pipe: **ingest** (the real exe under a churn profile, #25), **handles**
 //! (pause and resume cycles over the pipe, #27, #269), **endurance** (a
 //! steady load for a long time: what grows), **many-dirs** (a start over a
-//! large tree) and **viewer-live** (the viewer on a log that grows). `cargo xtask perf`
+//! large tree), **viewer-live** (the viewer on a log that grows) and
+//! **high-rate** (as many changes as the budget names). `cargo xtask perf`
 //! runs them in release mode with `PEEKBUDDY_PERF_EXE` (the exe to measure),
 //! `PEEKBUDDY_PERF_OUT` (the JSON file to write) and `PEEKBUDDY_PERF_PROFILE`
 //! (the churn profile); without these they are ignored tests that do nothing.
@@ -946,6 +947,221 @@ fn viewer_live() {
         "viewerPrivateMbLate": middle_mb(&samples[samples.len() - quarter..]),
         "viewerPrivateMbPeak": mb(samples.iter().map(|sample| sample.1).max().unwrap_or(0)),
         "probe": probe,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+/// Files of the high-rate run, kept open, and the threads that change them.
+const RATE_FILES: usize = 400;
+const RATE_THREADS: usize = 4;
+
+/// Changes the times of open files at `rate` a second (0: as fast as they go)
+/// for `seconds`, and returns how many changes were made. Nothing is opened
+/// meanwhile, so no scanner and no create stand between the generator and the
+/// rate: what the engine keeps up with is measured, not the generator.
+fn change_times(root: &Path, rate: u64, seconds: u64) -> u64 {
+    let made = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for thread in 0..RATE_THREADS {
+            let made = &made;
+            scope.spawn(move || {
+                let files: Vec<std::fs::File> = (thread..RATE_FILES)
+                    .step_by(RATE_THREADS)
+                    .map(|index| {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(
+                                root.join(format!("d{}", index % 20))
+                                    .join(format!("r{index}")),
+                            )
+                            .unwrap()
+                    })
+                    .collect();
+                let began = Instant::now();
+                let mut count = 0_u64;
+                while began.elapsed() < Duration::from_secs(seconds) {
+                    // Ten at a time, then up to the rate.
+                    for _ in 0..10 {
+                        let at = usize::try_from(count).unwrap() % files.len();
+                        // A new time each: one that is the same changes nothing.
+                        let time = UNIX_EPOCH + Duration::from_millis(1_700_000_000_000 + count);
+                        files[at].set_modified(time).unwrap();
+                        count += 1;
+                    }
+                    let due = (count * 1_000_000_000 * RATE_THREADS as u64)
+                        .checked_div(rate)
+                        .map_or(Duration::ZERO, Duration::from_nanos);
+                    if let Some(wait) = due.checked_sub(began.elapsed()) {
+                        std::thread::sleep(wait);
+                    }
+                }
+                made.fetch_add(count, Ordering::Relaxed);
+            });
+        }
+    });
+    made.into_inner()
+}
+
+/// The notifications of a second watcher for each file, and its gaps.
+#[derive(Default)]
+struct Told {
+    files: HashMap<String, u64>,
+    gaps: u64,
+}
+
+/// Counts what Windows tells, next to the engine and over a handle and a
+/// buffer of its own.
+struct Counter(Arc<std::sync::Mutex<Told>>);
+
+impl peekbuddy_core::capture::EventSink for Counter {
+    fn push(&mut self, event: &peekbuddy_core::event::Event, name: &[u16]) -> bool {
+        let mut told = self.0.lock().unwrap();
+        if event.kind.is_gap() {
+            told.gaps += 1;
+        } else {
+            *told
+                .files
+                .entry(String::from_utf16_lossy(name))
+                .or_default() += 1;
+        }
+        true
+    }
+}
+
+/// Nothing is asked of the states of the second watcher.
+struct Quiet;
+
+impl peekbuddy_win::rdcw::LifecycleSink for Quiet {
+    fn state(
+        &mut self,
+        _root: peekbuddy_core::event::RootIdx,
+        _state: peekbuddy_core::event::WatchState,
+        _detail: peekbuddy_win::rdcw::Detail,
+    ) {
+    }
+
+    fn reconcile(
+        &mut self,
+        _root: peekbuddy_core::event::RootIdx,
+        _reason: peekbuddy_core::event::GapReason,
+    ) {
+    }
+}
+
+fn second_watcher(root: &Path, told: &Arc<std::sync::Mutex<Told>>) -> peekbuddy_win::rdcw::Watcher {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    let watcher = peekbuddy_win::rdcw::Watcher::start(Counter(Arc::clone(told)), Quiet).unwrap();
+    watcher
+        .add_root(peekbuddy_win::rdcw::RootSpec {
+            root: peekbuddy_core::event::RootIdx(0),
+            vol: peekbuddy_core::event::VolIdx(0),
+            path: root.as_os_str().encode_wide().collect(),
+            recursive: true,
+            last_access: false,
+            buffer_bytes: 1 << 20,
+            exclude: Vec::new(),
+            reject: Vec::new(),
+            dir_names_only: false,
+        })
+        .unwrap();
+    watcher
+}
+
+/// The engine under changes at a rate (the profile, 20,000 a second by
+/// default; 0 for as many as the machine makes) for `PEEKBUDDY_PERF_SECONDS`
+/// (default 20): how many rows it has, how many gaps, and when it is done. A
+/// few changes in a hundred thousand are told to no watcher at all, so the
+/// rows are compared with what a second watcher was told, file by file.
+#[test]
+#[ignore = "run by `cargo xtask perf --scenario high-rate`"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bytes and counts of a run, far below 2^52"
+)]
+fn high_rate() {
+    let Some(out) = out() else {
+        return;
+    };
+    let number = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(default)
+    };
+    let rate = number("PEEKBUDDY_PERF_PROFILE", 20_000);
+    let seconds = number("PEEKBUDDY_PERF_SECONDS", 20);
+    let dir = TestDir::new("perf-high-rate").unwrap();
+    let (data, root) = watched(&dir);
+    for index in 0..RATE_FILES {
+        let dir = root.join(format!("d{}", index % 20));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("r{index}")), b"x").unwrap();
+    }
+    let mut engine = start(&data);
+    let window = wait_for_window(&data, &mut engine.child.0);
+    wait_until_settled(&data, Duration::from_secs(3));
+    let before = engine::newest_id(&data);
+    let process = metrics::open_process(engine.child.0.id()).unwrap();
+    let (stop, peak) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let sampler = sample_memory(engine.child.0.id(), Arc::clone(&stop), Arc::clone(&peak));
+    let ticks = |cpu: metrics::CpuTimes| cpu.user + cpu.kernel;
+    let cpu = ticks(metrics::cpu_times(process.as_handle()).unwrap());
+    let told = Arc::new(std::sync::Mutex::new(Told::default()));
+    let second = second_watcher(&root, &told);
+    let began = Instant::now();
+    let changes = change_times(&root, rate, seconds);
+    let took = began.elapsed().as_secs_f64();
+    // Until the log stands still.
+    let (mut last, mut since) = (engine::newest_id(&data), Instant::now());
+    while since.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(50));
+        let now = engine::newest_id(&data);
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+    }
+    let drained = began.elapsed().as_secs_f64() - took - since.elapsed().as_secs_f64();
+    let cpu = ticks(metrics::cpu_times(process.as_handle()).unwrap()) - cpu;
+    wait_until_settled(&data, Duration::from_secs(3));
+    stop.store(true, Ordering::Release);
+    sampler.join().unwrap();
+    let _ = second.stop();
+    quit(window, &mut engine.child.0);
+    let rows = engine::all_rows(&data);
+    let gaps = rows.iter().filter(|row| row.kind.is_gap()).count();
+    let mut logged: HashMap<String, u64> = HashMap::new();
+    for row in rows.iter().filter(|row| row.id > before) {
+        let path = String::from_utf16_lossy(&row.path);
+        let file: Vec<&str> = path.rsplitn(3, '\\').take(2).collect();
+        *logged
+            .entry(format!("{}\\{}", file.get(1).unwrap_or(&""), file[0]))
+            .or_default() += 1;
+    }
+    let told = told.lock().unwrap();
+    let missing: u64 = told
+        .files
+        .iter()
+        .map(|(file, count)| count.saturating_sub(logged.get(file).copied().unwrap_or(0)))
+        .sum();
+    let document = json!({
+        "scenario": "highRate",
+        "rate": rate,
+        "seconds": took,
+        "changes": changes,
+        "changesPerSecond": changes as f64 / took,
+        "rows": logged.values().sum::<u64>(),
+        "told": told.files.values().sum::<u64>(),
+        "missing": missing,
+        "gaps": gaps,
+        "secondWatcherGaps": told.gaps,
+        "drainSeconds": drained.max(0.0),
+        "cpuMs": cpu as f64 / 10_000.0,
+        "peakMb": peak.load(Ordering::Relaxed) as f64 / 1_048_576.0,
     });
     std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
 }
