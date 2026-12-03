@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796159964114,
+  "lastUpdate": 1796258593301,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -3775,6 +3775,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "durability.restart_to_ready.max",
             "value": 1109,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "9c91f0649f814f24fd5209000a4d272ac58692c3",
+          "message": "perf: bound the Changes result and slim grid rows (#729)\n\nA diff keeps at most 100,000 lines of each kind, with the place of a\nline's path in 24 bytes; its counts are of everything. A grid row\nkeeps its path once unless the text had to be escaped. The memory\nbench uses long paths, fills the view and measures a diff.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T23:15:54Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/9c91f0649f814f24fd5209000a4d272ac58692c3"
+        },
+        "date": 1796258590428,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "durability.restart_to_ready.p50",
+            "value": 53,
+            "unit": "ms"
+          },
+          {
+            "name": "durability.restart_to_ready.max",
+            "value": 204,
             "unit": "ms"
           }
         ]
