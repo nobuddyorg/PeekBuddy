@@ -146,9 +146,9 @@ class = "resource"
 gate = "nightly-strict"
 scenario = "viewer-memory"
 status = "calibrated"
-source = "#347, F8; what the viewer holds is the screen and the cache limits, never the length of the log"
-workload = "1M-row and 10M-row stores, scripted wheel down and back up twice, UI pass only"
-how = "cargo xtask perf --scenario viewer-memory: PROCESS_MEMORY_COUNTERS_EX2.PrivateUsage (#24) of benches/viewer_memory after the second sweep"
+source = "#347, F8; what the viewer holds is the screen and the cache limits, never the length of the log; owner PC 2026-12-03, three pairs: 17.0 to 17.7 MB and 16.6 to 18.3 MB"
+workload = "1M-row and 10M-row stores, scripted wheel down and back up twice, then on until the view is full (12,800 rows); UI pass only"
+how = "cargo xtask perf --scenario viewer-memory: PROCESS_MEMORY_COUNTERS_EX2.PrivateUsage (#24) of benches/viewer_memory with the view full in both, or an error"
 arch = ["x86_64", "aarch64"]
 
 [[budget]]

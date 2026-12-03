@@ -262,7 +262,7 @@ impl Reader {
                 return Ok(false);
             }
             let path = self.dir.join(&segment.file);
-            let Ok(mut conn) = open_segment(&path) else {
+            let Ok(mut conn) = open_for_count(&path) else {
                 continue;
             };
             let count = match SegmentQuery::hidden(&conn, filter)? {
@@ -392,6 +392,19 @@ fn open_segment(path: &Path) -> rusqlite::Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
+}
+
+/// The page cache of a hidden count, in KiB (negative, as SQLite writes it).
+/// A count reads each page once, so the 2 MiB of the default only add to what
+/// the viewer holds: on a log that takes a second to count, the rows loaded
+/// meanwhile are allocated between its pages, which then stay.
+const COUNT_CACHE: i64 = -256;
+
+/// [`open_segment`] for a count.
+fn open_for_count(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = open_segment(path)?;
+    conn.pragma_update(None, "cache_size", COUNT_CACHE)?;
+    Ok(conn)
 }
 
 /// The query plan of the page query for `filter` in one segment, one line per
@@ -1442,6 +1455,25 @@ mod path_cache_tests {
     use rusqlite::params;
 
     use super::*;
+
+    /// A hidden count does not hold SQLite's 2 MiB of pages.
+    #[test]
+    fn a_count_reads_over_a_small_page_cache() {
+        let dir = std::env::temp_dir().join(format!("pb-count-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        let cache = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA cache_size", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(cache(&open_for_count(&path).unwrap()), -256);
+        assert_ne!(cache(&open_segment(&path).unwrap()), -256);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A node table with just the columns `Paths` reads.
     fn tree(nodes: i64) -> Connection {
