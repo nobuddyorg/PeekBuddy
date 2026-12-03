@@ -1069,10 +1069,15 @@ fn measure_handles(
 /// budget.
 const MEMORY_ROWS: [u64; 2] = [1_000_000, 10_000_000];
 
+/// Day files of the log that is compared with the one of a single day: the
+/// most the fixture makes.
+const MEMORY_DAYS: u64 = 336;
+
 /// Runs the `viewer_memory` bench (`benches/benches/viewer_memory.rs`) with
-/// a store of `rows` rows under `dir` and returns the JSON it wrote.
-fn viewer_memory_run(rows: u64, dir: &Path) -> Result<Value, String> {
-    let out = dir.join(format!("viewer-memory-{rows}.json"));
+/// a store of `rows` rows in `days` day files under `dir` and returns the
+/// JSON it wrote.
+fn viewer_memory_run(rows: u64, days: u64, dir: &Path) -> Result<Value, String> {
+    let out = dir.join(format!("viewer-memory-{rows}-{days}.json"));
     let output = std::process::Command::new("cargo")
         .args([
             "bench",
@@ -1083,7 +1088,11 @@ fn viewer_memory_run(rows: u64, dir: &Path) -> Result<Value, String> {
             "viewer_memory",
         ])
         .env("PEEKBUDDY_QUERY_ROWS", rows.to_string())
-        .env("PEEKBUDDY_QUERY_DIR", dir.join(format!("store-{rows}")))
+        .env("PEEKBUDDY_DAYS", days.to_string())
+        .env(
+            "PEEKBUDDY_QUERY_DIR",
+            dir.join(format!("store-{rows}-{days}")),
+        )
         .env("PEEKBUDDY_PERF_OUT", &out)
         .stdin(std::process::Stdio::null())
         .output()
@@ -1113,9 +1122,14 @@ fn viewer_memory_run(rows: u64, dir: &Path) -> Result<Value, String> {
 }
 
 /// The row of the growth of the viewer's private bytes from the small to
-/// the large log. A bound that holds by construction (the screen and the
+/// the large log, or from one day file to many. A bound that holds by construction (the screen and the
 /// caches have fixed limits), so it fails the nightly outright.
-fn viewer_memory_row(budgets: &[Budget], small: &Value, large: &Value) -> Result<Row, String> {
+fn viewer_memory_row(
+    budgets: &[Budget],
+    id: &'static str,
+    small: &Value,
+    large: &Value,
+) -> Result<Row, String> {
     // With the view full in both: after the sweeps a slow machine holds a few
     // hundred rows and a fast one all, and the difference of that is not the
     // log's.
@@ -1144,12 +1158,7 @@ fn viewer_memory_row(budgets: &[Budget], small: &Value, large: &Value) -> Result
         number_of(large, "changesBytes")? / 1_048_576.0,
         number_of(large, "changesLines")?,
     );
-    Ok(judge(
-        budgets,
-        "viewer.private_bytes.growth",
-        large_mb - small_mb,
-        &note,
-    ))
+    Ok(judge(budgets, id, large_mb - small_mb, &note))
 }
 
 /// The rows of a many-dirs run: what the engine holds once it is idle, less
@@ -1249,14 +1258,19 @@ fn measure_viewer_memory(
     std::fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let result = (|| {
         let [small, large] = MEMORY_ROWS;
-        let small = viewer_memory_run(small, &dir)?;
-        let large = viewer_memory_run(large, &dir)?;
-        let row = viewer_memory_row(budgets, &small, &large)?;
-        Ok::<_, String>((row, serde_json::json!({ "small": small, "large": large })))
+        let days = viewer_memory_run(small, MEMORY_DAYS, &dir)?;
+        let small = viewer_memory_run(small, 1, &dir)?;
+        let large = viewer_memory_run(large, 1, &dir)?;
+        let judged = [
+            viewer_memory_row(budgets, "viewer.private_bytes.growth", &small, &large)?,
+            viewer_memory_row(budgets, "viewer.private_bytes.day_files", &small, &days)?,
+        ];
+        let doc = serde_json::json!({ "small": small, "large": large, "days": days });
+        Ok::<_, String>((judged, doc))
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (row, doc) = result?;
-    rows.push(row);
+    let (judged, doc) = result?;
+    rows.extend(judged);
     detail.insert(String::from("viewerMemory"), doc);
     Ok(())
 }
@@ -1736,6 +1750,7 @@ mod tests {
 
     #[test]
     fn the_growth_between_the_two_logs_is_judged_strictly() {
+        const GROWTH: &str = "viewer.private_bytes.growth";
         let rows = vec![{
             let mut row = budgets().remove(0);
             "viewer.private_bytes.growth".clone_into(&mut row.id);
@@ -1746,25 +1761,28 @@ mod tests {
         let doc = |rows: u64, after: u64| json!({ "rows": rows, "privateBytesAfter": after, "heldRows": 900, "privateBytesFull": after, "heldRowsFull": 12800, "pathUnits": 150, "changesBytes": 1, "changesLines": 1 });
         let mb = 1_048_576;
         let small = doc(1_000_000, 100 * mb);
-        let within = super::viewer_memory_row(&rows, &small, &doc(10_000_000, 104 * mb)).unwrap();
+        let within =
+            super::viewer_memory_row(&rows, GROWTH, &small, &doc(10_000_000, 104 * mb)).unwrap();
         assert_eq!(within.verdict, Verdict::Pass);
         assert!((within.value.unwrap() - 4.0).abs() < 1e-9);
-        let over = super::viewer_memory_row(&rows, &small, &doc(10_000_000, 106 * mb)).unwrap();
+        let over =
+            super::viewer_memory_row(&rows, GROWTH, &small, &doc(10_000_000, 106 * mb)).unwrap();
         assert_eq!(over.verdict, Verdict::Fail);
         // A smaller second log is no growth.
-        let less = super::viewer_memory_row(&rows, &small, &doc(10_000_000, 90 * mb)).unwrap();
+        let less =
+            super::viewer_memory_row(&rows, GROWTH, &small, &doc(10_000_000, 90 * mb)).unwrap();
         assert_eq!(less.verdict, Verdict::Pass);
         // A document without the number is an error, not a pass.
-        assert!(super::viewer_memory_row(&rows, &small, &json!({})).is_err());
+        assert!(super::viewer_memory_row(&rows, GROWTH, &small, &json!({})).is_err());
         // Two states that do not compare are an error too.
         let mut fewer = doc(10_000_000, 101 * mb);
         fewer["heldRowsFull"] = json!(937);
-        let refused = super::viewer_memory_row(&rows, &small, &fewer).unwrap_err();
+        let refused = super::viewer_memory_row(&rows, GROWTH, &small, &fewer).unwrap_err();
         assert!(refused.contains("cannot be compared"), "{refused}");
         // What was held after the sweeps does not count.
         let mut swept = doc(10_000_000, 101 * mb);
         swept["privateBytesAfter"] = json!(500 * mb);
-        let full = super::viewer_memory_row(&rows, &small, &swept).unwrap();
+        let full = super::viewer_memory_row(&rows, GROWTH, &small, &swept).unwrap();
         assert!((full.value.unwrap() - 1.0).abs() < 1e-9);
     }
 

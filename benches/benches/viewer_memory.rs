@@ -8,7 +8,8 @@
 //! the first with the view full in both: what the viewer holds depends on the screen and the cache
 //! limits, never on the length of the log. The UI pass only runs, as in
 //! `alloc_viewer`; no GPU memory is part of the number.
-//! `PEEKBUDDY_QUERY_DIR` keeps the store between runs.
+//! It does the same for a log in 336 day files (`PEEKBUDDY_DAYS`) over one in
+//! a single file. `PEEKBUDDY_QUERY_DIR` keeps the store between runs.
 //!
 //! It ends with a diff of the whole log (#661) and reports what its result
 //! holds: at most 100,000 lines of each kind.
