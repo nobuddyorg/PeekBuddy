@@ -621,6 +621,7 @@ source = "F19"
 workload = "add/remove 10 roots three times (#48)"
 how = "GetProcessHandleCount (#24)"
 arch = ["x86_64", "aarch64"]
+owner_pc = 0.0
 
 [[budget]]
 id = "engine.endurance.private_bytes"
@@ -835,7 +836,6 @@ arch = ["x86_64"]
 # Micro-benchmarks (#26): one row per criterion id in benches/benches/,
 # `bench.` + the id with `/` as `.`. `cargo xtask bench-ab` compares base and
 # head on the same runner; there is no absolute limit (F11).
-owner_pc = 0.0
 
 [[budget]]
 id = "bench.perf.milestone_record"
