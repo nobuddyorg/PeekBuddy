@@ -256,7 +256,7 @@ save regroups the open view; it never changes what is stored), the view presets 
 them "hidden in view (recorded)"), the theme (applied at once after a save),
 the autostart switch (off unless ticked; the engine's answer says when Task
 Manager has switched the entry off), the data folder with **Open folder**, the
-About section (wordmark, version, commit, target, the graphics adapter, the
+About section (name, version, commit, target, the graphics adapter, the
 licence) and **Copy diagnostics...**.
 
 Saving sends the whole file to the engine as `ApplySettings`. The engine

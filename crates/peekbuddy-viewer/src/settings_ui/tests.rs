@@ -206,7 +206,7 @@ fn the_screen_says_where_the_data_is_what_it_uses_and_what_the_build_is() {
     harness.get_by_label_contains("The log uses 1177.3 MB on disk now.");
     harness.get_by_label(r"C:\Users\me\AppData\Local\nobuddy\PeekBuddy");
     harness.get_by_label_contains("Commit abc1234 - x64 - renderer not started yet");
-    harness.get_by_label("1.2.3");
+    harness.get_by_label("PeekBuddy 1.2.3");
     harness
         .state_mut()
         .0

@@ -26,8 +26,9 @@ part; the viewer builds the same two-section `LayoutJob`.
 
 ## Where it appears
 
-The viewer's top bar, the first welcome screen and the About section of the
-Settings tab draw the wordmark.
+The viewer's top bar draws the wordmark, and nothing else does: the bar is on
+every screen, the welcome screens and the About section among them, so a second
+one shows the name twice (a test counts the callers).
 
 ## Where it cannot
 
