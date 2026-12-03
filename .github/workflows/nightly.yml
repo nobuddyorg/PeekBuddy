@@ -605,6 +605,11 @@ jobs:
         run: cargo bench --locked -p benches --bench query -- --sample-size 20
         env:
           PEEKBUDDY_QUERY_ROWS: "10000000"
+      - name: 1M rows in 336 day files
+        run: cargo bench --locked -p benches --bench query -- --sample-size 10
+        env:
+          PEEKBUDDY_QUERY_ROWS: "1000000"
+          PEEKBUDDY_DAYS: "336"
       - name: Medians and budget warnings
         shell: pwsh
         run: ./scripts/ci/query-bench-report.ps1

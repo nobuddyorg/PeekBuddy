@@ -28,6 +28,10 @@
 //! | `query/{subtree_root,name_dat,name_e1}_scroll_1m` | 1M | `bench.query.<name>` |
 //! | `query/{subtree_root,name_dat,name_e1}_poll_1m` | 1M | `bench.query.<name>` |
 //! | `query/export_name_1m_rows` | 1M | `bench.query.export_name_1m_rows` |
+//! | `query/days336_*` | 1M in 336 day files | `bench.query.days336_*` |
+//!
+//! With `PEEKBUDDY_DAYS` the log is in that many day files and only the
+//! `days<n>_` benches run: what a log of a year costs over one of a day.
 
 use std::sync::Arc;
 
@@ -42,7 +46,7 @@ use peekbuddy_store::read::Reader;
 #[path = "support/store.rs"]
 mod fixture;
 
-use fixture::{ROOT, store, units};
+use fixture::{ROOT, days, store, units};
 
 /// The id a page from the middle of the log starts at.
 fn middle(reader: &Reader, cancel: &CancelFlag, rows: u64) -> Option<i64> {
@@ -226,6 +230,63 @@ fn export_name(
     let _ = std::fs::remove_file(&target);
 }
 
+/// A log of many day files: what opening it, reading over its day borders
+/// and looking through all of it costs.
+fn day_files(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    dir: &std::path::Path,
+    cancel: &CancelFlag,
+    days: u64,
+) {
+    group.throughput(Throughput::Elements(1));
+    // What a viewer does first: the ends of the log, and the newest page.
+    group.bench_function(format!("days{days}_open"), |b| {
+        b.iter(|| {
+            let reader = Reader::new(dir);
+            let extent = reader.extent();
+            (
+                extent,
+                reader.page(&page_request(None, Filter::default_view()), cancel),
+            )
+        });
+    });
+    // 200 pages on, one reader: more than a dozen days of 336.
+    group.sample_size(10);
+    group.bench_function(format!("days{days}_scroll_200_pages"), |b| {
+        b.iter(|| {
+            let reader = Reader::new(dir);
+            let mut request = page_request(None, Filter::default_view());
+            let mut rows = 0;
+            for _ in 0..200 {
+                let Ok(page) = reader.page(&request, cancel) else {
+                    break;
+                };
+                rows += page.rows.len();
+                request.cursor = page.rows.last().map(|row| row.id).or(page.resume);
+            }
+            rows
+        });
+    });
+    // A name no file has: every day is looked through.
+    let nowhere = Filter {
+        name: Some(String::from("no-such-name")),
+        ..Filter::default_view()
+    };
+    group.bench_function(format!("days{days}_name_nowhere"), |b| {
+        b.iter(|| {
+            first_rows(
+                &Reader::new(dir),
+                &page_request(None, nowhere.clone()),
+                cancel,
+            )
+        });
+    });
+    let view = Filter::default_view();
+    group.bench_function(format!("days{days}_hidden_count"), |b| {
+        b.iter(|| Reader::new(dir).hidden(&view, cancel));
+    });
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "a list of benches, one after the other"
@@ -245,6 +306,12 @@ fn main() {
     let cancel = CancelFlag::new();
     let mut c = Criterion::default().configure_from_args();
     let mut group = c.benchmark_group("query");
+    if std::env::var_os("PEEKBUDDY_DAYS").is_some() {
+        day_files(&mut group, &dir, &cancel, days());
+        group.finish();
+        c.final_summary();
+        return;
+    }
     let at = middle(&reader, &cancel, rows);
 
     if rows >= 10_000_000 {

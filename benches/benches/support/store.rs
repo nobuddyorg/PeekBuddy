@@ -81,19 +81,30 @@ pub const KINDS: [Kind; 4] = [
     Kind::RenamedTo,
 ];
 
-pub fn day_of() -> DayFn {
-    Arc::new(|_| DayKey {
-        year: 2026,
-        month: 11,
-        day: 1,
+/// Day files a log can have here: twelve months of 28 days.
+pub const MAX_DAYS: u64 = 336;
+
+/// The day of a row of a log of `rows` rows in `days` day files: the same
+/// number of rows in each.
+pub fn day_of(rows: u64, days: u64) -> DayFn {
+    let days = days.clamp(1, MAX_DAYS);
+    Arc::new(move |ts| {
+        let day = ts.saturating_sub(1).min(rows.saturating_sub(1)) * days / rows.max(1);
+        DayKey {
+            year: 2026,
+            month: u8::try_from(1 + day / 28).unwrap_or(12),
+            day: u8::try_from(1 + day % 28).unwrap_or(28),
+        }
     })
 }
 
-pub fn build(dir: &Path, rows: u64, length: usize) {
+/// A log of `rows` rows with paths of at least `length` units, in `days` day
+/// files (at most [`MAX_DAYS`]).
+pub fn build(dir: &Path, rows: u64, length: usize, days: u64) {
     let config = SegmentsConfig {
         rotation: Rotation {
             dir: dir.to_path_buf(),
-            day_of: day_of(),
+            day_of: day_of(rows, days),
             size_cap: u64::MAX,
         },
         caps: Caps::default(),
@@ -119,8 +130,10 @@ pub fn build(dir: &Path, rows: u64, length: usize) {
     let mut index = 0;
     while index < rows {
         let mut batch = Batch::with_capacity(BATCH, BATCH * length.max(96));
+        let day = day_of(rows, days)(1 + index);
         for _ in 0..BATCH {
-            if index >= rows {
+            // A batch is of one day, as the writer rotates between batches.
+            if index >= rows || day_of(rows, days)(1 + index) != day {
                 break;
             }
             let kind = KINDS[usize::try_from(index % 4).unwrap_or(0)];
@@ -135,16 +148,24 @@ pub fn build(dir: &Path, rows: u64, length: usize) {
         }
     }
     writer.wait_background();
-    let _ = std::fs::write(dir.join("rows"), kind_of(rows, length));
+    let _ = std::fs::write(dir.join("rows"), kind_of(rows, length, days));
 }
 
 /// What a kept store says it is.
-fn kind_of(rows: u64, length: usize) -> String {
-    if length == 0 {
-        rows.to_string()
-    } else {
-        format!("{rows} of {length}")
+fn kind_of(rows: u64, length: usize, days: u64) -> String {
+    match (length, days) {
+        (0, 0 | 1) => rows.to_string(),
+        (_, 0 | 1) => format!("{rows} of {length}"),
+        _ => format!("{rows} of {length} in {days} days"),
     }
+}
+
+/// How many day files the store has: `PEEKBUDDY_DAYS`, one without it.
+pub fn days() -> u64 {
+    std::env::var("PEEKBUDDY_DAYS")
+        .ok()
+        .and_then(|days| days.parse().ok())
+        .unwrap_or(1)
 }
 
 /// The store for `rows` with paths of at least `length` units, built when
@@ -155,10 +176,11 @@ pub fn store(rows: u64, length: usize) -> Option<(PathBuf, Option<tempdir::Temp>
         std::env::temp_dir().join(format!("pb-query-bench-{}", std::process::id()))
     });
     let have = std::fs::read_to_string(dir.join("rows")).ok();
-    if have.as_deref() != Some(&kind_of(rows, length)) {
+    let days = days();
+    if have.as_deref() != Some(&kind_of(rows, length, days)) {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).ok()?;
-        build(&dir, rows, length);
+        build(&dir, rows, length, days);
     }
     let guard = kept.is_none().then(|| tempdir::Temp(dir.clone()));
     Some((dir, guard))
