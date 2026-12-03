@@ -108,11 +108,39 @@ pub struct Reader {
     /// again at the start of every step. Nodes never change once written, and
     /// a segment file is never rewritten, so an entry stays right until the
     /// file is deleted.
-    caches: Mutex<HashMap<String, PathCache>>,
+    caches: Mutex<KeptCaches>,
 }
 
 /// Segments whose path caches a reader keeps.
 const KEPT_SEGMENTS: usize = 8;
+/// What the kept path caches hold together, about: a log of many day files
+/// must not cost eight times what one file costs. The cache kept last stays
+/// whatever its size; it has bounds of its own.
+const KEPT_BYTES: usize = 4 << 20;
+
+/// The path caches of the segments read last, the newest at the end.
+#[derive(Debug, Default)]
+struct KeptCaches(Vec<(String, PathCache)>);
+
+impl KeptCaches {
+    fn take(&mut self, file: &str) -> PathCache {
+        self.0
+            .iter()
+            .position(|(name, _)| name == file)
+            .map_or_default(|at| self.0.remove(at).1)
+    }
+
+    /// Keeps `cache` as the newest and lets go of the oldest ones over the
+    /// bounds.
+    fn keep(&mut self, file: &str, cache: PathCache) {
+        self.0.retain(|(name, _)| name != file);
+        self.0.push((file.to_owned(), cache));
+        let mut total: usize = self.0.iter().map(|(_, cache)| cache.bytes()).sum();
+        while self.0.len() > 1 && (self.0.len() > KEPT_SEGMENTS || total > KEPT_BYTES) {
+            total = total.saturating_sub(self.0.remove(0).1.bytes());
+        }
+    }
+}
 
 impl Reader {
     /// A reader over the segments in `dir` (where `catalog.db` lives).
@@ -121,7 +149,7 @@ impl Reader {
         Self {
             dir: dir.to_path_buf(),
             scan_budget: SCAN_BUDGET,
-            caches: Mutex::new(HashMap::new()),
+            caches: Mutex::default(),
         }
     }
 
@@ -137,16 +165,14 @@ impl Reader {
         self.caches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(file)
-            .unwrap_or_default()
+            .take(file)
     }
 
     fn keep_cache(&self, file: &str, cache: PathCache) {
-        let mut caches = self.caches.lock().unwrap_or_else(PoisonError::into_inner);
-        if caches.len() >= KEPT_SEGMENTS {
-            caches.clear();
-        }
-        caches.insert(file.to_owned(), cache);
+        self.caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keep(file, cache);
     }
 
     /// The data directory this reader reads.
@@ -1291,6 +1317,17 @@ struct PathCache {
     node_set: Option<NodeSet>,
 }
 
+impl PathCache {
+    /// About what it holds, in bytes: the texts of the directories, a table
+    /// entry and an allocation for each directory and node, and the node set.
+    fn bytes(&self) -> usize {
+        self.dir_units * 2
+            + self.dirs.len() * 48
+            + self.nodes.len() * 96
+            + self.node_set.as_ref().map_or(0, NodeSet::bytes)
+    }
+}
+
 impl<'a> Paths<'a> {
     #[cfg(test)]
     fn new(conn: &'a Connection) -> Self {
@@ -1473,6 +1510,53 @@ mod path_cache_tests {
         assert_eq!(cache(&open_for_count(&path).unwrap()), -256);
         assert_ne!(cache(&open_segment(&path).unwrap()), -256);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is kept of many segments is bounded together, the newest stays,
+    /// and the oldest go first.
+    #[test]
+    fn the_caches_of_many_segments_are_bounded_together() {
+        let cache = |dirs: i64, units: usize| {
+            let mut paths_cache = PathCache::default();
+            for id in 0..dirs {
+                paths_cache.dir_units += units;
+                paths_cache
+                    .dirs
+                    .insert(id, vec![0_u16; units].into_boxed_slice());
+            }
+            paths_cache
+        };
+        let names = |kept: &KeptCaches| -> Vec<String> {
+            kept.0.iter().map(|(name, _)| name.clone()).collect()
+        };
+        // Small ones: as many as the count allows, the oldest go.
+        let mut kept = KeptCaches::default();
+        for day in 0..12 {
+            kept.keep(&format!("d{day}"), cache(10, 20));
+        }
+        assert_eq!(
+            names(&kept),
+            ["d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11"]
+        );
+        // Used again: the newest, with what it held.
+        let again = kept.take("d5");
+        assert_eq!(again.dirs.len(), 10);
+        kept.keep("d5", again);
+        assert_eq!(kept.0.last().unwrap().0, "d5");
+        assert_eq!(kept.0.len(), 8);
+        assert_eq!(kept.take("nothing").dirs.len(), 0);
+        // A megabyte each: no more than the bound together.
+        let mut kept = KeptCaches::default();
+        for day in 0..8 {
+            kept.keep(&format!("d{day}"), cache(1_000, 500));
+            let total: usize = kept.0.iter().map(|(_, cache)| cache.bytes()).sum();
+            assert!(total <= KEPT_BYTES, "{total}");
+        }
+        assert!((2..=4).contains(&kept.0.len()), "{}", kept.0.len());
+        assert_eq!(kept.0.last().unwrap().0, "d7");
+        // One over the bound alone is kept, alone.
+        kept.keep("big", cache(1_000, 3_000));
+        assert_eq!(names(&kept), ["big"]);
     }
 
     /// A node table with just the columns `Paths` reads.

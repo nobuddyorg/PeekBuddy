@@ -125,6 +125,15 @@ pub struct NodeSet {
 }
 
 impl NodeSet {
+    /// About what it holds, in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        (self.subtree.words.len()
+            + self.matched.words.len()
+            + self.few.as_ref().map_or(0, Vec::len))
+            * 8
+    }
+
     /// An empty set for `spec`: nothing classified yet.
     #[must_use]
     pub fn new(spec: NodeSpec) -> Self {

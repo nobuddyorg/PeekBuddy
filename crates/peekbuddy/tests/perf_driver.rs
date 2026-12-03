@@ -493,7 +493,7 @@ fn viewer_frames() {
     std::fs::create_dir_all(&segments).unwrap();
     // Paths of this many units, 0 for the short ones (#662).
     let units = usize::try_from(number("PEEKBUDDY_PATH_UNITS", 0)).unwrap();
-    store::build(&segments, rows, units);
+    store::build(&segments, rows, units, 1);
 
     let report = data.join("viewer-frames.json");
     let mut child = std::process::Command::new(engine::exe())
