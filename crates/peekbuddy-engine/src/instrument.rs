@@ -10,7 +10,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use peekbuddy_core::perf::{Milestone, MilestoneTable, Role};
 use peekbuddy_win::perf::{record, since_process_create_us};
@@ -24,6 +25,9 @@ pub fn mark(table: &MilestoneTable, milestone: Milestone) {
 pub struct ReadyGate {
     remaining: AtomicUsize,
     fire: Box<dyn Fn() + Send + Sync>,
+    /// Whether it has fired, for [`ReadyGate::wait`].
+    fired: Mutex<bool>,
+    changed: Condvar,
 }
 
 impl std::fmt::Debug for ReadyGate {
@@ -42,9 +46,11 @@ impl ReadyGate {
         let gate = Arc::new(Self {
             remaining: AtomicUsize::new(count),
             fire: Box::new(fire),
+            fired: Mutex::new(false),
+            changed: Condvar::new(),
         });
         if count == 0 {
-            (gate.fire)();
+            gate.open();
         }
         gate
     }
@@ -56,8 +62,24 @@ impl ReadyGate {
             .remaining
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
         if before == Ok(1) {
-            (self.fire)();
+            self.open();
         }
+    }
+
+    fn open(&self) {
+        (self.fire)();
+        *self.fired.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the gate has fired, at most `timeout`; whether it has.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let fired = self.fired.lock().unwrap_or_else(PoisonError::into_inner);
+        *self
+            .changed
+            .wait_timeout_while(fired, timeout, |fired| !*fired)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
     }
 }
 
@@ -135,10 +157,7 @@ impl LogFile {
     /// Appends one line, stamped with the UTC time. Failures are ignored: a
     /// log that cannot be written must never stop the engine.
     pub fn line(&self, text: &str) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let size = guard
             .as_ref()
             .and_then(|file| file.metadata().ok())
@@ -202,6 +221,29 @@ mod tests {
         gate.done();
         gate.done();
         assert_eq!(fired.load(Ordering::Relaxed), 1);
+    }
+
+    /// A probe waits for the watches, which another thread arms.
+    #[test]
+    fn a_gate_is_waited_for_until_it_fires_or_the_time_is_up() {
+        let fired = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&fired);
+        let gate = ReadyGate::new(2, move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        gate.done();
+        assert!(!gate.wait(Duration::from_millis(20)));
+        let other = Arc::clone(&gate);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            other.done();
+        });
+        assert!(gate.wait(Duration::from_secs(30)));
+        // What firing does was done before the wait returned.
+        assert_eq!(fired.load(Ordering::Relaxed), 1);
+        thread.join().unwrap();
+        assert!(gate.wait(Duration::ZERO));
+        assert!(ReadyGate::new(0, || {}).wait(Duration::ZERO));
     }
 
     #[test]
@@ -302,13 +344,13 @@ mod tests {
             &["/c".into(), "mkdir".into(), mark.clone().into_os_string()],
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !mark.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the process did not run"
             );
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
         std::fs::remove_dir_all(&mark).unwrap();
     }
