@@ -712,6 +712,66 @@ workload = "100,000 directories with a file each in 10 watches"
 how = "cargo xtask perf --scenario many-dirs: GetProcessTimes of the second start over the directories and files"
 arch = ["x86_64"]
 
+[[budget]]
+id = "viewer.live.cpu"
+metric = "CPU of the viewer while the log grows, of one core"
+unit = "%"
+bound = "max"
+limit = 15
+class = "timing"
+gate = "nightly-trend"
+scenario = "owner-run"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03): 6.8 to 9.0 % at 7 frames a second, 16 runs"
+workload = "a viewer in a real window on the log of an engine that records about 160 file operations a second, 60 s"
+how = "cargo xtask perf --scenario viewer-live, also part of perf-baremetal.ps1: GetProcessTimes and PrivateUsage over the last two thirds of the run"
+arch = ["x86_64"]
+
+[[budget]]
+id = "viewer.live.private_bytes"
+metric = "private bytes of the viewer at the end of a run on a log that grows"
+unit = "MB"
+bound = "max"
+limit = 64
+class = "resource"
+gate = "nightly-trend"
+scenario = "owner-run"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03): 57.5 and 58.4 MB after 60 s, 59.4 after ten minutes (60.0 at the start of the judged part)"
+workload = "a viewer in a real window on the log of an engine that records about 160 file operations a second, 60 s"
+how = "cargo xtask perf --scenario viewer-live, also part of perf-baremetal.ps1: GetProcessTimes and PrivateUsage over the last two thirds of the run"
+arch = ["x86_64"]
+
+[[budget]]
+id = "viewer.rest.cpu"
+metric = "CPU of the viewer on a log at rest, of one core"
+unit = "%"
+bound = "max"
+limit = 2
+class = "timing"
+gate = "nightly-trend"
+scenario = "owner-run"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03): 0.8 to 1.5 %, 1.7 to 2.0 before a poll without news opened the files once instead of twice"
+workload = "a viewer in a real window, an engine that records nothing, 60 s"
+how = "cargo xtask perf --scenario viewer-live, also part of perf-baremetal.ps1: GetProcessTimes and PrivateUsage over the last two thirds of the run"
+arch = ["x86_64"]
+
+[[budget]]
+id = "engine.live.cpu"
+metric = "CPU of the engine while it records a trickle of changes, of one core"
+unit = "%"
+bound = "max"
+limit = 12
+class = "timing"
+gate = "nightly-trend"
+scenario = "owner-run"
+status = "calibrated"
+source = "owner PC (Intel N150, 2026-12-03): 5.6 to 6.8 %, 14.7 to 17.4 before commits of a trickle were grouped"
+workload = "a viewer in a real window on the log of an engine that records about 160 file operations a second, 60 s"
+how = "cargo xtask perf --scenario viewer-live, also part of perf-baremetal.ps1: GetProcessTimes and PrivateUsage over the last two thirds of the run"
+arch = ["x86_64"]
+
 # Micro-benchmarks (#26): one row per criterion id in benches/benches/,
 # `bench.` + the id with `/` as `.`. `cargo xtask bench-ab` compares base and
 # head on the same runner; there is no absolute limit (F11).

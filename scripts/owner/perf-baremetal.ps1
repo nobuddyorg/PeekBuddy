@@ -5,7 +5,7 @@
     Hosted runners have no GPU and are noisy, so the absolute numbers of the
     F6/F7/F8 budgets come from this script on the everyday Windows 11 x64 PC,
     once per release. It needs no Rust toolchain, no elevation and makes no
-    persistent changes. It takes about 12 minutes; leave the PC alone while
+    persistent changes. It takes about 14 minutes; leave the PC alone while
     it runs.
 
     Inputs: the release peekbuddy.exe and the perf harness (xtask.exe and
@@ -23,7 +23,8 @@
          runs each): engine ready warm, startup CPU and disk read, idle CPU
          and wakeups, Private Bytes; with -Driver also ingest (the churn
          profiles, event latency), handle stability and the viewer's frame
-         times while the log of 1M rows is scrolled in a real window (20 s).
+         times while the log of 1M rows is scrolled in a real window (20 s),
+         and what viewer and engine use while the log grows (two minutes).
          Ingest runs the latency-10k profile only.
       3. The viewer's first frame and idle repaints, 3 runs, on the real GPU.
 
@@ -139,7 +140,7 @@ $hr = [ordered]@{ exitCode = 0; scenarios = [ordered]@{}; log = '' }
 $ErrorActionPreference = 'Continue'
 $scenarios = @('startup', 'idle', 'memory')
 if ($Driver) {
-    $scenarios += @('ingest', 'handles', 'viewer-frames')
+    $scenarios += @('ingest', 'handles', 'viewer-frames', 'viewer-live')
     $env:PEEKBUDDY_PERF_DRIVER = $Driver
 }
 foreach ($scenario in $scenarios) {

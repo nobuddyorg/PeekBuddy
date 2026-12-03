@@ -1,8 +1,8 @@
 //! The scenarios of `cargo xtask perf` that need the engine's log and its
 //! pipe: **ingest** (the real exe under a churn profile, #25), **handles**
 //! (pause and resume cycles over the pipe, #27, #269), **endurance** (a
-//! steady load for a long time: what grows) and **many-dirs** (a start over a
-//! large tree). `cargo xtask perf`
+//! steady load for a long time: what grows), **many-dirs** (a start over a
+//! large tree) and **viewer-live** (the viewer on a log that grows). `cargo xtask perf`
 //! runs them in release mode with `PEEKBUDDY_PERF_EXE` (the exe to measure),
 //! `PEEKBUDDY_PERF_OUT` (the JSON file to write) and `PEEKBUDDY_PERF_PROFILE`
 //! (the churn profile); without these they are ignored tests that do nothing.
@@ -802,6 +802,150 @@ fn many_dirs() {
         "buffersMb": MANY_ROOTS,
         "first": first,
         "second": second,
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+/// Operations on the tree at `rate` a second until `stop`; none for 0.
+fn churn_at(
+    rate: u64,
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+    ops: Arc<AtomicU64>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let pace = 1_000_000_000_u64
+            .checked_div(rate)
+            .map(Duration::from_nanos);
+        let mut index = 0;
+        while !stop.load(Ordering::Acquire) {
+            let Some(pace) = pace else {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            endure_op(&root, index);
+            index += 1;
+            ops.store(index as u64, Ordering::Relaxed);
+            std::thread::sleep(pace);
+        }
+    })
+}
+
+/// The viewer in a real window on `data` for `seconds`, writing its probe to
+/// `report`.
+fn viewer_probe(data: &Path, report: &Path, seconds: u64) -> std::process::Child {
+    std::process::Command::new(engine::exe())
+        .args(["--viewer", "--viewer-probe", &seconds.to_string()])
+        .arg("--perf-probe-out")
+        .arg(report)
+        .arg("--data-dir")
+        .arg(data)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+/// The viewer in a real window on the log of an engine that records about 200
+/// file operations a second, for `PEEKBUDDY_PERF_SECONDS` (default 60): what
+/// the viewer and the engine use meanwhile. The profile is the rate; 0 is a
+/// log at rest.
+#[test]
+#[ignore = "run by `cargo xtask perf --scenario viewer-live`"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bytes and ticks of a run, far below 2^52"
+)]
+fn viewer_live() {
+    let Some(out) = out() else {
+        return;
+    };
+    let seconds: u64 = std::env::var("PEEKBUDDY_PERF_SECONDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(60);
+    let rate: u64 = std::env::var("PEEKBUDDY_PERF_PROFILE")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(200);
+    let dir = TestDir::new("perf-viewer-live").unwrap();
+    let (data, root) = watched(&dir);
+    for index in 0..ENDURE_DIRS {
+        std::fs::create_dir_all(root.join(format!("d{index}"))).unwrap();
+    }
+    let mut engine = start(&data);
+    let window = wait_for_window(&data, &mut engine.child.0);
+    wait_until_settled(&data, Duration::from_secs(3));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ops = Arc::new(AtomicU64::new(0));
+    let churn = churn_at(rate, root, Arc::clone(&stop), Arc::clone(&ops));
+
+    let report = dir.path().join("viewer-live.json");
+    let mut viewer = viewer_probe(&data, &report, seconds);
+    let job = Job::new().unwrap();
+    job.assign(viewer.as_handle()).unwrap();
+    let process = metrics::open_process(engine.child.0.id()).unwrap();
+    let ticks = |cpu: metrics::CpuTimes| cpu.user + cpu.kernel;
+    let began = Instant::now();
+    let mut samples: Vec<(f64, u64, u64, u64)> = Vec::new();
+    let status = loop {
+        if let Some(status) = viewer.try_wait().unwrap() {
+            break status;
+        }
+        if let (Ok(memory), Ok(cpu), Ok(engine_cpu)) = (
+            metrics::memory(viewer.as_handle()),
+            metrics::cpu_times(viewer.as_handle()),
+            metrics::cpu_times(process.as_handle()),
+        ) {
+            samples.push((
+                began.elapsed().as_secs_f64(),
+                memory.private_bytes,
+                ticks(cpu),
+                ticks(engine_cpu),
+            ));
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(seconds + 120),
+            "the viewer did not exit in time"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    stop.store(true, Ordering::Release);
+    churn.join().unwrap();
+    assert!(status.success(), "the viewer probe failed: {status:?}");
+    wait_until_settled(&data, Duration::from_secs(3));
+    let rows = engine::newest_id(&data);
+    quit(window, &mut engine.child.0);
+
+    // The last two thirds of the viewer's life: it has opened and drawn.
+    let from = samples.len() / 3;
+    assert!(samples.len() > 30, "{} samples", samples.len());
+    let (first, last) = (samples[from], samples[samples.len() - 1]);
+    let wall = last.0 - first.0;
+    let percent = |from: u64, to: u64| to.saturating_sub(from) as f64 / 10_000_000.0 / wall * 100.0;
+    let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+    let quarter = (samples.len() - from) / 4;
+    // The median: a viewer that closes has given back most of it.
+    let middle_mb = |part: &[(f64, u64, u64, u64)]| {
+        let mut bytes: Vec<u64> = part.iter().map(|sample| sample.1).collect();
+        bytes.sort_unstable();
+        mb(bytes[bytes.len() / 2])
+    };
+    let probe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let document = json!({
+        "scenario": "viewerLive",
+        "seconds": seconds,
+        "rate": rate,
+        "operations": ops.load(Ordering::Relaxed),
+        "rows": rows,
+        "viewerCpuPercent": percent(first.2, last.2),
+        "engineCpuPercent": percent(first.3, last.3),
+        "viewerPrivateMbEarly": middle_mb(&samples[from..from + quarter]),
+        "viewerPrivateMbLate": middle_mb(&samples[samples.len() - quarter..]),
+        "viewerPrivateMbPeak": mb(samples.iter().map(|sample| sample.1).max().unwrap_or(0)),
+        "probe": probe,
     });
     std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
 }
