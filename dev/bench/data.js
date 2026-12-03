@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796258638086,
+  "lastUpdate": 1796258902217,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -2813,6 +2813,138 @@ window.BENCHMARK_DATA = {
           {
             "name": "viewer/scroll_frame_p99",
             "value": 469825,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "9c91f0649f814f24fd5209000a4d272ac58692c3",
+          "message": "perf: bound the Changes result and slim grid rows (#729)\n\nA diff keeps at most 100,000 lines of each kind, with the place of a\nline's path in 24 bytes; its counts are of everything. A grid row\nkeeps its path once unless the text had to be escaped. The memory\nbench uses long paths, fills the view and measures a diff.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-02T23:15:54Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/9c91f0649f814f24fd5209000a4d272ac58692c3"
+        },
+        "date": 1796258898961,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "filter/eval_6_long_names",
+            "value": 1232.8292728192896,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/eval_6_names",
+            "value": 731.0681188015283,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/mark_6_names",
+            "value": 745.2282644690395,
+            "unit": "ns"
+          },
+          {
+            "name": "metrics/process_list_300",
+            "value": 921.3732186587424,
+            "unit": "ns"
+          },
+          {
+            "name": "name/fold_50_units",
+            "value": 29.13148876679715,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/extended/64kib",
+            "value": 2405.7004256704204,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/full/64kib",
+            "value": 2341.465544921925,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/plain/64kib",
+            "value": 4709.0364783743,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/counters_event",
+            "value": 0.2749787441918387,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/milestone_record",
+            "value": 4.786881504209581,
+            "unit": "ns"
+          },
+          {
+            "name": "reconcile/walk_unchanged_2000",
+            "value": 847885.9953703703,
+            "unit": "ns"
+          },
+          {
+            "name": "reparse/classify_8",
+            "value": 18.034384371765597,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_events_50_rules",
+            "value": 10608.055575505565,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_long_events_50_rules",
+            "value": 14602.322165612884,
+            "unit": "ns"
+          },
+          {
+            "name": "store/batch_insert_1000",
+            "value": 2766758.5714285714,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_hit_1000",
+            "value": 48597.924966529165,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_miss_1000",
+            "value": 2996823.055555556,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/compact_scroll_frame_p95",
+            "value": 2452850,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_build_12800",
+            "value": 3089992.5,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_feed_200_on_12800",
+            "value": 683419.0964590965,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p95",
+            "value": 344375,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p99",
+            "value": 354900,
             "unit": "ns"
           }
         ]
