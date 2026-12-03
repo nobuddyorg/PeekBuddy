@@ -1100,23 +1100,40 @@ fn viewer_memory_run(rows: u64, dir: &Path) -> Result<Value, String> {
 /// the large log. A bound that holds by construction (the screen and the
 /// caches have fixed limits), so it fails the nightly outright.
 fn viewer_memory_row(budgets: &[Budget], small: &Value, large: &Value) -> Result<Row, String> {
-    let after = |doc: &Value| number_of(doc, "privateBytesAfter");
-    let growth = (after(large)? - after(small)?) / 1_048_576.0;
+    // With the view full in both: after the sweeps a slow machine holds a few
+    // hundred rows and a fast one all, and the difference of that is not the
+    // log's.
+    let held = |doc: &Value| number_of(doc, "heldRowsFull");
+    let (few, many) = (held(small)?, held(large)?);
+    if few < 1.0 || (few - many).abs() > 0.5 {
+        return Err(format!(
+            "the view held {few:.0} rows of the small log and {many:.0} of the large one: their \
+             memory cannot be compared"
+        ));
+    }
+    let full = |doc: &Value| number_of(doc, "privateBytesFull").map(|bytes| bytes / 1_048_576.0);
+    let (small_mb, large_mb) = (full(small)?, full(large)?);
+    let after = |doc: &Value| number_of(doc, "privateBytesAfter").map(|bytes| bytes / 1_048_576.0);
     let note = format!(
-        "{:.1} MB with {:.0} rows, {:.1} MB with {:.0} rows; {:.0} and {:.0} rows held;          {:.1} MB with {:.0} rows of {:.0}-unit paths held; {:.1} MB for {:.0} changes",
-        after(small)? / 1_048_576.0,
+        "{small_mb:.1} MB with {:.0} rows, {large_mb:.1} MB with {:.0} rows, {many:.0} rows of \
+         {:.0}-unit paths held; after the sweeps {:.1} MB with {:.0} and {:.1} MB with {:.0} held; \
+         {:.1} MB for {:.0} changes",
         number_of(small, "rows")?,
-        after(large)? / 1_048_576.0,
         number_of(large, "rows")?,
-        number_of(small, "heldRows")?,
-        number_of(large, "heldRows")?,
-        number_of(large, "privateBytesFull")? / 1_048_576.0,
-        number_of(large, "heldRowsFull")?,
         number_of(large, "pathUnits")?,
+        after(small)?,
+        number_of(small, "heldRows")?,
+        after(large)?,
+        number_of(large, "heldRows")?,
         number_of(large, "changesBytes")? / 1_048_576.0,
         number_of(large, "changesLines")?,
     );
-    Ok(judge(budgets, "viewer.private_bytes.growth", growth, &note))
+    Ok(judge(
+        budgets,
+        "viewer.private_bytes.growth",
+        large_mb - small_mb,
+        &note,
+    ))
 }
 
 fn measure_viewer_memory(
@@ -1625,6 +1642,16 @@ mod tests {
         assert_eq!(less.verdict, Verdict::Pass);
         // A document without the number is an error, not a pass.
         assert!(super::viewer_memory_row(&rows, &small, &json!({})).is_err());
+        // Two states that do not compare are an error too.
+        let mut fewer = doc(10_000_000, 101 * mb);
+        fewer["heldRowsFull"] = json!(937);
+        let refused = super::viewer_memory_row(&rows, &small, &fewer).unwrap_err();
+        assert!(refused.contains("cannot be compared"), "{refused}");
+        // What was held after the sweeps does not count.
+        let mut swept = doc(10_000_000, 101 * mb);
+        swept["privateBytesAfter"] = json!(500 * mb);
+        let full = super::viewer_memory_row(&rows, &small, &swept).unwrap();
+        assert!((full.value.unwrap() - 1.0).abs() < 1e-9);
     }
 
     #[test]

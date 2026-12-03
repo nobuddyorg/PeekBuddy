@@ -5,7 +5,7 @@
 //!
 //! `cargo xtask perf --scenario viewer-memory` runs it twice, with a 1M-row
 //! and a 10M-row store, and fails when the second needs more than 5 MB over
-//! the first: what the viewer holds depends on the screen and the cache
+//! the first with the view full in both: what the viewer holds depends on the screen and the cache
 //! limits, never on the length of the log. The UI pass only runs, as in
 //! `alloc_viewer`; no GPU memory is part of the number.
 //! `PEEKBUDDY_QUERY_DIR` keeps the store between runs.
