@@ -21,6 +21,7 @@ const SCENARIOS: &[&str] = &[
     "ingest",
     "handles",
     "viewer-memory",
+    "endurance",
     "kill-soak",
     "test",
     "query-bench",

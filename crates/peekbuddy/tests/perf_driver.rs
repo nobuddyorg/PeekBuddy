@@ -1,6 +1,7 @@
-//! The two scenarios of `cargo xtask perf` that need the engine's log and its
-//! pipe: **ingest** (the real exe under a churn profile, #25) and **handles**
-//! (pause and resume cycles over the pipe, #27, #269). `cargo xtask perf`
+//! The scenarios of `cargo xtask perf` that need the engine's log and its
+//! pipe: **ingest** (the real exe under a churn profile, #25), **handles**
+//! (pause and resume cycles over the pipe, #27, #269) and **endurance** (a
+//! steady load for a long time: what grows). `cargo xtask perf`
 //! runs them in release mode with `PEEKBUDDY_PERF_EXE` (the exe to measure),
 //! `PEEKBUDDY_PERF_OUT` (the JSON file to write) and `PEEKBUDDY_PERF_PROFILE`
 //! (the churn profile); without these they are ignored tests that do nothing.
@@ -466,6 +467,199 @@ fn handles() {
         "scenario": "handles",
         "handlesAfterCycle": after,
         "delta": i64::from(last) - i64::from(first),
+    });
+    std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
+}
+
+/// Distinct file names of the endurance run. A fixed set: every cache of the
+/// engine that is bounded by names is full after the first minutes, so what
+/// still grows is a leak.
+const ENDURE_FILES: usize = 2_000;
+/// Directories they are in.
+const ENDURE_DIRS: usize = 20;
+/// Between two operations: about 200 a second.
+const ENDURE_PACE: Duration = Duration::from_millis(5);
+/// Between two samples.
+const ENDURE_SAMPLE: Duration = Duration::from_secs(2);
+/// Between two rounds of a burst and a pause and resume.
+const ENDURE_ROUND: Duration = Duration::from_secs(30);
+/// Operations of one burst.
+const ENDURE_BURST: usize = 2_000;
+/// The caches are full after about 150 seconds (owner PC, 2026-12-03); what
+/// comes before is not judged.
+const ENDURE_WARM: f64 = 180.0;
+
+/// One sample of the endurance run.
+struct Endured {
+    seconds: f64,
+    private: u64,
+    handles: u32,
+    /// 100 ns ticks used so far.
+    cpu: u64,
+    ops: u64,
+}
+
+/// Operation `index` on the tree: create or rewrite, append, rename there and
+/// back, delete, over [`ENDURE_FILES`] names in a scattered order.
+fn endure_op(root: &Path, index: usize) {
+    let file = index.wrapping_mul(7_919) % ENDURE_FILES;
+    let path = root
+        .join(format!("d{}", file % ENDURE_DIRS))
+        .join(format!("file{file}.txt"));
+    // A file that is not there (deleted before, or not created yet) is fine:
+    // the mix is what counts.
+    match index % 8 {
+        0..=3 => {
+            let _ = std::fs::write(&path, b"endurance");
+        }
+        4 | 5 => {
+            use std::io::Write as _;
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
+                let _ = file.write_all(b"+");
+            }
+        }
+        6 => {
+            let other = path.with_extension("tmp");
+            let _ = std::fs::rename(&path, &other);
+            let _ = std::fs::rename(&other, &path);
+        }
+        _ => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The lowest value of a window of samples: a burst or a commit in flight
+/// raises a sample, nothing but a leak raises all of them.
+fn lowest(samples: &[Endured], value: impl Fn(&Endured) -> f64) -> f64 {
+    samples.iter().map(value).fold(f64::INFINITY, f64::min)
+}
+
+/// CPU milliseconds per 1,000 operations in a window.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "ticks and operations of a run, far below 2^52"
+)]
+fn cpu_per_1000(samples: &[Endured]) -> f64 {
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+        return 0.0;
+    };
+    let ops = last.ops.saturating_sub(first.ops).max(1) as f64;
+    last.cpu.saturating_sub(first.cpu) as f64 / 10_000.0 / ops * 1_000.0
+}
+
+/// The engine under a steady load for `PEEKBUDDY_PERF_SECONDS` (default 600):
+/// about 200 file operations a second over a fixed set of names, and every 30
+/// seconds a burst and a pause and resume over the pipe. After the warm-up,
+/// what memory, handles and CPU per operation do between the first and the
+/// last quarter is the result.
+#[test]
+#[ignore = "run by `cargo xtask perf --scenario endurance`"]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "bytes and counts of a run, far below 2^52"
+)]
+fn endurance() {
+    let Some(out) = out() else {
+        return;
+    };
+    let seconds: u64 = std::env::var("PEEKBUDDY_PERF_SECONDS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(600);
+    let dir = TestDir::new("perf-endurance").unwrap();
+    let (data, root) = watched(&dir);
+    for index in 0..ENDURE_DIRS {
+        std::fs::create_dir_all(root.join(format!("d{index}"))).unwrap();
+    }
+    let mut engine = start(&data);
+    let window = wait_for_window(&data, &mut engine.child.0);
+    wait_until_settled(&data, Duration::from_secs(3));
+    let process = metrics::open_process(engine.child.0.id()).unwrap();
+    let pipe = peekbuddy_engine::ipc_server::pipe_name(Some(&data)).unwrap();
+
+    let began = Instant::now();
+    let total = Duration::from_secs(seconds);
+    let mut samples: Vec<Endured> = Vec::new();
+    let (mut ops, mut rounds) = (0_usize, 0_u32);
+    let mut next_sample = Duration::ZERO;
+    let mut next_round = ENDURE_ROUND;
+    while began.elapsed() < total {
+        endure_op(&root, ops);
+        ops += 1;
+        std::thread::sleep(ENDURE_PACE);
+        let now = began.elapsed();
+        if now >= next_sample {
+            next_sample = now + ENDURE_SAMPLE;
+            let cpu = metrics::cpu_times(process.as_handle()).unwrap();
+            samples.push(Endured {
+                seconds: now.as_secs_f64(),
+                private: metrics::memory(process.as_handle()).unwrap().private_bytes,
+                handles: metrics::handle_count(process.as_handle()).unwrap(),
+                cpu: cpu.user + cpu.kernel,
+                ops: ops as u64,
+            });
+        }
+        if now >= next_round {
+            next_round = now + ENDURE_ROUND;
+            rounds += 1;
+            let mut client =
+                PipeClient::connect(&pipe, Some(&engine::exe()), Duration::from_secs(10)).unwrap();
+            client
+                .send(&Message::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    build: String::from("perf"),
+                })
+                .unwrap();
+            let _ = client.receive().unwrap();
+            for command in [IpcCommand::PauseAll, IpcCommand::ResumeAll] {
+                client.send(&Message::Command(command)).unwrap();
+                let _ = client.receive().unwrap();
+            }
+            drop(client);
+            for _ in 0..ENDURE_BURST {
+                endure_op(&root, ops);
+                ops += 1;
+            }
+        }
+    }
+    wait_until_settled(&data, Duration::from_secs(3));
+    let rows = engine::newest_id(&data);
+    quit(window, &mut engine.child.0);
+
+    // The first and the last quarter after the warm-up.
+    let warm = ENDURE_WARM.max(seconds as f64 / 5.0);
+    let from = samples.partition_point(|sample| sample.seconds < warm);
+    let quarter = (samples.len() - from) / 4;
+    assert!(
+        quarter >= 20,
+        "{} samples after the warm-up are too few to judge; run longer",
+        samples.len() - from
+    );
+    let early = &samples[from..from + quarter];
+    let late = &samples[samples.len() - quarter..];
+    let mb = |sample: &Endured| sample.private as f64 / 1_048_576.0;
+    let handles = |sample: &Endured| f64::from(sample.handles);
+    let peak = samples.iter().map(mb).fold(0.0, f64::max);
+    let curve: Vec<_> = samples
+        .iter()
+        .step_by((samples.len() / 60).max(1))
+        .map(|sample| json!([sample.seconds.round(), mb(sample), sample.handles]))
+        .collect();
+    let document = json!({
+        "scenario": "endurance",
+        "seconds": seconds,
+        "operations": ops,
+        "rounds": rounds,
+        "rows": rows,
+        "privateMbEarly": lowest(early, mb),
+        "privateMbLate": lowest(late, mb),
+        "privateMbPeak": peak,
+        "handlesEarly": lowest(early, handles),
+        "handlesLate": lowest(late, handles),
+        "cpuMsPer1000Early": cpu_per_1000(early),
+        "cpuMsPer1000Late": cpu_per_1000(late),
+        "curve": curve,
     });
     std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();
 }

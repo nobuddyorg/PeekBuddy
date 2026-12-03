@@ -29,7 +29,7 @@ const AB_FAIL: f64 = 0.50;
 /// nothing. A difference below two ticks is not a change.
 const CPU_RESOLUTION_MS: f64 = 31.25;
 
-const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|pr|all] \
+const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|pr|all] \
 [--exe path] [--runs n] [--warmup n] [--idle-secs n] [--profile name]... [--ab <base-exe>] \
 [--expect-fail <row id>] [--out file]";
 
@@ -52,6 +52,9 @@ enum Scenario {
     /// The viewer scrolled in a real window over a 1M-row log: frame times
     /// on this machine's GPU (#84). Minutes, so never part of `all`.
     ViewerFrames,
+    /// The engine under a steady load for a long time: what grows. Never part
+    /// of `all`; `PEEKBUDDY_PERF_SECONDS` says how long.
+    Endurance,
     /// What every pull request runs: startup and idle, in minutes (#27).
     Pr,
     All,
@@ -80,6 +83,10 @@ impl Scenario {
 
     fn includes_viewer_frames(self) -> bool {
         matches!(self, Self::ViewerFrames)
+    }
+
+    fn includes_endurance(self) -> bool {
+        matches!(self, Self::Endurance)
     }
 }
 
@@ -129,6 +136,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "handles" => Scenario::Handles,
                     "viewer-memory" => Scenario::ViewerMemory,
                     "viewer-frames" => Scenario::ViewerFrames,
+                    "endurance" => Scenario::Endurance,
                     "pr" => Scenario::Pr,
                     "all" => Scenario::All,
                     other => return Err(format!("unknown scenario {other}\n{USAGE}")),
@@ -1119,6 +1127,50 @@ fn viewer_memory_row(budgets: &[Budget], small: &Value, large: &Value) -> Result
     Ok(judge(budgets, "viewer.private_bytes.growth", growth, &note))
 }
 
+/// The rows of an endurance run: what grew between the first and the last
+/// quarter after the warm-up. A run that logged less than half a row for each
+/// operation measured an engine that did not work, and is refused.
+fn endurance_rows(budgets: &[Budget], doc: &Value) -> Result<Vec<Row>, String> {
+    let number = |key: &str| number_of(doc, key);
+    let (seconds, ops, rows) = (number("seconds")?, number("operations")?, number("rows")?);
+    if rows < ops / 2.0 {
+        return Err(format!(
+            "the endurance run logged {rows:.0} rows for {ops:.0} operations: the engine did not \
+             see the load"
+        ));
+    }
+    let between = |early: &str, late: &str| Ok::<_, String>((number(early)?, number(late)?));
+    let (mb, mb_late) = between("privateMbEarly", "privateMbLate")?;
+    let (handles, handles_late) = between("handlesEarly", "handlesLate")?;
+    let (cpu, cpu_late) = between("cpuMsPer1000Early", "cpuMsPer1000Late")?;
+    let load = format!("{ops:.0} operations in {seconds:.0} s");
+    let growth = if cpu > 0.0 {
+        (cpu_late / cpu - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    Ok(vec![
+        judge(
+            budgets,
+            "engine.endurance.private_bytes",
+            mb_late - mb,
+            &format!("{mb:.2} to {mb_late:.2} MB, {load}"),
+        ),
+        judge(
+            budgets,
+            "engine.endurance.handles",
+            handles_late - handles,
+            &format!("{handles:.0} to {handles_late:.0}, {load}"),
+        ),
+        judge(
+            budgets,
+            "engine.endurance.cpu",
+            growth,
+            &format!("{cpu:.0} to {cpu_late:.0} ms for 1,000 operations, {load}"),
+        ),
+    ])
+}
+
 fn measure_viewer_memory(
     budgets: &[Budget],
     rows: &mut Vec<Row>,
@@ -1205,6 +1257,11 @@ fn measure(options: &Options) -> Result<(Vec<Row>, Value), String> {
     }
     if options.scenario.includes_viewer_frames() {
         measure_viewer_frames(options, &budgets, &mut rows, &mut detail)?;
+    }
+    if options.scenario.includes_endurance() {
+        let doc = launch::driver(&options.exe, "endurance", "")?;
+        rows.extend(endurance_rows(&budgets, &doc)?);
+        detail.insert(String::from("endurance"), doc);
     }
     Ok((rows, Value::Object(detail)))
 }
@@ -1625,6 +1682,44 @@ mod tests {
         assert_eq!(less.verdict, Verdict::Pass);
         // A document without the number is an error, not a pass.
         assert!(super::viewer_memory_row(&rows, &small, &json!({})).is_err());
+    }
+
+    /// What grows fails, what levels off passes, and an engine that logged
+    /// nothing is refused.
+    #[test]
+    fn an_endurance_run_is_judged_by_what_grew() {
+        use Verdict::{Fail, Pass, Report};
+
+        let budgets = crate::budgets::parse(include_str!("../../perf/budgets.toml"))
+            .unwrap()
+            .budget;
+        let doc = |late_mb: f64, late_handles: u64, rows: u64| {
+            json!({
+                "seconds": 3_000, "operations": 1_000, "rows": rows,
+                "privateMbEarly": 9.0, "privateMbLate": late_mb,
+                "handlesEarly": 237, "handlesLate": late_handles,
+                "cpuMsPer1000Early": 800.0, "cpuMsPer1000Late": 880.0,
+            })
+        };
+        let verdicts = |doc: &serde_json::Value| -> Vec<Verdict> {
+            super::endurance_rows(&budgets, doc)
+                .unwrap()
+                .iter()
+                .map(|row| row.verdict)
+                .collect()
+        };
+        assert_eq!(verdicts(&doc(9.1, 237, 1_000)), [Pass, Pass, Report]);
+        assert_eq!(verdicts(&doc(10.5, 237, 1_000)), [Fail, Pass, Report]);
+        assert_eq!(verdicts(&doc(9.1, 241, 1_000)), [Pass, Fail, Report]);
+        // Less is no growth.
+        assert_eq!(verdicts(&doc(8.0, 230, 1_000)), [Pass, Pass, Report]);
+        let cpu = &super::endurance_rows(&budgets, &doc(9.1, 237, 1_000)).unwrap()[2];
+        assert!((cpu.value.unwrap() - 10.0).abs() < 1e-9);
+        let idle = super::endurance_rows(&budgets, &doc(9.1, 237, 499));
+        assert!(idle.unwrap_err().contains("did not see the load"));
+        assert!(super::endurance_rows(&budgets, &json!({})).is_err());
+        let options = parse_args(&args(&["--scenario", "endurance"])).unwrap();
+        assert!(options.scenario.includes_endurance() && !Scenario::All.includes_endurance());
     }
 
     #[test]

@@ -16,9 +16,12 @@ pub enum Mode {
     HandleLeak,
     /// Every 50th event is dropped without a gap: undetected loss fails.
     DropRow,
+    /// Every event leaks 64 bytes: the memory of the endurance run fails.
+    MemoryLeak,
 }
 
-/// The mode named by `PEEKBUDDY_INJECT` (`timer`, `handle-leak`, `drop-row`).
+/// The mode named by `PEEKBUDDY_INJECT` (`timer`, `handle-leak`, `drop-row`,
+/// `memory-leak`).
 #[must_use]
 pub fn mode() -> Option<Mode> {
     static MODE: OnceLock<Option<Mode>> = OnceLock::new();
@@ -26,6 +29,7 @@ pub fn mode() -> Option<Mode> {
         Some("timer") => Some(Mode::Timer),
         Some("handle-leak") => Some(Mode::HandleLeak),
         Some("drop-row") => Some(Mode::DropRow),
+        Some("memory-leak") => Some(Mode::MemoryLeak),
         _ => None,
     })
 }
@@ -57,4 +61,12 @@ pub fn leak_handle() {
 pub fn drop_this_event() -> bool {
     static SEEN: AtomicU64 = AtomicU64::new(0);
     mode() == Some(Mode::DropRow) && SEEN.fetch_add(1, Ordering::Relaxed) % 50 == 49
+}
+
+/// Leaks 64 bytes when the mode is [`Mode::MemoryLeak`].
+pub fn leak_memory() {
+    if mode() == Some(Mode::MemoryLeak) {
+        // Seen by nobody, the allocation would be optimised away.
+        std::mem::forget(std::hint::black_box(vec![1_u8; 64]));
+    }
 }
