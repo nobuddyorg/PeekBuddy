@@ -370,7 +370,7 @@ mod run {
         }
         drop(store);
         let _capture = capture;
-        let start = probe_start(options.probe.is_some(), &switches);
+        let start = probe_start(options.probe.is_some(), &gate, &switches);
         if let Some(probe) = &options.probe {
             arm_probe(&hidden, probe.seconds)?;
         }
@@ -413,10 +413,20 @@ mod run {
         }
     }
 
-    /// The probe's opening sample. It reads every process of the machine
-    /// into a buffer that is kept, so only a probe run takes it (#676).
-    fn probe_start(probe: bool, switches: &RefCell<ContextSwitches>) -> Option<Sample> {
-        probe.then(|| crate::sample::take(&mut switches.borrow_mut()))
+    /// The probe's opening sample, of an engine that is ready: the watches
+    /// arm on another thread, and without the wait a probe of 0 seconds could
+    /// be over before them, with no `EngineReady`. The sample reads every
+    /// process of the machine into a buffer that is kept, so only a probe run
+    /// takes it (#676).
+    fn probe_start(
+        probe: bool,
+        gate: &crate::instrument::ReadyGate,
+        switches: &RefCell<ContextSwitches>,
+    ) -> Option<Sample> {
+        probe.then(|| {
+            let _ = gate.wait(PROBE_READY_WAIT);
+            crate::sample::take(&mut switches.borrow_mut())
+        })
     }
 
     /// The hidden window and the dispatch of its events: tray, shutdown, the
@@ -517,6 +527,10 @@ mod run {
             *armed = Some(until);
         }
     }
+
+    /// How long a probe waits for the engine to be ready. After it the report
+    /// has no `EngineReady`, which the harness refuses.
+    const PROBE_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// `--perf-probe`: exit right away for 0 seconds, else after the timer.
     fn arm_probe(hidden: &HiddenWindow, seconds: u64) -> std::io::Result<()> {
