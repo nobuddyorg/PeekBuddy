@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{DirSource, Item, ListError, Listing, LiveLog, LiveRow, Meta, RowOut, Snapshot};
+use super::{Depth, DirSource, Item, ListError, Listing, LiveLog, LiveRow, Meta, RowOut, Snapshot};
 use crate::event::{Event, Flags, GapReason, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
 
 /// The separator of the relative paths in rows and listings.
@@ -16,6 +16,9 @@ pub struct Config<'a> {
     pub root: RootIdx,
     /// Its volume.
     pub vol: VolIdx,
+    /// How much of the tree the watch covers: a [`Depth::Flat`] walk lists
+    /// the root folder only (#651).
+    pub depth: Depth,
     /// The gap that asked for the walk, if any.
     pub reason: Option<GapReason>,
     /// Checked once per directory; the walk stops and rolls back when set.
@@ -54,6 +57,9 @@ struct Frame {
     id: i64,
     /// The path relative to the root.
     path: Vec<u16>,
+    /// The snapshot does not know this directory: it is listed as a
+    /// baseline, without rows.
+    fresh: bool,
 }
 
 /// An entry that is only on one side, waiting for a rename partner.
@@ -143,9 +149,9 @@ where
     R: RowOut,
 {
     let root = cfg.root.0;
-    let baseline = !snapshot.is_baselined(root)?;
+    let known = snapshot.baseline(root)?;
     snapshot.begin()?;
-    match walk(cfg, source, snapshot, out, baseline) {
+    match walk(cfg, source, snapshot, out, known) {
         Ok(summary) => Ok(summary),
         Err(error) => {
             snapshot.rollback();
@@ -163,7 +169,7 @@ fn walk<S, N, R>(
     source: &mut S,
     snapshot: &mut N,
     out: &mut R,
-    baseline: bool,
+    known_depth: Option<Depth>,
 ) -> Result<Summary, N::Error>
 where
     S: DirSource,
@@ -171,6 +177,10 @@ where
     R: RowOut,
 {
     let root = cfg.root.0;
+    let baseline = known_depth.is_none();
+    // The watch covers more than the snapshot knows: what is below the root
+    // folder is new to it, and is taken as a baseline (#651).
+    let deepening = known_depth == Some(Depth::Flat) && cfg.depth == Depth::Tree;
     let started = (cfg.clock)().1;
     let mut walk = Walk {
         cfg,
@@ -192,6 +202,9 @@ where
         }
         walk.state_row(Kind::ReconcileStarted, reason, (0, 0, 0));
     }
+    if known_depth == Some(Depth::Tree) && cfg.depth == Depth::Flat {
+        prune_below(snapshot, root)?;
+    }
     let mut listing = Listing::new();
     let mut known = Listing::new();
     let mut created: Vec<Pending> = Vec::new();
@@ -200,7 +213,18 @@ where
     let mut stack = vec![Frame {
         id: 0,
         path: Vec::new(),
+        fresh: baseline,
     }];
+    let below = |item: &Item, id: i64, path: Vec<u16>| {
+        // Links, mount points and placeholders are entries, not trees.
+        (cfg.depth == Depth::Tree && item.meta.is_dir() && !item.meta.is_reparse()).then_some(
+            Frame {
+                id,
+                path,
+                fresh: baseline || deepening,
+            },
+        )
+    };
     while let Some(frame) = stack.pop() {
         if cfg.cancel.load(Ordering::Acquire) {
             walk.summary.cancelled = true;
@@ -213,7 +237,7 @@ where
             Err(ListError::Gone) => listing.clear(),
             Err(ListError::AccessDenied | ListError::Other) => {
                 walk.summary.denied += 1;
-                if !baseline {
+                if !frame.fresh {
                     let meta = Meta::default();
                     walk.row(Kind::AccessDenied, &frame.path, &meta);
                 }
@@ -221,7 +245,7 @@ where
             }
         }
         known.clear();
-        if !baseline {
+        if !frame.fresh {
             snapshot.children(root, frame.id, &mut known)?;
         }
         listing.sort();
@@ -258,7 +282,7 @@ where
                             if changed {
                                 walk.row(Kind::ReconciledModified, &path, &n.meta);
                             }
-                            descend(&mut stack, &n, id, path);
+                            stack.extend(below(&n, id, path));
                         }
                     } else {
                         let path = join(&frame.path, name);
@@ -276,7 +300,7 @@ where
                             meta: n.meta,
                             id,
                         });
-                        descend(&mut stack, &n, id, path);
+                        stack.extend(below(&n, id, path));
                     }
                 }
                 (std::cmp::Ordering::Less, Some(n), _) => {
@@ -285,14 +309,14 @@ where
                     let path = join(&frame.path, name);
                     count(&mut walk.summary, &n);
                     let id = snapshot.upsert(root, frame.id, name, &n.meta, None)?;
-                    if !baseline {
+                    if !frame.fresh {
                         created.push(Pending {
                             path: path.clone(),
                             meta: n.meta,
                             id,
                         });
                     }
-                    descend(&mut stack, &n, id, path);
+                    stack.extend(below(&n, id, path));
                 }
                 (_, _, Some(o)) => {
                     j += 1;
@@ -333,6 +357,11 @@ where
                 if cfg.cancel.load(Ordering::Acquire) {
                     cancelled = true;
                     return false;
+                }
+                // What a wider watch recorded below the folder is not this
+                // watch's business any more.
+                if cfg.depth == Depth::Flat && path.contains(&SEPARATOR) {
+                    return true;
                 }
                 match row {
                     LiveRow::Gone => gone.ended(path),
@@ -376,8 +405,8 @@ where
         walk.summary.not_durable = true;
         return Ok(walk.summary);
     }
-    if baseline && root_listed {
-        snapshot.set_baselined(root)?;
+    if root_listed && known_depth != Some(cfg.depth) {
+        snapshot.set_baselined(root, cfg.depth)?;
     }
     snapshot.commit()?;
     Ok(walk.summary)
@@ -391,12 +420,29 @@ fn count(summary: &mut Summary, item: &Item) {
     }
 }
 
-/// Queues a directory for listing; links, mount points and placeholders are
-/// entries, not trees.
-fn descend(stack: &mut Vec<Frame>, item: &Item, id: i64, path: Vec<u16>) {
-    if item.meta.is_dir() && !item.meta.is_reparse() {
-        stack.push(Frame { id, path });
+/// Forgets what is known below the subfolders of the root: the watch covers
+/// the folder only, so a later change down there is no difference to report
+/// (#651). No rows: nothing happened to those files.
+fn prune_below<N: Snapshot>(snapshot: &mut N, root: u16) -> Result<(), N::Error> {
+    let mut items = Listing::new();
+    snapshot.children(root, 0, &mut items)?;
+    let mut dirs: Vec<i64> = items
+        .items()
+        .iter()
+        .filter(|item| item.meta.is_dir())
+        .map(|item| item.id)
+        .collect();
+    while let Some(dir) = dirs.pop() {
+        items.clear();
+        snapshot.children(root, dir, &mut items)?;
+        for item in items.items() {
+            if item.meta.is_dir() {
+                dirs.push(item.id);
+            }
+            snapshot.remove(root, item.id)?;
+        }
     }
+    Ok(())
 }
 
 /// Pairs renames, writes the creates and deletes, and drops what is gone

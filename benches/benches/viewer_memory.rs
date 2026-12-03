@@ -10,6 +10,13 @@
 //! `alloc_viewer`; no GPU memory is part of the number.
 //! `PEEKBUDDY_QUERY_DIR` keeps the store between runs.
 //!
+//! It ends with a diff of the whole log (#661) and reports what its result
+//! holds: at most 100,000 lines of each kind.
+//!
+//! The paths have 150 units, the root counted (#662): what real paths need.
+//! `PEEKBUDDY_PATH_UNITS` sets another length, 0 the short paths of the query
+//! bench.
+//!
 //! Does nothing without the two variables, and off Windows.
 
 #[cfg(windows)]
@@ -21,6 +28,8 @@ mod run {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use peekbuddy_core::query::CancelFlag;
+    use peekbuddy_store::read::Reader;
     use peekbuddy_viewer::filterspec::FilterSpec;
     use peekbuddy_viewer::source::StoreSource;
     use peekbuddy_viewer::view::LogView;
@@ -31,6 +40,9 @@ mod run {
     /// Lines of wheel per frame: a page every frame or two, so the sweep
     /// pulls in thousands of pages.
     const LINES: f32 = 40.0;
+
+    /// The units of a path in the store.
+    const PATH_UNITS: usize = 150;
 
     struct Screen {
         ctx: egui::Context,
@@ -84,6 +96,23 @@ mod run {
         }
     }
 
+    impl Screen {
+        /// Scrolls on, each page waited for, until the view holds no more
+        /// rows than before for a while.
+        fn fill(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            let mut most = 0;
+            let mut steady = 0;
+            while steady < 400 && Instant::now() < deadline {
+                self.wheel(-10.0);
+                std::thread::sleep(Duration::from_millis(2));
+                let held = self.view.held_rows();
+                steady = if held > most { 0 } else { steady + 1 };
+                most = most.max(held);
+            }
+        }
+    }
+
     fn private_bytes() -> Option<u64> {
         metrics::memory(metrics::current_process())
             .ok()
@@ -93,7 +122,11 @@ mod run {
     pub fn main() -> Option<()> {
         let rows: u64 = std::env::var("PEEKBUDDY_QUERY_ROWS").ok()?.parse().ok()?;
         let out = std::env::var_os("PEEKBUDDY_PERF_OUT")?;
-        let (dir, _guard) = super::fixture::store(rows)?;
+        let length = std::env::var("PEEKBUDDY_PATH_UNITS")
+            .ok()
+            .and_then(|units| units.parse().ok())
+            .unwrap_or(PATH_UNITS);
+        let (dir, _guard) = super::fixture::store(rows, length)?;
         let view = LogView::new(
             Arc::new(StoreSource::new(&dir)),
             Arc::new(|_| 0),
@@ -127,10 +160,26 @@ mod run {
             peak = peak.max(private_bytes()?);
         }
         let after = private_bytes()?;
+        // As many rows as the view ever holds (#662): the sweep skips ahead
+        // of its pages, a reader who scrolls on does not.
+        let held_after = screen.view.held_rows();
+        screen.fill();
+        let full = private_bytes()?;
+        let held_full = screen.view.held_rows();
+        // What the Changes tab holds of a diff of the whole log (#661).
+        drop(screen);
+        let without = private_bytes()?;
+        let set = Reader::new(&dir)
+            .changes_since(0, &CancelFlag::new(), &mut |_| {})
+            .ok()?;
+        let changes = private_bytes()?.saturating_sub(without);
+        let (lines, left_out) = (set.summary.rows.len(), set.left_out());
         let json = format!(
-            "{{\"rows\":{rows},\"privateBytesBefore\":{before},\"privateBytesAfter\":{after},\
-             \"privateBytesPeak\":{peak},\"heldRows\":{}}}",
-            screen.view.held_rows()
+            "{{\"rows\":{rows},\"pathUnits\":{length},\"privateBytesBefore\":{before},\"privateBytesAfter\":{after},\
+             \"privateBytesPeak\":{peak},\"heldRows\":{held_after},\
+             \"privateBytesFull\":{full},\"heldRowsFull\":{held_full},\
+             \"changesBytes\":{changes},\"changesLines\":{lines},\
+             \"changesLeftOut\":{left_out}}}"
         );
         std::fs::write(out, json).ok()
     }

@@ -790,7 +790,10 @@ mod tests {
         let info = WatchInfo {
             id: String::from("docs-1"),
             path: String::from(r"\\?\C:\docs"),
-            recursive: true,
+            options: peekbuddy_core::settings::edit::WatchOptions {
+                recursive: true,
+                ..peekbuddy_core::settings::edit::WatchOptions::default()
+            },
             state: WatchState::Live,
             armed: true,
             missed_while_paused: 0,

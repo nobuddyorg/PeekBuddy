@@ -1,6 +1,9 @@
 use proptest::prelude::*;
 
-use super::{MAX_WATCHES, Notice, Refusal, add_watch, check, new_id, remove_watch};
+use super::{
+    MAX_WATCHES, Notice, Refusal, WatchOptions, add_watch, check, new_id, remove_watch,
+    set_watch_options,
+};
 use crate::settings::{Context, Loaded, Settings, Watch, load};
 
 fn ctx() -> Context {
@@ -28,7 +31,7 @@ fn settings_with(watches: &[(&str, &str, bool)]) -> Settings {
 #[test]
 fn a_folder_is_added_normalised_with_a_stable_id() {
     let mut settings = Settings::default();
-    let added = add_watch(&mut settings, "C:/Work/Reports/", false, &ctx()).unwrap();
+    let added = add_watch(&mut settings, "C:/Work/Reports/", true, false, &ctx()).unwrap();
     assert_eq!(added.watch.path, r"\\?\C:\Work\Reports");
     assert!(added.watch.recursive);
     assert!(added.watch.enabled);
@@ -37,7 +40,7 @@ fn a_folder_is_added_normalised_with_a_stable_id() {
     assert_eq!(settings.watches, vec![added.watch.clone()]);
     // The same folder gets the same id once it is gone.
     remove_watch(&mut settings, &added.watch.id).unwrap();
-    let again = add_watch(&mut settings, r"c:\work\reports", false, &ctx()).unwrap();
+    let again = add_watch(&mut settings, r"c:\work\reports", true, false, &ctx()).unwrap();
     assert_eq!(again.watch.id, added.watch.id);
 }
 
@@ -50,7 +53,7 @@ fn what_is_added_survives_validation_and_a_round_trip() {
         r"\\server\share\team",
         r"E:\",
     ] {
-        add_watch(&mut settings, path, true, &ctx()).unwrap();
+        add_watch(&mut settings, path, true, true, &ctx()).unwrap();
     }
     let text = crate::settings::to_toml(&settings).unwrap();
     let Loaded::Ok { settings: back, .. } = load(&text, &ctx()) else {
@@ -79,7 +82,7 @@ fn the_data_directory_and_everything_inside_it_is_refused() {
         r"c:/users/ME/appdata/local/peekbuddy/db",
     ] {
         assert_eq!(
-            add_watch(&mut settings, path, true, &ctx()),
+            add_watch(&mut settings, path, true, true, &ctx()),
             Err(Refusal::DataDir),
             "{path}"
         );
@@ -90,6 +93,7 @@ fn the_data_directory_and_everything_inside_it_is_refused() {
         add_watch(
             &mut settings,
             r"C:\Users\me\AppData\Local\PeekBuddy2",
+            true,
             false,
             &ctx()
         )
@@ -105,7 +109,7 @@ fn the_export_directory_and_everything_inside_it_is_refused() {
         r"C:\Users\me\Documents\PeekBuddy exports\2026",
     ] {
         assert_eq!(
-            add_watch(&mut settings, path, true, &ctx()),
+            add_watch(&mut settings, path, true, true, &ctx()),
             Err(Refusal::ExportDir),
             "{path}"
         );
@@ -119,6 +123,7 @@ fn the_export_directory_and_everything_inside_it_is_refused() {
         add_watch(
             &mut settings,
             r"C:\Users\me\Documents\PeekBuddy exports",
+            true,
             false,
             &none
         )
@@ -154,13 +159,13 @@ fn a_whole_drive_needs_an_explicit_confirmation() {
     let mut settings = Settings::default();
     for path in [r"C:\", "c:", "C:/", r"\\?\C:\"] {
         assert_eq!(
-            add_watch(&mut settings, path, false, &ctx()),
+            add_watch(&mut settings, path, true, false, &ctx()),
             Err(Refusal::NeedsConfirmation(Notice::WholeDrive)),
             "{path}"
         );
     }
     assert_eq!(settings.watches, Vec::new(), "nothing changes unconfirmed");
-    let added = add_watch(&mut settings, r"D:\", true, &ctx()).unwrap();
+    let added = add_watch(&mut settings, r"D:\", true, true, &ctx()).unwrap();
     assert_eq!(added.watch.path, r"\\?\D:\");
     assert_eq!(added.notices, vec![Notice::WholeDrive]);
     assert!(added.watch.id.starts_with("d-"), "{}", added.watch.id);
@@ -169,7 +174,7 @@ fn a_whole_drive_needs_an_explicit_confirmation() {
 #[test]
 fn a_network_folder_is_added_with_a_word_about_it() {
     let mut settings = Settings::default();
-    let added = add_watch(&mut settings, r"\\nas\team\docs", false, &ctx()).unwrap();
+    let added = add_watch(&mut settings, r"\\nas\team\docs", true, false, &ctx()).unwrap();
     assert_eq!(added.watch.path, r"\\?\UNC\nas\team\docs");
     assert_eq!(added.notices, vec![Notice::Network]);
     assert!(added.notices[0].text().contains("not supported"));
@@ -178,10 +183,10 @@ fn a_network_folder_is_added_with_a_word_about_it() {
 #[test]
 fn the_same_folder_twice_is_refused_whatever_its_spelling() {
     let mut settings = Settings::default();
-    let first = add_watch(&mut settings, r"C:\Work", false, &ctx()).unwrap();
+    let first = add_watch(&mut settings, r"C:\Work", true, false, &ctx()).unwrap();
     for path in [r"C:\Work", r"c:\work\", "C:/WORK", r"\\?\C:\Work"] {
         assert_eq!(
-            add_watch(&mut settings, path, true, &ctx()),
+            add_watch(&mut settings, path, true, true, &ctx()),
             Err(Refusal::Duplicate {
                 id: first.watch.id.clone()
             }),
@@ -198,7 +203,7 @@ fn a_covered_subtree_is_added_with_information_and_a_container_says_what_it_hold
         ("flat", r"\\?\C:\Flat", false),
         ("inner", r"\\?\C:\Other\Inner", true),
     ]);
-    let covered = add_watch(&mut settings, r"C:\Work\sub", false, &ctx()).unwrap();
+    let covered = add_watch(&mut settings, r"C:\Work\sub", true, false, &ctx()).unwrap();
     assert_eq!(
         covered.notices,
         vec![Notice::CoveredBy {
@@ -206,9 +211,9 @@ fn a_covered_subtree_is_added_with_information_and_a_container_says_what_it_hold
         }]
     );
     // A non-recursive watch does not cover its children.
-    let not_covered = add_watch(&mut settings, r"C:\Flat\sub", false, &ctx()).unwrap();
+    let not_covered = add_watch(&mut settings, r"C:\Flat\sub", true, false, &ctx()).unwrap();
     assert_eq!(not_covered.notices, Vec::new());
-    let container = add_watch(&mut settings, r"C:\Other", false, &ctx()).unwrap();
+    let container = add_watch(&mut settings, r"C:\Other", true, false, &ctx()).unwrap();
     assert_eq!(
         container.notices,
         vec![Notice::Covers {
@@ -228,13 +233,14 @@ fn bad_paths_are_refused_with_the_reason_from_the_parser() {
         (r"\\.\pipe\x", "device"),
         (r"\\server", "server and a share"),
     ] {
-        let Err(Refusal::Invalid(message)) = add_watch(&mut settings, path, true, &ctx()) else {
+        let Err(Refusal::Invalid(message)) = add_watch(&mut settings, path, true, true, &ctx())
+        else {
             panic!("{path} was not refused as invalid");
         };
         assert!(message.contains(word), "{path}: {message}");
     }
     // Surrounding blanks, as a pasted path has, are ignored.
-    assert!(add_watch(&mut settings, "  C:\\Pasted  \n", false, &ctx()).is_ok());
+    assert!(add_watch(&mut settings, "  C:\\Pasted  \n", true, false, &ctx()).is_ok());
 }
 
 #[test]
@@ -289,10 +295,10 @@ fn an_id_clash_gets_a_counter_and_stays_valid() {
 fn the_number_of_watches_is_capped() {
     let mut settings = Settings::default();
     for n in 0..MAX_WATCHES {
-        add_watch(&mut settings, &format!(r"C:\w{n}"), false, &ctx()).unwrap();
+        add_watch(&mut settings, &format!(r"C:\w{n}"), true, false, &ctx()).unwrap();
     }
     assert_eq!(
-        add_watch(&mut settings, r"C:\one-more", false, &ctx()),
+        add_watch(&mut settings, r"C:\one-more", true, false, &ctx()),
         Err(Refusal::TooMany)
     );
 }
@@ -301,7 +307,7 @@ proptest! {
     #[test]
     fn ids_are_always_valid_and_paths_never_panic(path in "\\PC{0,60}") {
         let mut settings = Settings::default();
-        if let Ok(added) = add_watch(&mut settings, &path, true, &ctx()) {
+        if let Ok(added) = add_watch(&mut settings, &path, true, true, &ctx()) {
             let id = &added.watch.id;
             prop_assert!((1..=64).contains(&id.len()), "{}", id);
             prop_assert!(
@@ -405,4 +411,55 @@ fn the_counter_limit_leaves_a_free_id_for_every_possible_clash() {
     // A file holds at most MAX_WATCHES watches and each takes at most one
     // counter (2 and up), so counters up to MAX_WATCHES + 1 are enough.
     const { assert!(super::ID_COUNTER_LIMIT > MAX_WATCHES + 1) };
+}
+
+#[test]
+fn a_watch_of_the_folder_only_can_be_added() {
+    let mut settings = Settings::default();
+    let added = add_watch(&mut settings, r"C:\Flat", false, false, &ctx()).unwrap();
+    assert!(!added.watch.recursive);
+    assert!(!settings.watches[0].recursive);
+}
+
+#[test]
+fn the_options_of_a_watch_change_and_bad_ones_change_nothing() {
+    let mut settings = Settings::default();
+    let id = add_watch(&mut settings, r"C:\Work", true, false, &ctx())
+        .unwrap()
+        .watch
+        .id;
+    let before = WatchOptions::of(&settings.watches[0]);
+    assert!(before.recursive);
+    let options = WatchOptions {
+        recursive: false,
+        exclude_globs: vec![String::from("*.tmp")],
+        presets: vec![String::from("git-internals")],
+    };
+    assert_eq!(
+        set_watch_options(&mut settings, &id, &options),
+        Ok(before.clone())
+    );
+    assert_eq!(WatchOptions::of(&settings.watches[0]), options);
+
+    let bad_glob = WatchOptions {
+        exclude_globs: vec![String::from("a[")],
+        ..before.clone()
+    };
+    let Err(Refusal::Invalid(message)) = set_watch_options(&mut settings, &id, &bad_glob) else {
+        panic!("a bad glob is refused");
+    };
+    assert!(message.contains("`a[` is not a valid glob"), "{message}");
+    let bad_preset = WatchOptions {
+        presets: vec![String::from("nope")],
+        ..before
+    };
+    assert_eq!(
+        set_watch_options(&mut settings, &id, &bad_preset),
+        Err(Refusal::Invalid(String::from("there is no preset `nope`")))
+    );
+    assert_eq!(WatchOptions::of(&settings.watches[0]), options);
+    assert_eq!(
+        set_watch_options(&mut settings, "other", &options),
+        Err(Refusal::Unknown(String::from("other")))
+    );
 }

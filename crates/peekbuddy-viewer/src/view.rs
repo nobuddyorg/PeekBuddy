@@ -1447,7 +1447,7 @@ impl LogView {
                             if self.hasher.is_some() && !row.is_dir {
                                 let ours = self.hashing.as_ref().filter(|h| h.row() == row.id);
                                 if hash_section(ui, ours) {
-                                    hash_asked = Some((row.id, row.raw.path.clone()));
+                                    hash_asked = Some((row.id, row.path_units()));
                                 }
                             }
                         }),

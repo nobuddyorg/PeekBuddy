@@ -251,6 +251,7 @@ fn add(client: &mut PipeClient, path: &Path) -> String {
     client
         .send(&Message::Command(Cmd::AddWatch {
             path: path.display().to_string(),
+            recursive: true,
             confirmed: false,
         }))
         .unwrap();
@@ -702,4 +703,110 @@ fn a_timed_pause_resumes_by_itself() {
         rows_of(&data, Kind::WatchStateChanged(WatchState::SuspendedByUser)),
         1
     );
+}
+
+/// #651: a folder added as "this folder only" records no change of a file in
+/// a subfolder, neither live nor found by the walk of the next start; the
+/// option is changed while the engine runs, with its row; and an exclude of
+/// the watch hides rows from then on without a restart.
+#[test]
+fn the_options_of_a_watch_apply_at_once_and_after_a_restart() {
+    use peekbuddy_core::event::Flags;
+    use peekbuddy_core::ipc::Command as Cmd;
+    use peekbuddy_core::settings::edit::WatchOptions;
+
+    let Running {
+        _dir,
+        data,
+        first: _,
+        added,
+        mut engine,
+        window,
+        mut client,
+    } = run_with_one_watch("watch-options");
+    let sub = added.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    client
+        .send(&Message::Command(Cmd::AddWatch {
+            path: added.display().to_string(),
+            recursive: false,
+            confirmed: false,
+        }))
+        .unwrap();
+    let Some(Message::CommandResult { ok, message }) = client.receive().unwrap() else {
+        unreachable!("a command is answered with a result");
+    };
+    assert!(ok, "{message}");
+    let id = second_live_within_seconds(&mut client);
+    assert!(!list(&mut client)[1].options.recursive);
+    let baselines = |data: &Path, wanted: usize| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while rows_of(data, Kind::BaselineEstablished) < wanted {
+            assert!(Instant::now() < deadline, "no baseline {wanted}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    baselines(&data, 2);
+
+    std::fs::write(sub.join("unseen-live.txt"), b"x").unwrap();
+    std::fs::write(added.join("seen-live.txt"), b"x").unwrap();
+    wait_for_row(&data, "seen-live.txt");
+    wait_until_settled(&data, Duration::from_secs(2));
+    assert_eq!(rows_named(&data, "unseen-live.txt"), 0);
+
+    // The next start's walk stays in the folder too.
+    drop(client);
+    quit(window, &mut engine.0);
+    std::fs::write(sub.join("unseen-down.txt"), b"x").unwrap();
+    std::fs::write(added.join("seen-down.txt"), b"x").unwrap();
+    let mut engine = spawn(&data);
+    let window = wait_for_window(&data, &mut engine.0);
+    wait_for_row(&data, "seen-down.txt");
+    wait_until_settled(&data, Duration::from_secs(3));
+    assert_eq!(rows_named(&data, "unseen-down.txt"), 0);
+
+    // With its subfolders and an exclude, while it runs.
+    let mut client = connect(&data);
+    second_live_within_seconds(&mut client);
+    let before = rows_of(&data, Kind::WatchStateChanged(WatchState::Arming));
+    client
+        .send(&Message::Command(Cmd::SetWatchOptions {
+            id,
+            options: WatchOptions {
+                recursive: true,
+                exclude_globs: vec![String::from("*.tmp")],
+                presets: Vec::new(),
+            },
+        }))
+        .unwrap();
+    let Some(Message::CommandResult { ok, message }) = client.receive().unwrap() else {
+        unreachable!("a command is answered with a result");
+    };
+    assert!(ok && message.contains("applies now"), "{message}");
+    second_live_within_seconds(&mut client);
+    wait_until_settled(&data, Duration::from_secs(3));
+    assert_eq!(
+        rows_of(&data, Kind::WatchStateChanged(WatchState::Arming)),
+        before + 1
+    );
+    // What was below all along is no news.
+    assert_eq!(rows_named(&data, "unseen-live.txt"), 0);
+    std::fs::write(sub.join("now.txt"), b"x").unwrap();
+    std::fs::write(sub.join("now.tmp"), b"x").unwrap();
+    wait_for_row(&data, "now.txt");
+    wait_for_row(&data, "now.tmp");
+    let hidden = |name: &str| {
+        all_rows(&data)
+            .iter()
+            .filter(|row| {
+                String::from_utf16_lossy(&row.path)
+                    .to_lowercase()
+                    .ends_with(name)
+            })
+            .all(|row| row.flags & Flags::EXCLUDED.bits() != 0)
+    };
+    assert!(hidden("now.tmp"));
+    assert!(!hidden("now.txt"));
+    drop(client);
+    quit(window, &mut engine.0);
 }

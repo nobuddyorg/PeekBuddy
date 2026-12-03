@@ -154,6 +154,8 @@ pub enum Reason {
     DeviceGone = 21,
     /// A probe found everything in order after an unexpected error.
     VerifiedOk = 22,
+    /// The user changed how the folder is watched (#651).
+    OptionsChanged = 23,
 }
 
 impl Reason {
@@ -231,6 +233,9 @@ pub enum Signal {
     PowerSuspend,
     /// The system woke up.
     PowerResume,
+    /// The user changed how the folder is watched (with its subfolders or
+    /// without); the host has the new way already (#651).
+    OptionsChanged,
 }
 
 /// Something for the Windows side to do.
@@ -240,6 +245,9 @@ pub enum Action {
     CloseHandle,
     /// Close if needed and open and arm the root again.
     Reopen,
+    /// Arm the root the new way, then let go of the old handle: the watch
+    /// sees everything in between (#651).
+    Rearm,
     /// Walk the root (#46).
     Reconcile(Option<GapReason>),
     /// Probe the volume and report [`Signal::Verified`].
@@ -338,6 +346,8 @@ pub struct Machine {
     user_paused: bool,
     /// A gap happened while the watch could not reconcile yet.
     reconcile_wanted: bool,
+    /// Being armed another way, not for the first time: nothing was missed.
+    rearming: bool,
 }
 
 impl Default for Machine {
@@ -355,6 +365,7 @@ impl Machine {
             user_paused: false,
             // A watch that is paused before its first reconcile owes one.
             reconcile_wanted: true,
+            rearming: false,
         }
     }
 
@@ -430,12 +441,17 @@ impl Machine {
                     // the engine was not running is a gap, and it is written
                     // as one (F2); a first run has no snapshot, so the walk
                     // writes nothing then.
+                    // A watch that was armed another way until now has no
+                    // such gap; its walk takes the new extent.
                     self.reconcile_wanted = false;
-                    out.push(Action::Reconcile(Some(GapReason::EngineNotRunning)));
+                    let rearming = std::mem::take(&mut self.rearming);
+                    let gap = (!rearming).then_some(GapReason::EngineNotRunning);
+                    out.push(Action::Reconcile(gap));
                     self.go(Live, Reason::Armed, &mut out);
                 }
             }
             Signal::ArmFailed => {
+                self.rearming = false;
                 if matches!(state, Arming | Restored | Suspended(Why::User)) {
                     self.lose(Reason::ArmFailed, &mut out);
                     out.push(Action::WatchParent);
@@ -586,6 +602,25 @@ impl Machine {
                     self.lose(Reason::DeviceRemoved, &mut out);
                 }
             }
+            Signal::OptionsChanged => match state {
+                // Through `Arming`, as a new watch: two rows, and the walk
+                // that follows the arming.
+                Live | Overflowed | Reconciling | Restored => {
+                    self.rearming = true;
+                    // Paused before it is armed, it owes the walk.
+                    self.reconcile_wanted = true;
+                    out.push(Action::Rearm);
+                    self.go(Arming, Reason::OptionsChanged, &mut out);
+                }
+                // Not armed yet: the first walk is still that of a start.
+                Arming => out.push(Action::Rearm),
+                Suspended(Why::User) => {
+                    self.reconcile_wanted = true;
+                    out.push(Action::Rearm);
+                }
+                // No handle: the reopen uses the new way.
+                Suspended(_) | Lost(_) => {}
+            },
             Signal::PowerSuspend => out.push(Action::FlushNow),
             Signal::PowerResume => {
                 if running || matches!(state, Lost(Reason::DeviceNotReady | Reason::DeviceGone)) {

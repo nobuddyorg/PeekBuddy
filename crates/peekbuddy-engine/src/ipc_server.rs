@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use peekbuddy_core::ipc::{Command, Message, PROTOCOL_VERSION, WatchInfo};
-use peekbuddy_core::settings::edit::{self, Refusal};
+use peekbuddy_core::settings::edit::{self, Refusal, WatchOptions};
 use peekbuddy_core::settings::{self, Context, Loaded};
 use peekbuddy_win::pipe::{self, PipeClient, PipeServer, Reply};
 use peekbuddy_win::window::WindowHandle;
@@ -121,11 +121,14 @@ fn refused_by_resolution(ctx: &Shared, path: &str) -> Option<Refusal> {
     )
 }
 
-fn add_watch(ctx: &Shared, path: &str, confirmed: bool) -> Message {
+fn add_watch(ctx: &Shared, path: &str, recursive: bool, confirmed: bool) -> Message {
     if let Some(refusal) = refused_by_resolution(ctx, path) {
         return command_result(false, refusal.to_string());
     }
-    match ctx.pause.add_watch(path, confirmed, &edit_context(ctx)) {
+    match ctx
+        .pause
+        .add_watch(path, recursive, confirmed, &edit_context(ctx))
+    {
         Ok((added, armed)) => {
             let mut message = if armed {
                 format!("added `{}`; it starts capturing now", added.watch.id)
@@ -146,6 +149,17 @@ fn add_watch(ctx: &Shared, path: &str, confirmed: bool) -> Message {
         Err(crate::pause_ctl::EditError::Refused(Refusal::NeedsConfirmation(notice))) => {
             command_result(false, format!("confirm: {}", notice.text()))
         }
+        Err(error) => command_result(false, error.to_string()),
+    }
+}
+
+fn set_watch_options(ctx: &Shared, id: &str, options: &WatchOptions) -> Message {
+    match ctx.pause.set_watch_options(id, options) {
+        Ok(true) => command_result(true, format!("changed `{id}`; it applies now")),
+        Ok(false) => command_result(
+            true,
+            format!("changed `{id}`; it applies with the next engine start"),
+        ),
         Err(error) => command_result(false, error.to_string()),
     }
 }
@@ -294,8 +308,15 @@ pub fn handle(ctx: &Shared, message: &Message, reply: &mut Reply) {
                 Err(message) => command_result(false, message),
             });
         }
-        Message::Command(Command::AddWatch { path, confirmed }) => {
-            reply.send(&add_watch(ctx, path, *confirmed));
+        Message::Command(Command::AddWatch {
+            path,
+            recursive,
+            confirmed,
+        }) => {
+            reply.send(&add_watch(ctx, path, *recursive, *confirmed));
+        }
+        Message::Command(Command::SetWatchOptions { id, options }) => {
+            reply.send(&set_watch_options(ctx, id, options));
         }
         Message::Command(Command::RemoveWatch { id }) => {
             reply.send(&remove_watch(ctx, id));
@@ -718,6 +739,7 @@ mod tests {
             &ctx,
             &Message::Command(Command::AddWatch {
                 path: String::from("C:/Reports/"),
+                recursive: true,
                 confirmed: false,
             }),
         ));
@@ -735,6 +757,7 @@ mod tests {
             &ctx,
             &Message::Command(Command::AddWatch {
                 path: String::from(r"c:\reports"),
+                recursive: true,
                 confirmed: true,
             }),
         ));
@@ -780,6 +803,7 @@ mod tests {
             &ctx,
             &Message::Command(Command::AddWatch {
                 path: String::from("C:/Reports/"),
+                recursive: true,
                 confirmed: false,
             }),
         ));
@@ -804,6 +828,7 @@ mod tests {
                 &ctx,
                 &Message::Command(Command::AddWatch {
                     path: path.clone(),
+                    recursive: true,
                     confirmed: true,
                 }),
             ));
@@ -823,6 +848,7 @@ mod tests {
                 &ctx,
                 &Message::Command(Command::AddWatch {
                     path: String::from(r"Z:\"),
+                    recursive: true,
                     confirmed,
                 }),
             ))

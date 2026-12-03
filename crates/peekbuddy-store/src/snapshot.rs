@@ -15,7 +15,7 @@
 use std::fmt;
 use std::path::Path;
 
-use peekbuddy_core::reconcile::{Listing, Meta, Snapshot};
+use peekbuddy_core::reconcile::{Depth, Listing, Meta, Snapshot};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema version this build writes, in `PRAGMA user_version`.
@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS root_path (
     root INTEGER PRIMARY KEY,
     path BLOB NOT NULL
 ) STRICT;";
+
+/// `root_state.baselined` of a root whose whole tree is known. A file from
+/// before #651 has only this one: every walk went into the subfolders then.
+const TREE: i64 = 1;
+/// `root_state.baselined` of a root known without its subfolders' contents
+/// (#651). A build from before it takes such a root as not baselined.
+const FLAT: i64 = 2;
 
 /// The tables and indexes [`DDL`] creates.
 const SCHEMA_OBJECTS: i64 = 4;
@@ -270,7 +277,7 @@ impl Snapshot for SnapshotDb {
         Ok(())
     }
 
-    fn is_baselined(&mut self, root: u16) -> rusqlite::Result<bool> {
+    fn baseline(&mut self, root: u16) -> rusqlite::Result<Option<Depth>> {
         let baselined: Option<i64> = self
             .conn
             .query_row(
@@ -279,14 +286,22 @@ impl Snapshot for SnapshotDb {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(baselined == Some(1))
+        Ok(match baselined {
+            Some(TREE) => Some(Depth::Tree),
+            Some(FLAT) => Some(Depth::Flat),
+            _ => None,
+        })
     }
 
-    fn set_baselined(&mut self, root: u16) -> rusqlite::Result<()> {
+    fn set_baselined(&mut self, root: u16, depth: Depth) -> rusqlite::Result<()> {
+        let value = match depth {
+            Depth::Tree => TREE,
+            Depth::Flat => FLAT,
+        };
         self.conn.execute(
-            "INSERT INTO root_state (root, baselined) VALUES (?1, 1) \
-             ON CONFLICT (root) DO UPDATE SET baselined = 1",
-            [i64::from(root)],
+            "INSERT INTO root_state (root, baselined) VALUES (?1, ?2) \
+             ON CONFLICT (root) DO UPDATE SET baselined = excluded.baselined",
+            params![i64::from(root), value],
         )?;
         Ok(())
     }

@@ -396,6 +396,7 @@ mod tests {
                 root: RootIdx(*idx),
                 vol: VolIdx(0),
                 path: w(path),
+                depth: peekbuddy_core::reconcile::Depth::Tree,
             })
             .collect();
         StoreLiveLog::new(&dir.0, &specs)
@@ -472,6 +473,7 @@ mod tests {
             root: RootIdx(idx),
             vol: VolIdx(0),
             path: w(path),
+            depth: peekbuddy_core::reconcile::Depth::Tree,
         };
         let log = StoreLiveLog::new(&dir.0, &[spec(0, ROOT_A)]);
         assert_eq!(created(&log, 1), Vec::<String>::new());

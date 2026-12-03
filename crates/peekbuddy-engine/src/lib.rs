@@ -31,6 +31,7 @@ pub mod instrument;
 pub mod ipc_server;
 #[cfg(windows)]
 pub mod links;
+pub mod live_filters;
 #[cfg(windows)]
 pub mod live_log;
 #[cfg(windows)]
@@ -737,15 +738,16 @@ mod run {
             Host, HostParts, Services, StoreSink, filters_from_settings, real_probe,
             watches_and_volumes,
         };
+        use crate::live_filters::LiveFilters;
         use crate::live_log::StoreLiveLog;
         use crate::reconciler::{Reconciler, RootSpec, StoreRows};
 
         let (watches, volumes) = watches_and_volumes(&loaded.settings);
-        let filters = filters_from_settings(&loaded.settings).map(Arc::new);
+        let filters = LiveFilters::new(filters_from_settings(&loaded.settings));
         let sink = Box::new(
             StoreSink::new(
                 producer.clone(),
-                filters.clone(),
+                &filters,
                 Arc::clone(counters),
             )
             .with_gaps(Arc::clone(bind))
@@ -761,11 +763,7 @@ mod run {
         );
         let specs: Vec<RootSpec> = watches
             .iter()
-            .map(|watch| RootSpec {
-                root: watch.root,
-                vol: watch.vol,
-                path: watch.long.clone(),
-            })
+            .map(crate::capture_host::WatchSpec::walk)
             .collect();
         let live = Arc::new(StoreLiveLog::new(&data.segments, &specs));
         // Without a snapshot there is no reconcile; the watches still run.
@@ -775,7 +773,7 @@ mod run {
                 .and_then(|snapshot| {
                     Reconciler::start_with_live(
                         snapshot,
-                        StoreRows::new(producer.clone()).with_filters(filters),
+                        StoreRows::new(producer.clone()).with_filters(&filters),
                         specs,
                         crate::pause_ctl::now_ticks,
                         Host::observer(bind),
@@ -812,6 +810,7 @@ mod run {
         )?;
         crate::capture_host::watch_system(&host);
         pause.bind_arming(arming(producer.clone(), Arc::clone(bind), volumes, live));
+        pause.bind_options(options(producer.clone(), Arc::clone(bind), filters));
         let cell = Rc::new(RefCell::new(Some(host)));
         let stopping = Rc::clone(&cell);
         shutdown
@@ -849,11 +848,7 @@ mod run {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .spec(index, watch);
             producer.register_root(info);
-            live.add_root(&crate::reconciler::RootSpec {
-                root,
-                vol: spec.vol,
-                path: spec.long.clone(),
-            });
+            live.add_root(&spec.walk());
             let armed = signaller.arm(spec);
             crate::instrument::log(&format!(
                 "watch {}: added while running, armed {armed}",
@@ -861,6 +856,35 @@ mod run {
             ));
             armed
         })
+    }
+
+    /// How the pause control changes a watch while the engine runs (#651):
+    /// the excludes are swapped under the running sinks, and the host arms
+    /// the folder the new way. The writer's root row gets the new extent
+    /// when the folder can be read; its rows do not depend on it.
+    fn options(
+        producer: peekbuddy_store::pipeline::Producer,
+        bind: Arc<std::sync::OnceLock<crate::capture_host::Signaller>>,
+        filters: Arc<crate::live_filters::LiveFilters>,
+    ) -> crate::pause_ctl::OptionsFns {
+        crate::pause_ctl::OptionsFns {
+            rearm: Box::new(move |root, watch| {
+                if let Some(info) = crate::store_win::root_info(usize::from(root.0), watch) {
+                    producer.register_root(info);
+                }
+                let armed = bind
+                    .get()
+                    .is_some_and(|signaller| signaller.set_recursive(root, watch.recursive));
+                crate::instrument::log(&format!(
+                    "watch {}: recursive {} while running, armed {armed}",
+                    root.0, watch.recursive
+                ));
+                armed
+            }),
+            refilter: Box::new(move |settings| {
+                filters.replace(crate::capture_host::filters_from_settings(settings));
+            }),
+        }
     }
 
     /// Brings the Run value in line with the saved intent. Test engines (an

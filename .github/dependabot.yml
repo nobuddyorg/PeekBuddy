@@ -35,6 +35,10 @@ updates:
       interval: daily
     cooldown:
       default-days: 7
+    groups:
+      # The steps of codeql-action must all use one version.
+      codeql-action:
+        patterns: ["github/codeql-action/*"]
 
   - package-ecosystem: pre-commit
     directory: /

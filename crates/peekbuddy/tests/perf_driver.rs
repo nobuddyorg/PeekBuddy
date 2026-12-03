@@ -491,7 +491,9 @@ fn viewer_frames() {
     let data = dir.path().to_path_buf();
     let segments = data.join("segments");
     std::fs::create_dir_all(&segments).unwrap();
-    store::build(&segments, rows);
+    // Paths of this many units, 0 for the short ones (#662).
+    let units = usize::try_from(number("PEEKBUDDY_PATH_UNITS", 0)).unwrap();
+    store::build(&segments, rows, units);
 
     let report = data.join("viewer-frames.json");
     let mut child = std::process::Command::new(engine::exe())
@@ -508,9 +510,14 @@ fn viewer_frames() {
     let job = Job::new().unwrap();
     job.assign(child.as_handle()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(seconds + 300);
+    let (mut last, mut peak) = (0, 0);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
+        }
+        if let Ok(memory) = metrics::memory(child.as_handle()) {
+            last = memory.private_bytes;
+            peak = peak.max(last);
         }
         assert!(Instant::now() < deadline, "the viewer did not exit in time");
         std::thread::sleep(Duration::from_millis(100));
@@ -522,6 +529,9 @@ fn viewer_frames() {
     let document = json!({
         "scenario": "viewerFrames",
         "rows": rows,
+        "pathUnits": units,
+        "privateBytesLast": last,
+        "privateBytesPeak": peak,
         "probe": probe,
     });
     std::fs::write(out, serde_json::to_string_pretty(&document).unwrap()).unwrap();

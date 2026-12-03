@@ -155,7 +155,7 @@ pub fn show(ui: &mut egui::Ui, row: &GridRow, after: impl FnOnce(&mut egui::Ui))
                 });
             egui::CollapsingHeader::new("UTF-16 code units of the path").show(ui, |ui| {
                 ui.add(
-                    egui::Label::new(utf16_hex(&row.raw.path))
+                    egui::Label::new(utf16_hex(&row.path_units()))
                         .wrap()
                         .selectable(true),
                 );

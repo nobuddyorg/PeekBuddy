@@ -511,3 +511,116 @@ fn a_watch_of_directory_names_ignores_file_changes() {
     let all: Vec<String> = probe.kinds().into_iter().map(|(_, n)| n).collect();
     assert!(all.iter().all(|n| !n.starts_with("noise")), "{all:?}");
 }
+
+/// Replaces the watch of `root` from another thread while the capture thread
+/// is held in the sink, and lets `meanwhile` work before it goes on.
+fn replace_behind_a_blocked_sink(
+    watcher: Watcher,
+    probe: &Probe,
+    to: RootSpec,
+    trigger: &Path,
+    meanwhile: impl FnOnce(),
+) -> Watcher {
+    probe.set_open(false);
+    // One record, so the read issued after it is still pending when the
+    // replacement is asked for.
+    std::fs::create_dir(trigger).unwrap();
+    // The capture thread takes it and waits in the sink.
+    std::thread::sleep(Duration::from_millis(300));
+    let replacing = std::thread::spawn(move || {
+        watcher.replace_root(to).unwrap();
+        watcher
+    });
+    // The request is queued before the changes, so it is served first.
+    std::thread::sleep(Duration::from_millis(300));
+    meanwhile();
+    std::thread::sleep(Duration::from_millis(300));
+    probe.set_open(true);
+    replacing.join().unwrap()
+}
+
+/// #651: the changes made before the new handle is armed are all in the old
+/// one: one in the read that had completed, the rest in the kernel behind it.
+#[test]
+fn a_replaced_watch_loses_nothing_that_waits_behind_a_completed_read() {
+    let tmp = Scratch::new("replace");
+    let root = &tmp.0;
+    std::fs::create_dir(root.join("deep")).unwrap();
+    let (watcher, probe, _life, _info) = start(10_000, spec(root, true, 256 * 1024));
+    let watcher = replace_behind_a_blocked_sink(
+        watcher,
+        &probe,
+        spec(root, false, 256 * 1024),
+        &root.join("trigger"),
+        || {
+            for n in 0..200 {
+                std::fs::write(root.join("deep").join(format!("f{n}.txt")), b"x").unwrap();
+            }
+        },
+    );
+    wait_for("the last file of the burst", || {
+        probe
+            .names(Kind::Created)
+            .iter()
+            .any(|n| n == r"deep\f199.txt")
+    });
+    let created = probe.names(Kind::Created);
+    for n in 0..200 {
+        let name = format!(r"deep\f{n}.txt");
+        assert!(created.contains(&name), "{name} was lost");
+    }
+    // From here on the folder only.
+    std::fs::write(root.join("deep").join("hidden.txt"), b"x").unwrap();
+    std::fs::write(root.join("top.txt"), b"x").unwrap();
+    wait_for("top.txt", || {
+        probe.names(Kind::Created).iter().any(|n| n == "top.txt")
+    });
+    let _ = watcher.stop();
+    assert!(
+        probe.kinds().iter().all(|(_, n)| !n.contains("hidden")),
+        "the old watch is gone"
+    );
+    assert_eq!(probe.gaps(), 0);
+}
+
+/// #651: and back: a watch of the folder only becomes one of the tree.
+#[test]
+fn a_replaced_watch_can_go_deeper_and_be_removed() {
+    let tmp = Scratch::new("deeper");
+    let root = &tmp.0;
+    std::fs::create_dir(root.join("deep")).unwrap();
+    let (watcher, probe, life, _info) = start(1000, spec(root, false, 64 * 1024));
+    watcher.replace_root(spec(root, true, 64 * 1024)).unwrap();
+    std::fs::write(root.join("deep").join("in.txt"), b"x").unwrap();
+    wait_for("the file below", || {
+        probe
+            .names(Kind::Created)
+            .iter()
+            .any(|n| n == r"deep\in.txt")
+    });
+    // The new watch is the one that is removed, not the one that went.
+    watcher.remove_root(ROOT).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(root.join("after.txt"), b"x").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = watcher.stop();
+    assert!(probe.kinds().iter().all(|(_, n)| n != "after.txt"));
+    let states: Vec<WatchState> = life.0.lock().unwrap().states.iter().map(|s| s.0).collect();
+    assert!(!states.contains(&WatchState::Lost), "{states:?}");
+}
+
+/// #651: a folder that cannot be watched the new way keeps the old watch.
+#[test]
+fn a_watch_that_cannot_be_replaced_stays() {
+    let tmp = Scratch::new("stays");
+    let root = &tmp.0;
+    let (watcher, probe, _life, _info) = start(1000, spec(root, true, 64 * 1024));
+    let mut bad = spec(root, false, 64 * 1024);
+    bad.reject = vec![Class::Full, Class::Extended, Class::Plain];
+    assert!(watcher.replace_root(bad).is_err());
+    std::fs::write(root.join("still.txt"), b"x").unwrap();
+    wait_for("the old watch", || {
+        probe.names(Kind::Created).iter().any(|n| n == "still.txt")
+    });
+    let _ = watcher.stop();
+}

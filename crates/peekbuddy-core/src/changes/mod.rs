@@ -140,11 +140,52 @@ pub struct GapInfo {
     pub reconciled: bool,
 }
 
+/// How many rows of each kind a fold found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Files created.
+    pub created: u64,
+    /// Files deleted.
+    pub deleted: u64,
+    /// Files modified.
+    pub modified: u64,
+    /// Files renamed.
+    pub renamed: u64,
+}
+
+impl Counts {
+    /// All of them.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.created
+            .saturating_add(self.deleted)
+            .saturating_add(self.modified)
+            .saturating_add(self.renamed)
+    }
+
+    fn of<K>(rows: &[Net<K>]) -> Self {
+        let mut counts = Self::default();
+        for row in rows {
+            let count = match row.kind {
+                NetKind::Created => &mut counts.created,
+                NetKind::Deleted => &mut counts.deleted,
+                NetKind::Modified => &mut counts.modified,
+                NetKind::Renamed => &mut counts.renamed,
+            };
+            *count += 1;
+        }
+        counts
+    }
+}
+
 /// The result of a fold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary<K> {
-    /// The net change, by kind and then key.
+    /// The net change, by kind and then key. A reader that keeps fewer of
+    /// them leaves `counts` as they are (#661).
     pub rows: Vec<Net<K>>,
+    /// How many rows there are of each kind.
+    pub counts: Counts,
     /// Files created and deleted inside the range, hidden by default.
     pub transient: u32,
     /// Raw rows folded, transient ones included.
@@ -292,6 +333,7 @@ impl<K: Copy + Eq + Hash + Ord> Fold<K> {
         }
         rows.sort_by_key(|r| (r.kind, r.key));
         Summary {
+            counts: Counts::of(&rows),
             rows,
             transient: self.transient,
             raw_events: self.raw_events,

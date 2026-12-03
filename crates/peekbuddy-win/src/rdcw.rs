@@ -32,6 +32,12 @@
 //! `CancelIoEx`, then wait for the completion: records that arrive on the way
 //! are still delivered, and the handle is closed only after the kernel has
 //! given the buffer back.
+//!
+//! [`Watcher::replace_root`] changes how a root is watched without a window in
+//! which nothing watches it (#651): the new handle is armed first, then the old
+//! one is cancelled. A read of the old handle that had completed by then is
+//! followed by one more, because the kernel may hold records from before the
+//! new handle was armed. A change made while both are armed is reported twice.
 
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -194,6 +200,7 @@ impl Totals {
 
 enum Control {
     Add(RootSpec, Sender<io::Result<RootInfo>>),
+    Replace(RootSpec, Sender<io::Result<RootInfo>>),
     Remove(RootIdx),
     Stop,
 }
@@ -286,6 +293,21 @@ impl Watcher {
             .map_err(|_| io::Error::other("the capture thread ended"))?
     }
 
+    /// Arms a watch on `spec`, then stops the one its root has: no change is
+    /// missed in between. The old watch stays when the new one cannot be
+    /// armed.
+    ///
+    /// # Errors
+    ///
+    /// The OS error when the directory cannot be opened or watched.
+    pub fn replace_root(&self, spec: RootSpec) -> io::Result<RootInfo> {
+        let (reply, answer) = channel();
+        self.shared.send(Control::Replace(spec, reply))?;
+        answer
+            .recv()
+            .map_err(|_| io::Error::other("the capture thread ended"))?
+    }
+
     /// Stops watching `root`; its pending records are still delivered.
     ///
     /// # Errors
@@ -337,6 +359,9 @@ struct Root {
     decoder: Decoder,
     seen: Counters,
     stopping: bool,
+    /// Stopping, but a read that completes with records is followed by one
+    /// more: the kernel may hold older ones behind it.
+    drain: bool,
 }
 
 struct Worker<S, L> {
@@ -385,12 +410,23 @@ impl<S: EventSink, L: LifecycleSink> Worker<S, L> {
                     };
                     let _ = reply.send(result);
                 }
+                Control::Replace(spec, reply) => {
+                    let old = self.position(spec.root);
+                    let result = if self.stopping {
+                        Err(io::Error::other("the backend is stopping"))
+                    } else {
+                        self.add(&spec)
+                    };
+                    if let (Ok(_), Some(old)) = (&result, old) {
+                        if let Some(root) = self.roots.get_mut(old).and_then(Option::as_mut) {
+                            root.drain = true;
+                        }
+                        self.begin_stop(old);
+                    }
+                    let _ = reply.send(result);
+                }
                 Control::Remove(id) => {
-                    let index = self
-                        .roots
-                        .iter()
-                        .position(|root| root.as_ref().is_some_and(|r| r.id == id));
-                    if let Some(index) = index {
+                    if let Some(index) = self.position(id) {
                         self.begin_stop(index);
                     }
                 }
@@ -402,6 +438,13 @@ impl<S: EventSink, L: LifecycleSink> Worker<S, L> {
                 }
             }
         }
+    }
+
+    /// Where the watch of `id` is, not one that is on its way out.
+    fn position(&self, id: RootIdx) -> Option<usize> {
+        self.roots
+            .iter()
+            .position(|root| root.as_ref().is_some_and(|r| r.id == id && !r.stopping))
     }
 
     /// Cancels a root's pending read; the completion finishes it.
@@ -471,6 +514,7 @@ impl<S: EventSink, L: LifecycleSink> Worker<S, L> {
             decoder: Decoder::new(spec.root, spec.vol, class, &excluded),
             seen: Counters::default(),
             stopping: false,
+            drain: false,
         };
         if index == self.roots.len() {
             self.roots.push(Some(root));
@@ -505,6 +549,8 @@ impl<S: EventSink, L: LifecycleSink> Worker<S, L> {
         let status = completion.status;
         let mut ended = None;
         let mut outcome = Outcome::default();
+        let drained = root.stopping
+            && !(root.drain && (completion.is_success() || status == WinError::NotifyEnumDir));
         if completion.is_success() && bytes > 0 {
             (outcome, ended) = deliver(
                 root,
@@ -548,11 +594,19 @@ impl<S: EventSink, L: LifecycleSink> Worker<S, L> {
                     error: Some(error),
                 },
             );
-        } else if root.stopping {
+        } else if drained {
             // Delivered what was in flight; let go of the handle.
             root.decoder.flush_owed(stamp, &mut self.sink);
             publish(root, &self.shared);
             self.remove(index);
+        } else if root.stopping {
+            // One more read for what the kernel holds; it completes at once
+            // when there is something, and is cancelled otherwise.
+            root.drain = false;
+            let armed = rearm(root, &self.shared, stamp).is_ok();
+            if !armed || root.dir.cancel(&root.slot).is_err() {
+                self.remove(index);
+            }
         }
     }
 }

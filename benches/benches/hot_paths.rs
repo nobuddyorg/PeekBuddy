@@ -571,6 +571,7 @@ fn reconcile(c: &mut Criterion) {
     let cfg = Config {
         root: RootIdx(1),
         vol: VolIdx(0),
+        depth: peekbuddy_core::reconcile::Depth::Tree,
         reason: None,
         cancel: &cancel,
         clock: || (1, 1),

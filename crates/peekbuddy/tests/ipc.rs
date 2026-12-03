@@ -263,6 +263,7 @@ fn watches_are_added_listed_refused_and_removed_through_the_pipe() {
     ] {
         let answer = ask(Message::Command(Cmd::AddWatch {
             path: path.display().to_string(),
+            recursive: true,
             confirmed: true,
         }));
         let Message::CommandResult { ok, message } = answer else {
@@ -277,6 +278,7 @@ fn watches_are_added_listed_refused_and_removed_through_the_pipe() {
     let drive = String::from(r"Z:\");
     let Message::CommandResult { ok, message } = ask(Message::Command(Cmd::AddWatch {
         path: drive,
+        recursive: true,
         confirmed: false,
     })) else {
         unreachable!("a command is answered with a result");
@@ -289,6 +291,7 @@ fn watches_are_added_listed_refused_and_removed_through_the_pipe() {
     // started without watches (#553).
     let Message::CommandResult { ok, message } = ask(Message::Command(Cmd::AddWatch {
         path: target.path().display().to_string(),
+        recursive: true,
         confirmed: false,
     })) else {
         unreachable!("a command is answered with a result");

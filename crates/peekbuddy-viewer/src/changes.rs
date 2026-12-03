@@ -21,7 +21,7 @@ use peekbuddy_core::changes::{Net, NetKind};
 use peekbuddy_core::query::CancelFlag;
 use peekbuddy_store::markers::{self, Marker};
 use peekbuddy_store::read::Reader;
-use peekbuddy_store::read::changes::{ChangeSet, Progress};
+use peekbuddy_store::read::changes::{ChangeSet, MAX_LINES, Progress};
 use peekbuddy_store::segment::DayKey;
 
 use crate::rows::{OffsetFn, format_time};
@@ -141,6 +141,9 @@ fn tsv_field(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Paths looked up while scrolling that are kept (#661).
+const NAMES_KEPT: usize = 20_000;
+
 /// What a path that is not resolved yet is drawn as.
 const PENDING: &str = "...";
 
@@ -184,21 +187,15 @@ pub fn lines(set: &ChangeSet) -> Vec<Line> {
 /// transient files as a visible count.
 #[must_use]
 pub fn totals(set: &ChangeSet) -> String {
-    let mut counts = [0_usize; 4];
-    for row in &set.summary.rows {
-        let slot = match row.kind {
-            NetKind::Created => 0,
-            NetKind::Deleted => 1,
-            NetKind::Modified => 2,
-            NetKind::Renamed => 3,
-        };
-        if let Some(count) = counts.get_mut(slot) {
-            *count += 1;
-        }
-    }
+    let counts = set.summary.counts;
     // Grouped like the counts of the Log (#646).
-    let [created, deleted, modified, renamed] =
-        counts.map(|count| crate::view::group_digits(u64::try_from(count).unwrap_or(u64::MAX)));
+    let [created, deleted, modified, renamed] = [
+        counts.created,
+        counts.deleted,
+        counts.modified,
+        counts.renamed,
+    ]
+    .map(crate::view::group_digits);
     let mut text =
         format!("{created} created, {deleted} deleted, {modified} modified, {renamed} renamed");
     if set.summary.transient > 0 {
@@ -209,6 +206,20 @@ pub fn totals(set: &ChangeSet) -> String {
         );
     }
     text
+}
+
+/// What is said when the list is shorter than the counts (#661); `None` when
+/// every line is listed.
+#[must_use]
+pub fn left_out(set: &ChangeSet) -> Option<String> {
+    let more = set.left_out();
+    (more > 0).then(|| {
+        format!(
+            "The list has the first {} files of each kind; {} more are counted, not listed.",
+            crate::view::group_digits(u64::try_from(MAX_LINES).unwrap_or(u64::MAX)),
+            crate::view::group_digits(more)
+        )
+    })
 }
 
 /// What the gaps in the range say, one line each; empty when there are none.
@@ -486,6 +497,11 @@ impl ChangesPanel {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(&current.set, &set))
             {
+                if shared.names.len() >= NAMES_KEPT {
+                    // What is on screen is looked up again; the rest was
+                    // scrolled past (#661).
+                    shared.names = Arc::default();
+                }
                 // In place, unless a frame holds the map right now.
                 Arc::make_mut(&mut shared.names).extend(found);
             }
@@ -734,6 +750,9 @@ impl ChangesPanel {
             ui.label(line);
         }
         ui.label(&diff.totals);
+        if let Some(text) = left_out(set) {
+            ui.label(text);
+        }
         if set.summary.transient > 0 {
             ui.small("Files that only existed inside the range are counted, not listed.");
         }

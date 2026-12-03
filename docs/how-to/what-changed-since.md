@@ -46,6 +46,10 @@ scan says its list is partial. **Copy list** copies the lines as tab-separated t
 the paths are looked up in the background, so a long list takes a moment).
 **Clear** closes the list and frees the memory it holds.
 
+The list has at most 100,000 lines of each kind, those whose files were seen
+first; the totals count every file, and the tab says how many are not listed.
+A marker closer to now, or a shorter time, gives a list that is complete.
+
 ## When the answer is incomplete
 
 If the log has a hole in the range (a buffer overflow, a lost watch, a gap

@@ -203,7 +203,7 @@ the log has no process column (process attribution, #80, is deferred).
 The **Watches** tab next to **Log** lists every watch the engine reports, one
 row each: a shape, the state as a word, the folder (without the `\\?\`
 prefix), "this folder only" when it is not recursive, and **Pause** or
-**Resume** and **Remove**. The states are the nine of the watch lifecycle
+**Resume**, **Options...** and **Remove**. The states are the nine of the watch lifecycle
 (F19) plus "Starts after restart" for a saved watch that is not armed yet;
 each has a shape of its own (so colour is never the only signal) and a tooltip
 that says what it means and what PeekBuddy does next. A paused watch also
@@ -217,9 +217,20 @@ keyboard) on a thread of its own, so the window keeps painting. The viewer
 only sends the path; the engine decides (see [IPC](ipc.md)): the data
 directory, the exports folder and anything in them are refused with a message,
 a whole drive asks for a second click ("Add anyway"), a network folder or a
-folder inside another watch is added with a word about it. **Remove** asks
+folder inside another watch is added with a word about it. **Include
+subfolders** (on) says whether the new watch is of the whole tree or of the
+folder only. **Remove** asks
 first and says that the rows already recorded stay, and which notification
 rules it deletes (those that name only this watch) or changes.
+
+**Options...** of a watch changes **Include the subfolders** and what is hidden
+in the log for this watch only: presets and globs, one per line (#651). Like
+every filter they hide, the rows are still recorded, and rows already in the
+log keep their mark. **Save** applies them while the engine runs: the filters at
+once, a change of the subfolders through **Arming** to **Live** without a gap.
+Subfolders that join the watch are taken as they are, without a row per file;
+for those that leave it nothing is recorded any more. A glob that does not
+compile is named and the form stays open.
 
 A new watch is saved and armed at once: it is listed **Live** within seconds
 and records from then on, while its first scan (the baseline) runs in the
@@ -231,7 +242,7 @@ asked for when the tab opens, after every command and every two seconds while
 the tab is open; nothing asks while the Log is shown.
 
 Not in this version: the engine's backend, filesystem and buffer details, the
-events-per-minute sparkline, per-watch filters and the recursive toggle, a
+events-per-minute sparkline, a
 note when a picked folder is itself a junction.
 
 ## Settings and the first-run screens
