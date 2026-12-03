@@ -29,7 +29,7 @@ const AB_FAIL: f64 = 0.50;
 /// nothing. A difference below two ticks is not a change.
 const CPU_RESOLUTION_MS: f64 = 31.25;
 
-const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|pr|all] \
+const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|many-dirs|pr|all] \
 [--exe path] [--runs n] [--warmup n] [--idle-secs n] [--profile name]... [--ab <base-exe>] \
 [--expect-fail <row id>] [--out file]";
 
@@ -55,6 +55,9 @@ enum Scenario {
     /// The engine under a steady load for a long time: what grows. Never part
     /// of `all`; `PEEKBUDDY_PERF_SECONDS` says how long.
     Endurance,
+    /// Two starts over `PEEKBUDDY_PERF_DIRS` watched directories. Minutes to
+    /// build the tree, so never part of `all`.
+    ManyDirs,
     /// What every pull request runs: startup and idle, in minutes (#27).
     Pr,
     All,
@@ -87,6 +90,10 @@ impl Scenario {
 
     fn includes_endurance(self) -> bool {
         matches!(self, Self::Endurance)
+    }
+
+    fn includes_many_dirs(self) -> bool {
+        matches!(self, Self::ManyDirs)
     }
 }
 
@@ -137,6 +144,7 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
                     "viewer-memory" => Scenario::ViewerMemory,
                     "viewer-frames" => Scenario::ViewerFrames,
                     "endurance" => Scenario::Endurance,
+                    "many-dirs" => Scenario::ManyDirs,
                     "pr" => Scenario::Pr,
                     "all" => Scenario::All,
                     other => return Err(format!("unknown scenario {other}\n{USAGE}")),
@@ -1144,6 +1152,50 @@ fn viewer_memory_row(budgets: &[Budget], small: &Value, large: &Value) -> Result
     ))
 }
 
+/// The rows of a many-dirs run: what the engine holds once it is idle, less
+/// the notification buffers of its roots, after the first start and after a
+/// later one, and the CPU time the later start takes for one entry.
+fn many_dirs_rows(budgets: &[Budget], doc: &Value) -> Result<Vec<Row>, String> {
+    let part = |start: &str, key: &str| -> Result<f64, String> {
+        number_of(doc.get(start).unwrap_or(&Value::Null), key)
+            .map_err(|error| format!("{start}: {error}"))
+    };
+    let (dirs, buffers) = (number_of(doc, "dirs")?, number_of(doc, "buffersMb")?);
+    let held = |start: &str| Ok::<_, String>(part(start, "idleMb")? - buffers);
+    let said = |start: &str| -> Result<String, String> {
+        Ok(format!(
+            "{dirs:.0} directories; busy for {:.1} s, {:.0} ms user and {:.0} ms kernel, peak \
+             {:.1} MB",
+            part(start, "busySeconds")?,
+            part(start, "userMs")?,
+            part(start, "kernelMs")?,
+            part(start, "peakMb")?
+        ))
+    };
+    // A directory and its file are two entries.
+    let cpu = (part("second", "userMs")? + part("second", "kernelMs")?) * 1_000.0 / (2.0 * dirs);
+    Ok(vec![
+        judge(
+            budgets,
+            "engine.many_dirs.first_start",
+            held("first")?,
+            &said("first")?,
+        ),
+        judge(
+            budgets,
+            "engine.many_dirs.later_start",
+            held("second")?,
+            &said("second")?,
+        ),
+        judge(
+            budgets,
+            "engine.many_dirs.cpu",
+            cpu,
+            &format!("of the second start, {}", said("second")?),
+        ),
+    ])
+}
+
 /// The rows of an endurance run: what grew between the first and the last
 /// quarter after the warm-up. A run that logged less than half a row for each
 /// operation measured an engine that did not work, and is refused.
@@ -1279,6 +1331,11 @@ fn measure(options: &Options) -> Result<(Vec<Row>, Value), String> {
         let doc = launch::driver(&options.exe, "endurance", "")?;
         rows.extend(endurance_rows(&budgets, &doc)?);
         detail.insert(String::from("endurance"), doc);
+    }
+    if options.scenario.includes_many_dirs() {
+        let doc = launch::driver(&options.exe, "many_dirs", "")?;
+        rows.extend(many_dirs_rows(&budgets, &doc)?);
+        detail.insert(String::from("manyDirs"), doc);
     }
     Ok((rows, Value::Object(detail)))
 }
@@ -1747,6 +1804,38 @@ mod tests {
         assert!(super::endurance_rows(&budgets, &json!({})).is_err());
         let options = parse_args(&args(&["--scenario", "endurance"])).unwrap();
         assert!(options.scenario.includes_endurance() && !Scenario::All.includes_endurance());
+    }
+
+    #[test]
+    fn a_many_dirs_run_is_judged_without_its_buffers() {
+        let budgets = crate::budgets::parse(include_str!("../../perf/budgets.toml"))
+            .unwrap()
+            .budget;
+        let start = |idle: f64| {
+            json!({
+                "idleMb": idle, "peakMb": 30.0, "busySeconds": 12.5,
+                "userMs": 4_000.0, "kernelMs": 8_000.0,
+            })
+        };
+        let doc = |first: f64, second: f64| {
+            json!({
+                "dirs": 100_000, "buffersMb": 10,
+                "first": start(first), "second": start(second),
+            })
+        };
+        let rows = super::many_dirs_rows(&budgets, &doc(26.5, 18.4)).unwrap();
+        let verdicts: Vec<_> = rows.iter().map(|row| row.verdict).collect();
+        assert_eq!(verdicts, [Verdict::Pass, Verdict::Pass, Verdict::Report]);
+        let value = |at: usize| rows[at].value.unwrap();
+        assert!((value(0) - 16.5).abs() < 1e-9 && (value(1) - 8.4).abs() < 1e-9);
+        // 12 s for 200,000 entries.
+        assert!((value(2) - 60.0).abs() < 1e-9);
+        let more = super::many_dirs_rows(&budgets, &doc(60.0, 60.0)).unwrap();
+        assert_eq!(more[0].verdict, Verdict::Fail);
+        assert_eq!(more[1].verdict, Verdict::Fail);
+        assert!(super::many_dirs_rows(&budgets, &json!({"dirs": 1, "buffersMb": 10})).is_err());
+        let options = parse_args(&args(&["--scenario", "many-dirs"])).unwrap();
+        assert!(options.scenario.includes_many_dirs() && !Scenario::All.includes_many_dirs());
     }
 
     #[test]
