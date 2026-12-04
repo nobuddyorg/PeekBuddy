@@ -468,6 +468,57 @@ fn the_commit_observer_sees_every_commit_and_the_group_commit_batches_them() {
     drop(pipeline.close());
 }
 
+/// Batches of one event that come while the writer waits for more are folded
+/// into one (each has storage for 256), in order, and a flush counts them all.
+#[test]
+fn small_batches_that_come_one_by_one_are_folded_together() {
+    let dirs = Dirs::new("folded");
+    let (batches, rows) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut config = config(&dirs);
+    config.policy = Policy {
+        linger: Duration::from_millis(90),
+        ..Policy::default()
+    };
+    config.hooks = Hooks {
+        on_health: None,
+        before_commit: None,
+        on_commit: Some({
+            let (batches, rows) = (Arc::clone(&batches), Arc::clone(&rows));
+            Arc::new(move |info| {
+                batches.fetch_add(info.batches as u64, Ordering::Relaxed);
+                rows.fetch_add(info.commit.rows, Ordering::Relaxed);
+            })
+        }),
+        before_attempt: None,
+    };
+    let pipeline = Pipeline::start(open_writer(&dirs.db()), config).unwrap();
+    let producer = pipeline.producer();
+    for index in 0..60u64 {
+        push_events(&producer, index + 1, 1);
+        // The writer takes each before the next: none is absorbed in the ring.
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    // One with more events than are copied keeps its own storage.
+    push_events(&producer, 61, 17);
+    pipeline.flush(Duration::from_secs(10)).unwrap();
+    assert_eq!(rows.load(Ordering::Relaxed), 77);
+    let batches = batches.load(Ordering::Relaxed);
+    assert!(batches <= 12, "{batches} batches for 61 pushes");
+    let writer = pipeline.close().unwrap();
+    assert_eq!(writer.next_id(), 78);
+    drop(writer);
+    // In order, each row once.
+    let conn = Connection::open(dirs.db()).unwrap();
+    let times: Vec<i64> = conn
+        .prepare("SELECT ts FROM event ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(times, (1..=77).collect::<Vec<i64>>());
+}
+
 #[test]
 fn closing_refuses_new_batches_and_returns_the_writer() {
     let dirs = Dirs::new("close");
