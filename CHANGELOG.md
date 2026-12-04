@@ -5,28 +5,73 @@ commit messages by release-plz and git-cliff.
 
 ## [1.3.0] - 2026-12-04
 
+The findings of a full review of 1.2.0 (#612): rows the viewer could not
+reach, filters that did nothing, settings and rule edits that were lost, and
+a viewer that kept a core busy. Then long runs, large trees and logs of many
+days were measured: the engine uses about a quarter of the CPU while a few
+hundred files change a second, and starts without reading the log of the day.
+Filters hide rows as they are recorded: rows stored before a filter was set
+stay visible. A crash while changes trickle in can lose the last 50 ms of them.
+Known limitations, unchanged since 1.0.0:
+
+- The build is unsigned: Windows SmartScreen warns on the first run and Smart
+  App Control blocks it. Check the download with `SHA256SUMS` and
+  `gh attestation verify` (see the README).
+- Watching a network share (UNC path) is not supported.
+- Windows 10 is best effort; Windows 11 is the target.
+- arm64 is validated in CI only, on no arm64 device.
+
 ### Features (1.3.0)
 
+- Apply retention caps at once, ask first ([#712](https://github.com/nobuddyorg/PeekBuddy/pull/712))
 - Add engine commands and export to the CLI ([#714](https://github.com/nobuddyorg/PeekBuddy/pull/714))
+- Pick rule watches by path, keep edits ([#721](https://github.com/nobuddyorg/PeekBuddy/pull/721))
 - Pause all for a while from the tray ([#722](https://github.com/nobuddyorg/PeekBuddy/pull/722))
+- Choose the export file and its CSV options ([#723](https://github.com/nobuddyorg/PeekBuddy/pull/723))
+- Save filters by name in the Log ([#724](https://github.com/nobuddyorg/PeekBuddy/pull/724))
 - Change the options of a watch while it runs ([#727](https://github.com/nobuddyorg/PeekBuddy/pull/727))
 
 ### Fixes (1.3.0)
 
-- Report CLI errors and real diagnostics ([#695](https://github.com/nobuddyorg/PeekBuddy/pull/695))
 - Read the open segment's ids for the extent ([#689](https://github.com/nobuddyorg/PeekBuddy/pull/689))
+- Hide rows the settings' filters exclude ([#690](https://github.com/nobuddyorg/PeekBuddy/pull/690))
 - Write the retention caps on first run ([#691](https://github.com/nobuddyorg/PeekBuddy/pull/691))
+- Save rules applied while the engine runs ([#692](https://github.com/nobuddyorg/PeekBuddy/pull/692))
+- Keep rules valid when their watch goes ([#693](https://github.com/nobuddyorg/PeekBuddy/pull/693))
+- Report CLI errors and real diagnostics ([#695](https://github.com/nobuddyorg/PeekBuddy/pull/695))
 - Report and protect a broken settings file ([#703](https://github.com/nobuddyorg/PeekBuddy/pull/703))
+- Viewer pill, copy, Esc, time spans and groups ([#704](https://github.com/nobuddyorg/PeekBuddy/pull/704))
+- Report lost batches, quiet parent watches ([#710](https://github.com/nobuddyorg/PeekBuddy/pull/710))
 - Open first-run and settings from the tray ([#713](https://github.com/nobuddyorg/PeekBuddy/pull/713))
+- Viewer contrast, keyboard menus and focus ([#715](https://github.com/nobuddyorg/PeekBuddy/pull/715))
+- Close the viewer leftovers of the review ([#725](https://github.com/nobuddyorg/PeekBuddy/pull/725))
+- Draw the wordmark in the top bar only ([#735](https://github.com/nobuddyorg/PeekBuddy/pull/735))
 
 ### Performance (1.3.0)
 
+- Trust sealed segments, bound node queries ([#705](https://github.com/nobuddyorg/PeekBuddy/pull/705))
+- Fold names once, bound reconcile memory ([#707](https://github.com/nobuddyorg/PeekBuddy/pull/707))
 - Keep the viewer idle and its worker yielding ([#708](https://github.com/nobuddyorg/PeekBuddy/pull/708))
+- Read segment bounds with two lookups ([#709](https://github.com/nobuddyorg/PeekBuddy/pull/709))
+- Make each grid row allocate less ([#716](https://github.com/nobuddyorg/PeekBuddy/pull/716))
+- Keep node filter sets between page calls ([#717](https://github.com/nobuddyorg/PeekBuddy/pull/717))
+- Save settings and follow the tail off the UI ([#718](https://github.com/nobuddyorg/PeekBuddy/pull/718))
+- Keep the Changes tab's frames small ([#719](https://github.com/nobuddyorg/PeekBuddy/pull/719))
+- Give the log table only the shown rows ([#720](https://github.com/nobuddyorg/PeekBuddy/pull/720))
+- Feed compact folds as tail rows arrive ([#726](https://github.com/nobuddyorg/PeekBuddy/pull/726))
 - Bound the Changes result and slim grid rows ([#729](https://github.com/nobuddyorg/PeekBuddy/pull/729))
-- Run the engine under load for a long time ([#737](https://github.com/nobuddyorg/PeekBuddy/pull/737))
+- Count hidden rows over a small page cache ([#736](https://github.com/nobuddyorg/PeekBuddy/pull/736))
 - Bound the path caches of all day files together ([#738](https://github.com/nobuddyorg/PeekBuddy/pull/738))
+- Open the current day file without reading it ([#739](https://github.com/nobuddyorg/PeekBuddy/pull/739))
+- Group the commits of a trickle of events ([#742](https://github.com/nobuddyorg/PeekBuddy/pull/742))
+- Poll a log at rest without reading a page ([#743](https://github.com/nobuddyorg/PeekBuddy/pull/743))
+- Ask for the size of the day file less often ([#746](https://github.com/nobuddyorg/PeekBuddy/pull/746))
+- Fold small batches in the writer group ([#747](https://github.com/nobuddyorg/PeekBuddy/pull/747))
+
+### Tests (1.3.0)
+
+- Run the engine under load for a long time ([#737](https://github.com/nobuddyorg/PeekBuddy/pull/737))
 - Start over a hundred thousand directories ([#741](https://github.com/nobuddyorg/PeekBuddy/pull/741))
-- Run the viewer on a log that grows ([#743](https://github.com/nobuddyorg/PeekBuddy/pull/743))
 - Change files twenty thousand times a second ([#744](https://github.com/nobuddyorg/PeekBuddy/pull/744))
 - Wait for every walk of the many-dirs run ([#748](https://github.com/nobuddyorg/PeekBuddy/pull/748))
 
