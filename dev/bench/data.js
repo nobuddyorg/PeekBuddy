@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796354536326,
+  "lastUpdate": 1796354601132,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -4965,6 +4965,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "durability.restart_to_ready.max",
             "value": 153,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "c170516cdaf60669d8b1c7aa722f0a1008ddb49a",
+          "message": "perf: fold small batches in the writer's group (#747)\n\nSince trickle commits wait 50 ms, the writer holds up to 64 batches of\none event each, every one in storage for 256 events (57 KB). The engine\nwent from 9.0 to 11.7 MB of private bytes under a steady load.\n\nA batch of at most 16 events is copied into the one before it in the\ngroup and its storage goes back to the pool.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T02:39:45Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/c170516cdaf60669d8b1c7aa722f0a1008ddb49a"
+        },
+        "date": 1796354598393,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "durability.restart_to_ready.p50",
+            "value": 52,
+            "unit": "ms"
+          },
+          {
+            "name": "durability.restart_to_ready.max",
+            "value": 311,
             "unit": "ms"
           }
         ]
