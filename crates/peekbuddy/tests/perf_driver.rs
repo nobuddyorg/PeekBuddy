@@ -706,23 +706,45 @@ fn many_tree(root: &Path, dirs: usize) -> String {
     settings
 }
 
+/// Whether every root of the many-dirs run has finished its walk since
+/// `before`: a row of the log says so. The walk runs at background priority,
+/// and on a busy disk it stands still for longer than any pause that could
+/// mean the end.
+fn walks_done(data: &Path, before: i64) -> bool {
+    use peekbuddy_core::event::Kind;
+
+    let done = engine::all_rows(data)
+        .iter()
+        .filter(|row| {
+            row.id > before
+                && matches!(
+                    row.kind,
+                    Kind::BaselineEstablished | Kind::ReconcileFinished
+                )
+        })
+        .count();
+    done >= MANY_ROOTS
+}
+
 /// One start of the engine over the tree, until it has nothing to do.
 #[expect(
     clippy::cast_precision_loss,
     reason = "bytes and ticks of a run, far below 2^52"
 )]
 fn many_start(data: &Path, probe: &Path) -> serde_json::Value {
+    let before = engine::newest_id(data);
     let began = Instant::now();
     let mut engine = start(data);
     let window = wait_for_window(data, &mut engine.child.0);
     let up = began.elapsed();
     let process = metrics::open_process(engine.child.0.id()).unwrap();
     let ticks = |cpu: metrics::CpuTimes| cpu.user + cpu.kernel;
-    // Nothing to do: less than 20 ms of CPU in five seconds.
+    // Nothing to do: every root is walked, and less than 20 ms of CPU in five
+    // seconds.
     let (mut peak, mut quiet_since) = (0_u64, Instant::now());
     let mut last = ticks(metrics::cpu_times(process.as_handle()).unwrap());
     let mut busy = began.elapsed();
-    while quiet_since.elapsed() < Duration::from_secs(5) {
+    while quiet_since.elapsed() < Duration::from_secs(5) || !walks_done(data, before) {
         std::thread::sleep(Duration::from_millis(250));
         peak = peak.max(metrics::memory(process.as_handle()).unwrap().private_bytes);
         let now = ticks(metrics::cpu_times(process.as_handle()).unwrap());
