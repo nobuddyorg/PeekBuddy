@@ -275,6 +275,35 @@ fn the_memory_estimate_counts_table_slots_and_names() {
     assert!(scope.names.memory_usage() > one + 20);
 }
 
+/// Every part of the estimate, exactly: the slots, the free list, the index
+/// and, per name in use, its shared allocation (two counters and the units).
+/// The reserved empty name at slot 0 is not in use and adds nothing.
+#[test]
+fn the_name_estimate_is_its_parts() {
+    let entry = size_of::<Arc<[u16]>>() + size_of::<u32>() + 1;
+    let mut names = Names::new();
+    assert_eq!(
+        names.memory_usage(),
+        names.slots.capacity() * size_of::<NameSlot>()
+    );
+    let id = names.acquire(&units("0123456789"));
+    names.acquire(&units("abc"));
+    let parts = |names: &Names| {
+        names.slots.capacity() * size_of::<NameSlot>()
+            + names.free.capacity() * size_of::<u32>()
+            + names.index.capacity() * entry
+    };
+    let shared = 2 * size_of::<usize>();
+    assert_eq!(
+        names.memory_usage(),
+        parts(&names) + (shared + 20) + (shared + 6)
+    );
+    // A freed name leaves the shared part; its slot waits on the free list.
+    names.release(id);
+    assert!(names.free.capacity() > 0);
+    assert_eq!(names.memory_usage(), parts(&names) + shared + 6);
+}
+
 #[test]
 fn a_name_is_freed_with_its_last_directory() {
     let mut scope = Scope::new(ROOT);

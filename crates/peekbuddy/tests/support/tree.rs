@@ -37,10 +37,13 @@ pub fn logged_tree(run: &Run) -> std::collections::BTreeSet<String> {
     let mut pending_old: Vec<(u128, String)> = Vec::new();
     for row in all_rows(&run.data) {
         // A gap loses rows: a renamed-from whose renamed-to fell into it must
-        // not be paired with a later rename. The walk that closes the gap
-        // reports what it changed.
+        // not be paired with a later rename. Its name is gone, as the engine
+        // counts it (`live_log`), and the walk that closes the gap reports
+        // the new one.
         if row.kind == Kind::ReconcileStarted {
-            pending_old.clear();
+            for (_, old) in pending_old.drain(..) {
+                remove_below(&mut tree, &old);
+            }
             continue;
         }
         let Some(path) = relative(&row.path, &root).map(|units| lower(&units)) else {
