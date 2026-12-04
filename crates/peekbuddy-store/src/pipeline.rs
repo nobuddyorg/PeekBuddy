@@ -643,6 +643,8 @@ enum Work {
     /// `counted` whether it was pushed (and counted) by this run.
     Group {
         batches: Vec<Batch>,
+        /// Batches that were folded into these.
+        folded: u64,
         cursors: Vec<Cursor>,
         from_spill: bool,
         counted: bool,
@@ -708,6 +710,7 @@ fn replay_step(
         let cursors = std::mem::take(&mut lock(&shared.state).cursors);
         return Step::Work(Work::Group {
             batches,
+            folded: 0,
             cursors,
             from_spill: true,
             counted,
@@ -731,6 +734,25 @@ fn replay_step(
     Step::Again
 }
 
+/// A batch of at most this many events is folded into the one before it in
+/// the group. Larger ones are kept: to copy them costs more than their
+/// storage, and they come fast enough to be committed soon.
+const FOLD_EVENTS: usize = 16;
+
+/// Takes `batch` into the group of the next commit, and returns its storage
+/// when its events went into the last batch of the group. A trickle of changes
+/// has a batch of one event each, in storage for 256 (57 KB): the group waits
+/// for dozens of them.
+fn take_into(group: &mut Vec<Batch>, batch: Batch) -> Option<Batch> {
+    if batch.len() <= FOLD_EVENTS && group.last_mut().is_some_and(|last| last.absorb(&batch)) {
+        let mut spare = batch;
+        spare.clear();
+        return Some(spare);
+    }
+    group.push(batch);
+    None
+}
+
 /// Waits for the next unit of work and, for a queue batch, collects the group
 /// the policy says belongs to one commit.
 fn next_work(
@@ -742,6 +764,7 @@ fn next_work(
     dirty_since: Option<Instant>,
 ) -> Work {
     let mut group: Vec<Batch> = Vec::new();
+    let mut folded = 0;
     let mut state = lock(&shared.state);
     loop {
         if let Some(batch) = state.queue.pop_front() {
@@ -754,7 +777,12 @@ fn next_work(
                 }
                 if let Some(batch) = state.queue.pop_front() {
                     pending.add(now_ns(clock), batch.len());
-                    group.push(batch);
+                    if let Some(spare) = take_into(&mut group, batch) {
+                        folded += 1;
+                        if state.free.len() < shared.capacity.min(SPARE_BATCHES) {
+                            state.free.push(spare);
+                        }
+                    }
                     continue;
                 }
                 if state.closed {
@@ -772,6 +800,7 @@ fn next_work(
             let cursors = std::mem::take(&mut state.cursors);
             return Work::Group {
                 batches: group,
+                folded,
                 cursors,
                 from_spill: false,
                 counted: true,
@@ -860,6 +889,7 @@ fn write_loop(
             }
             Work::Group {
                 mut batches,
+                folded,
                 cursors,
                 from_spill,
                 counted,
@@ -868,6 +898,7 @@ fn write_loop(
                 pending.clear();
                 let target = GroupTarget {
                     cursors: &cursors,
+                    folded,
                     from_spill,
                     counted,
                     spill_end,
@@ -946,6 +977,8 @@ fn tell(hooks: &Hooks, health: Health) {
 #[derive(Clone, Copy)]
 struct GroupTarget<'a> {
     cursors: &'a [Cursor],
+    /// Batches that were pushed and are part of another one of the group.
+    folded: u64,
     from_spill: bool,
     counted: bool,
     spill_end: Option<(u32, u64)>,
@@ -954,7 +987,7 @@ struct GroupTarget<'a> {
 /// A group the writer could not commit before shutdown: appended to the spill
 /// file (a group that came from it is still there) so the next start replays
 /// it. Counted lost only when the spill file cannot take it either.
-fn give_to_spill(shared: &Shared, group: &mut Vec<Batch>, from_spill: bool) {
+fn give_to_spill(shared: &Shared, group: &mut Vec<Batch>, folded: u64, from_spill: bool) {
     if !from_spill {
         for batch in group.iter() {
             if lock(&shared.spill).append(batch).is_err() {
@@ -965,7 +998,7 @@ fn give_to_spill(shared: &Shared, group: &mut Vec<Batch>, from_spill: bool) {
         }
     }
     let mut state = lock(&shared.state);
-    state.done += group.len() as u64;
+    state.done += group.len() as u64 + folded;
     group.clear();
     drop(state);
     shared.progress.notify_all();
@@ -982,6 +1015,7 @@ fn commit_group(
 ) {
     let GroupTarget {
         cursors,
+        folded,
         from_spill,
         counted,
         spill_end,
@@ -1023,7 +1057,7 @@ fn commit_group(
                     tell(hooks, Health::Failing);
                 }
                 if lock(&shared.state).closed {
-                    give_to_spill(shared, group, from_spill);
+                    give_to_spill(shared, group, folded, from_spill);
                     shared.failing.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -1034,7 +1068,7 @@ fn commit_group(
     if shared.failing.swap(false, Ordering::Relaxed) {
         tell(hooks, Health::Recovered);
     }
-    let count = group.len() as u64;
+    let count = group.len() as u64 + folded;
     let mut state = lock(&shared.state);
     match outcome {
         Some(commit) => {
