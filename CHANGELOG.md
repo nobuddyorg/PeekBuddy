@@ -3,6 +3,33 @@
 All notable changes to PeekBuddy are in this file. It is generated from the
 commit messages by release-plz and git-cliff.
 
+## [1.3.0] - 2026-12-04
+
+### Features (1.3.0)
+
+- Add engine commands and export to the CLI ([#714](https://github.com/nobuddyorg/PeekBuddy/pull/714))
+- Pause all for a while from the tray ([#722](https://github.com/nobuddyorg/PeekBuddy/pull/722))
+- Change the options of a watch while it runs ([#727](https://github.com/nobuddyorg/PeekBuddy/pull/727))
+
+### Fixes (1.3.0)
+
+- Report CLI errors and real diagnostics ([#695](https://github.com/nobuddyorg/PeekBuddy/pull/695))
+- Read the open segment's ids for the extent ([#689](https://github.com/nobuddyorg/PeekBuddy/pull/689))
+- Write the retention caps on first run ([#691](https://github.com/nobuddyorg/PeekBuddy/pull/691))
+- Report and protect a broken settings file ([#703](https://github.com/nobuddyorg/PeekBuddy/pull/703))
+- Open first-run and settings from the tray ([#713](https://github.com/nobuddyorg/PeekBuddy/pull/713))
+
+### Performance (1.3.0)
+
+- Keep the viewer idle and its worker yielding ([#708](https://github.com/nobuddyorg/PeekBuddy/pull/708))
+- Bound the Changes result and slim grid rows ([#729](https://github.com/nobuddyorg/PeekBuddy/pull/729))
+- Run the engine under load for a long time ([#737](https://github.com/nobuddyorg/PeekBuddy/pull/737))
+- Bound the path caches of all day files together ([#738](https://github.com/nobuddyorg/PeekBuddy/pull/738))
+- Start over a hundred thousand directories ([#741](https://github.com/nobuddyorg/PeekBuddy/pull/741))
+- Run the viewer on a log that grows ([#743](https://github.com/nobuddyorg/PeekBuddy/pull/743))
+- Change files twenty thousand times a second ([#744](https://github.com/nobuddyorg/PeekBuddy/pull/744))
+- Wait for every walk of the many-dirs run ([#748](https://github.com/nobuddyorg/PeekBuddy/pull/748))
+
 ## [1.2.0] - 2026-11-28
 
 Two additions from the backlog (#85): the viewer hashes a selected file on
