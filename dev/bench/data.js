@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796468207691,
+  "lastUpdate": 1796468241245,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -5161,6 +5161,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "durability.restart_to_ready.max",
             "value": 311,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "0b3c4744f9ac531df6288fac67adbf4ce672c097",
+          "message": "test: fix two failures of the nightly (#751)\n\nThe zero-loss replay kept a renamed-from whose renamed-to fell into an\noverflow, so the name stayed in its tree. The engine counts such a name\nas gone: so does the replay now, when the reconcile starts.\n\nA test pins every part of the name estimate of the USN scope, which\nmissed ten mutants.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-04T07:34:51Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/0b3c4744f9ac531df6288fac67adbf4ce672c097"
+        },
+        "date": 1796468238890,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "durability.restart_to_ready.p50",
+            "value": 52,
+            "unit": "ms"
+          },
+          {
+            "name": "durability.restart_to_ready.max",
+            "value": 102,
             "unit": "ms"
           }
         ]
