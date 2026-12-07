@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796644520609,
+  "lastUpdate": 1796645440910,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -3341,6 +3341,138 @@ window.BENCHMARK_DATA = {
           {
             "name": "viewer/scroll_frame_p99",
             "value": 371150,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "2321f5d6741fe895dffe6f5a769cf208c3643a0a",
+          "message": "ci: monthly Dependabot, drop the merge queue (#758)\n\nAuto-merge never completed here: auto-merge.yml enabled it with the\nbuilt-in token, which cannot add a pull request to a merge queue, so\nevery Dependabot PR waited until the owner queued it by hand (#753 and\n#754 sat green for three days). The owner removed the merge queue from\nthe main ruleset; this brings the repository in line.\n\n- rulesets/main.json: the merge_queue rule is gone, matching the live\n  ruleset. Required checks, linear history, squash-only and the\n  code-scanning rule are unchanged.\n- ci.yml, codeql.yml: the merge_group trigger had no other use.\n- dependabot.yml: all four ecosystems move from daily to monthly, with\n  the cooldowns unchanged. GitHub Actions and pre-commit bumps below a\n  major form one group each, so a group never reports as a major and\n  auto-merge.yml's rule still applies to it. cargo stays as it is: the\n  rule reads the previous version to hold back 0.x minor bumps, which a\n  group would hide.\n- dependency-policy.md and CONTRIBUTING.md state the new cadence and no\n  longer mention the merge group.\n\n\nClaude-Session: https://claude.ai/code/session_01UrEomM4wutSZAdZYAFHACu\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T10:59:54Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/2321f5d6741fe895dffe6f5a769cf208c3643a0a"
+        },
+        "date": 1796645438897,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "filter/eval_6_long_names",
+            "value": 1572.560485001692,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/eval_6_names",
+            "value": 925.1290141751225,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/mark_6_names",
+            "value": 938.3495177467605,
+            "unit": "ns"
+          },
+          {
+            "name": "metrics/process_list_300",
+            "value": 720.5396580853314,
+            "unit": "ns"
+          },
+          {
+            "name": "name/fold_50_units",
+            "value": 34.78966418863623,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/extended/64kib",
+            "value": 3125.0877899211973,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/full/64kib",
+            "value": 3202.0894476509743,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/plain/64kib",
+            "value": 5756.375234124267,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/counters_event",
+            "value": 0.31515941145257914,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/milestone_record",
+            "value": 4.995360200457562,
+            "unit": "ns"
+          },
+          {
+            "name": "reconcile/walk_unchanged_2000",
+            "value": 1149598.1944444445,
+            "unit": "ns"
+          },
+          {
+            "name": "reparse/classify_8",
+            "value": 21.39080941658475,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_events_50_rules",
+            "value": 12528.471387158383,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_long_events_50_rules",
+            "value": 17407.934003315077,
+            "unit": "ns"
+          },
+          {
+            "name": "store/batch_insert_1000",
+            "value": 3298789.800347222,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_hit_1000",
+            "value": 62819.876898392075,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_miss_1000",
+            "value": 3884730.431547619,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/compact_scroll_frame_p95",
+            "value": 3209700,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_build_12800",
+            "value": 3738874.1666666665,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_feed_200_on_12800",
+            "value": 862647.1875,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p95",
+            "value": 462400,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p99",
+            "value": 487000,
             "unit": "ns"
           }
         ]
