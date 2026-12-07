@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796645440910,
+  "lastUpdate": 1796646375966,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -5685,6 +5685,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "durability.restart_to_ready.max",
             "value": 4033,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "dependabot[bot]",
+            "username": "dependabot[bot]",
+            "email": "49699333+dependabot[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "71e2da02bc2d5dddeead0d992c6930a2cff0c5ec",
+          "message": "build(deps): Bump rstest from 0.29.0 to 0.29.1 in the cargo-patch group (#760)\n\nBumps the cargo-patch group with 1 update: [rstest](https://github.com/la10736/rstest).\n\n\nUpdates `rstest` from 0.29.0 to 0.29.1\n- [Release notes](https://github.com/la10736/rstest/releases)\n- [Changelog](https://github.com/la10736/rstest/blob/master/CHANGELOG.md)\n- [Commits](https://github.com/la10736/rstest/compare/v0.29.0...v0.29.1)\n\n---\nupdated-dependencies:\n- dependency-name: rstest\n  dependency-version: 0.29.1\n  dependency-type: direct:production\n  update-type: version-update:semver-patch\n  dependency-group: cargo-patch\n...\n\nSigned-off-by: dependabot[bot] <support@github.com>\nCo-authored-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-07T12:11:46Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/71e2da02bc2d5dddeead0d992c6930a2cff0c5ec"
+        },
+        "date": 1796646373328,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "durability.restart_to_ready.p50",
+            "value": 52,
+            "unit": "ms"
+          },
+          {
+            "name": "durability.restart_to_ready.max",
+            "value": 253,
             "unit": "ms"
           }
         ]
