@@ -318,7 +318,7 @@ Oct 2026 (runs 40135633554 and 40184372781 on `windows-2025` and
 | exe size, release vs dist | both 0.11 MB with `strip = symbols` vs line tables in the PDB (the exe is still the role stub, so the comparison is only meaningful once the engine exists) | ship `release`; keep `dist` for symbolised traces; re-measure with #59 |
 | `-Ctarget-cpu=x86-64-v2` (10 alternating rounds, 11 benches) | all within -3.0 % to +0.8 % | **not adopted** (bar: >= 5 %); the baseline stays plain x86-64 (ADR 0013) |
 | PGO (x64, instrumented run of the benches) | two runs: `store/intern_hit_1000` -45 / -52 %, `filter/eval_6_names` -28 / -16 %, `notify_parse/*` between -6 % and +11 % (noise on the 3 us benches), the rest within 4 % | **not adopted yet**: the trained workload is the micro-benches, not the engine; revisit with the engine (#59); the monthly job keeps measuring |
-| PGO (ARM64) | `rustc` crashes with `STATUS_ACCESS_VIOLATION` compiling `half` under `-Cprofile-generate` plus `linker-plugin-lto` | PGO is x64-only for now |
+| PGO (ARM64) | `rustc` crashes with `STATUS_ACCESS_VIOLATION` compiling `half` under `-Cprofile-generate` plus `linker-plugin-lto` | PGO is x64-only for now; the ARM64 leg of the monthly job re-checks and reports this crash as a warning, any other failure there is red |
 | size gate | a throwaway PR (#154) adding a 9 MB static failed `test (windows x64)` in the step "Release build without Tracy (#22) and within the size budget (#28)" (`binary.size.cap`, 8 MB) and so `ci-ok`; closed unmerged | gate verified |
 
 ### Re-measured with the real exe (#165)
