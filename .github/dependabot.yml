@@ -4,7 +4,7 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: daily
+      interval: monthly
     cooldown:
       default-days: 7
       semver-major-days: 14
@@ -24,7 +24,7 @@ updates:
   - package-ecosystem: rust-toolchain
     directory: /
     schedule:
-      interval: daily
+      interval: monthly
     cooldown:
       default-days: 7
       semver-major-days: 14
@@ -32,17 +32,25 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: daily
+      interval: monthly
     cooldown:
       default-days: 7
     groups:
       # The steps of codeql-action must all use one version.
       codeql-action:
         patterns: ["github/codeql-action/*"]
+      # Below a major, so the group never reports as one and auto-merge.yml still merges it.
+      actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: pre-commit
     directory: /
     schedule:
-      interval: daily
+      interval: monthly
     cooldown:
       default-days: 7
+    groups:
+      hooks:
+        patterns: ["*"]
+        update-types: [minor, patch]
