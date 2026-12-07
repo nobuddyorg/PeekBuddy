@@ -3,6 +3,12 @@
 All notable changes to PeekBuddy are in this file. It is generated from the
 commit messages by release-plz and git-cliff.
 
+## [1.3.1] - 2026-12-07
+
+### Tests (1.3.1)
+
+- Fix two failures of the nightly ([#751](https://github.com/nobuddyorg/PeekBuddy/pull/751))
+
 ## [1.3.0] - 2026-12-04
 
 The findings of a full review of 1.2.0 (#612): rows the viewer could not
