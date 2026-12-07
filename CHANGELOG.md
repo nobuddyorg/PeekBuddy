@@ -3,6 +3,12 @@
 All notable changes to PeekBuddy are in this file. It is generated from the
 commit messages by release-plz and git-cliff.
 
+## [1.3.2] - 2026-12-07
+
+### Fixes (1.3.2)
+
+- Make cargo xtask check pass on Linux ([#765](https://github.com/nobuddyorg/PeekBuddy/pull/765))
+
 ## [1.3.1] - 2026-12-07
 
 ### Tests (1.3.1)
