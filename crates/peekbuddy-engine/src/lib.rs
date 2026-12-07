@@ -9,7 +9,6 @@
 
 pub mod crash;
 pub mod diagnostics;
-pub mod marker_ctl;
 pub mod portable;
 pub mod probe;
 pub mod shutdown;
@@ -34,6 +33,8 @@ pub mod links;
 pub mod live_filters;
 #[cfg(windows)]
 pub mod live_log;
+#[cfg(windows)]
+pub mod marker_ctl;
 #[cfg(windows)]
 pub mod pause_ctl;
 #[cfg(windows)]

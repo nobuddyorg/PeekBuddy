@@ -8,7 +8,7 @@ use std::sync::Arc;
 use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
 use peekbuddy_store::batch::Batch;
 use peekbuddy_store::catalog::Catalog;
-use peekbuddy_store::retention::{Caps, NoViewer, Retire};
+use peekbuddy_store::retention::{Caps, NoViewer};
 use peekbuddy_store::segment::{DayFn, DayKey, NewestFirst, Rotation, Step};
 use peekbuddy_store::writer::{Cursor, RootInfo, SegmentsConfig, VolInfo, Writer};
 use proptest::prelude::*;
@@ -444,9 +444,11 @@ fn retired_file(step: Option<Step>) -> String {
 }
 
 /// A viewer that closes its reader when told, like the real handshake.
+#[cfg(windows)]
 struct ClosingViewer(std::sync::Mutex<Vec<Connection>>);
 
-impl Retire for ClosingViewer {
+#[cfg(windows)]
+impl peekbuddy_store::retention::Retire for ClosingViewer {
     fn announce(&self, _file: &str) -> bool {
         self.0.lock().unwrap().clear();
         true

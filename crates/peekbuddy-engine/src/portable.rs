@@ -86,9 +86,7 @@ pub fn is_under(path: &Path, root: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{Decision, Fallback, Probe, decide, is_under};
+    use super::{Decision, Fallback, Probe, decide};
 
     fn probe(marker_present: bool, writable: bool, in_protected_folder: bool) -> Probe {
         Probe {
@@ -130,6 +128,14 @@ mod tests {
             Decision::Installed(Some(Fallback::ProtectedFolder))
         );
     }
+}
+
+// Only Windows reads `\` as a separator and `C:` as a prefix in a `Path`.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::Path;
+
+    use super::is_under;
 
     #[test]
     fn under_ignores_case_and_requires_whole_components() {
