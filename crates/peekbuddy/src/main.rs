@@ -195,6 +195,10 @@ fn run_diagnostics(full: bool, data_dir: Option<&std::path::Path>) -> std::io::R
 }
 
 #[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the Windows function"
+)]
 fn run_diagnostics(_full: bool, _data_dir: Option<&std::path::Path>) -> std::io::Result<()> {
     Ok(())
 }
@@ -207,6 +211,10 @@ fn run_ping(options: &peekbuddy_engine::Options) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the Windows function"
+)]
 fn run_ping(_options: &peekbuddy_engine::Options) -> std::io::Result<()> {
     Ok(())
 }
@@ -246,6 +254,10 @@ fn run_control(control: &cli::Control, options: &peekbuddy_engine::Options) -> s
 }
 
 #[cfg(not(windows))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the signature of the Windows function"
+)]
 fn run_control(
     _control: &cli::Control,
     _options: &peekbuddy_engine::Options,
@@ -310,7 +322,7 @@ fn data_root() -> std::io::Result<std::path::PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn data_root() -> std::io::Result<std::path::PathBuf> {
+fn data_root() -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no data directory off Windows"))
 }
 
