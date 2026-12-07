@@ -834,20 +834,40 @@ jobs:
         run: |
           cargo build --release --locked -p peekbuddy
           cargo build --release --locked -p peekbuddy --features inject --target-dir target/inject
+      # Each run has a limit of its own (55 to 59 and 12 minutes when green):
+      # a run that stalls then fails here, where its log and the state of the
+      # runner are kept. On 2026-12-06 the load never ended and the runner was
+      # lost with every log (#757).
       - name: Fifty minutes of load
+        timeout-minutes: 75
         env:
           PEEKBUDDY_PERF_SECONDS: "3000"
         run: cargo xtask perf --scenario endurance --exe target/release/peekbuddy.exe --out target/perf/endurance.json
       - name: A memory leak fails it
+        timeout-minutes: 25
         env:
           PEEKBUDDY_PERF_SECONDS: "720"
           PEEKBUDDY_INJECT: memory-leak
         run: cargo xtask perf --scenario endurance --exe target/inject/release/peekbuddy.exe --expect-fail engine.endurance.private_bytes --out target/perf/endurance-memory-leak.json
       - name: A handle leak fails it
+        timeout-minutes: 25
         env:
           PEEKBUDDY_PERF_SECONDS: "720"
           PEEKBUDDY_INJECT: handle-leak
         run: cargo xtask perf --scenario endurance --exe target/inject/release/peekbuddy.exe --expect-fail engine.endurance.handles --out target/perf/endurance-handle-leak.json
+      # A stopped run leaves its directory behind (the driver was killed
+      # before it could remove it), and with it the log of the engine.
+      - name: The runner and the engine log of a failed run
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem |
+            Format-List FreePhysicalMemory, FreeVirtualMemory, TotalVisibleMemorySize
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+          Get-Process | Sort-Object WorkingSet64 -Descending |
+            Select-Object -First 15 Name, Id, CPU, WorkingSet64, HandleCount | Format-Table
+          Get-ChildItem (Join-Path $env:TEMP 'pbt') -Filter engine.log -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { Write-Output "== $($_.FullName)"; Get-Content $_.FullName -Tail 200 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
