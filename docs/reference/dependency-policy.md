@@ -40,9 +40,10 @@ runs on Node 20, which hosted runners removed on 2026-09-23).
 ## Updates
 
 Dependabot (`.github/dependabot.yml`) checks `cargo`, `rust-toolchain`,
-`github-actions` and `pre-commit` daily, with a 7-day cooldown (14 days for
-majors on cargo and rust-toolchain). `auto-merge.yml` enables auto-merge,
-which still waits for `ci-ok`, only for:
+`github-actions` and `pre-commit` monthly, with a 7-day cooldown (14 days for
+majors on cargo and rust-toolchain). `github-actions` and `pre-commit` bumps
+below a major arrive as one group each, so a group never reports as a major.
+`auto-merge.yml` enables auto-merge, which still waits for `ci-ok`, only for:
 
 | Ecosystem | Auto-merged | Manual |
 | --- | --- | --- |
