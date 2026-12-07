@@ -112,10 +112,6 @@ jobs:
     name: pgo experiment (${{ matrix.label }})
     runs-on: ${{ matrix.label }}
     timeout-minutes: 90
-    # rustc crashes with STATUS_ACCESS_VIOLATION under -Cprofile-generate on
-    # ARM64 (PERFORMANCE.md, #28): the leg stays as the periodic re-check and
-    # must not turn the monthly run red until that is fixed upstream.
-    continue-on-error: ${{ matrix.label == 'windows-11-vs2026-arm' }}
     strategy:
       fail-fast: false
       matrix:
@@ -129,13 +125,28 @@ jobs:
           persist-credentials: false
       - name: Rust toolchain
         run: rustup toolchain install && rustup show
+      # rustc crashes with STATUS_ACCESS_VIOLATION under -Cprofile-generate on
+      # ARM64 (PERFORMANCE.md, #28). The ARM64 leg is the periodic re-check:
+      # that one crash is reported as a warning and ends the leg, any other
+      # failure is red.
       - name: Instrumented benches, trained by their own run
+        id: instrument
         run: |
           $data = (Join-Path (Get-Location) 'target/pgo-data').Replace('\', '/')
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           $env:RUSTFLAGS = "-Cprofile-generate=$data"
           $env:CARGO_TARGET_DIR = 'target/pgo-instr'
-          $json = cargo bench --no-run --package benches --locked --message-format json
+          $json = cargo bench --no-run --package benches --locked --message-format json 2> target/pgo-build.log
+          $build = $LASTEXITCODE
+          Get-Content target/pgo-build.log
+          if ($build -ne 0) {
+            $known = $env:RUNNER_ARCH -eq 'ARM64' -and
+              (Select-String -Path target/pgo-build.log -SimpleMatch 'STATUS_ACCESS_VIOLATION' -Quiet)
+            if (-not $known) { exit $build }
+            Write-Output '::warning::rustc still crashes with STATUS_ACCESS_VIOLATION under -Cprofile-generate on ARM64: PGO stays x64-only (PERFORMANCE.md).'
+            'crashed=true' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
           $exes = $json | ForEach-Object { try { $_ | ConvertFrom-Json } catch { $null } } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.profile.test -eq $true -or ($_.reason -eq 'compiler-artifact' -and $_.executable -and $_.target.kind -contains 'bench') } |
             ForEach-Object { $_.executable } | Select-Object -Unique
@@ -144,12 +155,14 @@ jobs:
           }
           Get-ChildItem $data | Measure-Object -Property Length -Sum | Format-List Count, Sum
       - name: Merge the profile
+        if: steps.instrument.outputs.crashed != 'true'
         run: |
           $host_triple = rustc -vV | Select-String 'host: (.*)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
           $prof = "$(rustc --print sysroot)/lib/rustlib/$host_triple/bin/llvm-profdata.exe"
           & $prof merge -o target/pgo.profdata (Get-ChildItem target/pgo-data -Filter *.profraw).FullName
           Get-Item target/pgo.profdata | Format-List Name, Length
       - name: Plain against profile-guided (same runner, alternating rounds)
+        if: steps.instrument.outputs.crashed != 'true'
         run: |
           $p = (Resolve-Path target/pgo.profdata).Path.Replace('\', '/')
           cargo xtask bench-flags --flags "-Cprofile-use=$p -Cllvm-args=-pgo-warn-missing-function" --rounds 10
