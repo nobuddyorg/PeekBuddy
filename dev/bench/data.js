@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797496675319,
+  "lastUpdate": 1797497300234,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -11408,6 +11408,173 @@ window.BENCHMARK_DATA = {
           {
             "name": "query.subtree_root_scroll_1m",
             "value": 3016341.176470588,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "github-actions[bot]",
+            "username": "github-actions[bot]",
+            "email": "41898282+github-actions[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "e1ce045ea54503ca8012aaecd93c508da18b7a1a",
+          "message": "chore: release v1.3.2 (#764)\n\nCo-authored-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-08T08:19:26Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/e1ce045ea54503ca8012aaecd93c508da18b7a1a"
+        },
+        "date": 1797497297777,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "query.broad_name_rare_kind_1m",
+            "value": 5997056.25,
+            "unit": "ns"
+          },
+          {
+            "name": "query.changes_since_1m",
+            "value": 1618943800,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_hidden_count",
+            "value": 411559525,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_name_nowhere",
+            "value": 467926850,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_open",
+            "value": 5435247.05882353,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_scroll_200_pages",
+            "value": 681877550,
+            "unit": "ns"
+          },
+          {
+            "name": "query.export_1m_rows",
+            "value": 3343640750,
+            "unit": "ns"
+          },
+          {
+            "name": "query.export_name_1m_rows",
+            "value": 3457545850,
+            "unit": "ns"
+          },
+          {
+            "name": "query.filtered_first_1m",
+            "value": 5870590.234375,
+            "unit": "ns"
+          },
+          {
+            "name": "query.filtered_first_default_1m",
+            "value": 5987264.453125,
+            "unit": "ns"
+          },
+          {
+            "name": "query.fts_lookup_10m",
+            "value": 22050766.666666664,
+            "unit": "ns"
+          },
+          {
+            "name": "query.fts_lookup_root_1m",
+            "value": 15196600,
+            "unit": "ns"
+          },
+          {
+            "name": "query.hidden_count_10m",
+            "value": 924235600,
+            "unit": "ns"
+          },
+          {
+            "name": "query.hidden_count_1m",
+            "value": 98102316.66666666,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_first_1m",
+            "value": 419934175,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_poll_1m",
+            "value": 1577153.1655225018,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_scroll_1m",
+            "value": 2457394.736842105,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_first_1m",
+            "value": 930422850,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_poll_1m",
+            "value": 1581471.2752525252,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_scroll_1m",
+            "value": 5627222.222222222,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_keyset_10m",
+            "value": 1801359.8557692308,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_keyset_default_10m",
+            "value": 1836204.4871794872,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_newest_default_1m",
+            "value": 1909996,
+            "unit": "ns"
+          },
+          {
+            "name": "query.regex_post_filter_1m",
+            "value": 1871641250,
+            "unit": "ns"
+          },
+          {
+            "name": "query.regex_post_filter_1m_pages",
+            "value": 1132286850,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_resolve_10m",
+            "value": 7828564.560439561,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_first_1m",
+            "value": 353746800,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_poll_1m",
+            "value": 1679400.2631578948,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_scroll_1m",
+            "value": 2561375,
             "unit": "ns"
           }
         ]
