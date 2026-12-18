@@ -3,6 +3,12 @@
 All notable changes to PeekBuddy are in this file. It is generated from the
 commit messages by release-plz and git-cliff.
 
+## [1.3.3] - 2026-12-18
+
+### Other (1.3.3)
+
+- Update Cargo.lock dependencies
+
 ## [1.3.2] - 2026-12-07
 
 ### Fixes (1.3.2)
