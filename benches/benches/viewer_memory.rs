@@ -33,6 +33,7 @@ mod run {
     use peekbuddy_store::read::Reader;
     use peekbuddy_viewer::filterspec::FilterSpec;
     use peekbuddy_viewer::source::StoreSource;
+    use peekbuddy_viewer::timeline::MAX_ROWS;
     use peekbuddy_viewer::view::LogView;
     use peekbuddy_win::metrics;
 
@@ -98,18 +99,13 @@ mod run {
     }
 
     impl Screen {
-        /// Scrolls on, each page waited for, until the view holds no more
-        /// rows than before for a while.
-        fn fill(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(120);
-            let mut most = 0;
-            let mut steady = 0;
-            while steady < 400 && Instant::now() < deadline {
+        /// Scrolls on until the view holds `rows`: a pause in growth is a
+        /// slow page on a busy runner, not a full view.
+        fn fill(&mut self, rows: usize) {
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while self.view.held_rows() < rows && Instant::now() < deadline {
                 self.wheel(-10.0);
                 std::thread::sleep(Duration::from_millis(2));
-                let held = self.view.held_rows();
-                steady = if held > most { 0 } else { steady + 1 };
-                most = most.max(held);
             }
         }
     }
@@ -164,7 +160,7 @@ mod run {
         // As many rows as the view ever holds (#662): the sweep skips ahead
         // of its pages, a reader who scrolls on does not.
         let held_after = screen.view.held_rows();
-        screen.fill();
+        screen.fill(usize::try_from(rows).map_or(MAX_ROWS, |rows| rows.min(MAX_ROWS)));
         let full = private_bytes()?;
         let held_full = screen.view.held_rows();
         // What the Changes tab holds of a diff of the whole log (#661).
