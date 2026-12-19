@@ -1,0 +1,19 @@
+# OSV-Scanner (and OpenSSF Scorecard, which runs it) reads this file; it is
+# the counterpart of .cargo/audit.toml. Keep the two lists the same.
+
+# zbus_names, zvariant and zvariant_derive are "unmaintained" notices (no
+# vulnerability). They come in only through accesskit_unix, which egui-winit
+# pulls in for Linux; PeekBuddy is Windows-only, so they are never compiled.
+# Drop them when egui moves off them.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+reason = "zvariant unmaintained notice; Linux-only dependency of egui-winit, never compiled"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+reason = "zbus_names unmaintained notice; Linux-only dependency of egui-winit, never compiled"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+reason = "zvariant_derive unmaintained notice; Linux-only dependency of egui-winit, never compiled"
