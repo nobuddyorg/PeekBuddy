@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797756276811,
+  "lastUpdate": 1797844108033,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -8265,6 +8265,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "durability.restart_to_ready.max",
             "value": 3781,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "c641770eaa96d6f222f297c093a0bcadd37ecdd4",
+          "message": "fix: clear the osv findings of Scorecard (#781)\n\nBump serde_json to 1.0.157 in the fuzz and spike lockfiles\n(RUSTSEC-2026-0649, -0650, -0659) and give osv-scanner the\nsame ignore list as cargo audit for the zvariant notices.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T16:32:00Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/c641770eaa96d6f222f297c093a0bcadd37ecdd4"
+        },
+        "date": 1797844103920,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "durability.restart_to_ready.p50",
+            "value": 51,
+            "unit": "ms"
+          },
+          {
+            "name": "durability.restart_to_ready.max",
+            "value": 755,
             "unit": "ms"
           }
         ]
