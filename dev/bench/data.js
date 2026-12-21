@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797844534147,
+  "lastUpdate": 1797844780151,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -12992,6 +12992,173 @@ window.BENCHMARK_DATA = {
           {
             "name": "query.subtree_root_scroll_1m",
             "value": 2486937.5,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "c641770eaa96d6f222f297c093a0bcadd37ecdd4",
+          "message": "fix: clear the osv findings of Scorecard (#781)\n\nBump serde_json to 1.0.157 in the fuzz and spike lockfiles\n(RUSTSEC-2026-0649, -0650, -0659) and give osv-scanner the\nsame ignore list as cargo audit for the zvariant notices.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T16:32:00Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/c641770eaa96d6f222f297c093a0bcadd37ecdd4"
+        },
+        "date": 1797844776704,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "query.broad_name_rare_kind_1m",
+            "value": 6340450,
+            "unit": "ns"
+          },
+          {
+            "name": "query.changes_since_1m",
+            "value": 1718551350,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_hidden_count",
+            "value": 476561275,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_name_nowhere",
+            "value": 504945900,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_open",
+            "value": 6403956.428571429,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_scroll_200_pages",
+            "value": 763794200,
+            "unit": "ns"
+          },
+          {
+            "name": "query.export_1m_rows",
+            "value": 3587571400,
+            "unit": "ns"
+          },
+          {
+            "name": "query.export_name_1m_rows",
+            "value": 3615873450,
+            "unit": "ns"
+          },
+          {
+            "name": "query.filtered_first_1m",
+            "value": 5517830.882352941,
+            "unit": "ns"
+          },
+          {
+            "name": "query.filtered_first_default_1m",
+            "value": 6882237.142857144,
+            "unit": "ns"
+          },
+          {
+            "name": "query.fts_lookup_10m",
+            "value": 23812975,
+            "unit": "ns"
+          },
+          {
+            "name": "query.fts_lookup_root_1m",
+            "value": 15092725,
+            "unit": "ns"
+          },
+          {
+            "name": "query.hidden_count_10m",
+            "value": 1132432550,
+            "unit": "ns"
+          },
+          {
+            "name": "query.hidden_count_1m",
+            "value": 129613498.21428572,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_first_1m",
+            "value": 508567050,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_poll_1m",
+            "value": 1898544.4444444445,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_scroll_1m",
+            "value": 2868332.352941177,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_first_1m",
+            "value": 1146435550,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_poll_1m",
+            "value": 1899679.3255131966,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_scroll_1m",
+            "value": 6070655.555555556,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_keyset_10m",
+            "value": 2215199.263157895,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_keyset_default_10m",
+            "value": 2155431.515151515,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_newest_default_1m",
+            "value": 2128104.347826087,
+            "unit": "ns"
+          },
+          {
+            "name": "query.regex_post_filter_1m",
+            "value": 2159091200,
+            "unit": "ns"
+          },
+          {
+            "name": "query.regex_post_filter_1m_pages",
+            "value": 1430649400,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_resolve_10m",
+            "value": 8148883.597883598,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_first_1m",
+            "value": 444641100,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_poll_1m",
+            "value": 1959046,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_scroll_1m",
+            "value": 2941761.7647058824,
             "unit": "ns"
           }
         ]
