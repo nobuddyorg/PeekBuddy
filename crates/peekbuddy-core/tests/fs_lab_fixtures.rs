@@ -374,7 +374,8 @@ fn per_directory_case_sensitivity_gives_two_names_differing_by_case() {
         .map(rdcw_name)
         .collect();
     assert!(
-        names.contains(&"cs\\file.txt".to_string()) && names.contains(&"cs\\FILE.txt".to_string()),
+        names.iter().any(|name| name == "cs\\file.txt")
+            && names.iter().any(|name| name == "cs\\FILE.txt"),
         "{names:?}"
     );
 }
@@ -443,8 +444,8 @@ fn case_only_renames_are_lost_or_halved_off_ntfs() {
         let f = load(id);
         let rows = after(&f, "case-only rename a.txt -> A.txt");
         let acts = actions(&rows);
-        assert!(acts.contains(&"RenamedOldName".to_string()), "{id}");
-        assert!(!acts.contains(&"RenamedNewName".to_string()), "{id}");
+        assert!(acts.iter().any(|act| act == "RenamedOldName"), "{id}");
+        assert!(!acts.iter().any(|act| act == "RenamedNewName"), "{id}");
     }
 }
 
