@@ -117,13 +117,15 @@ fn the_threads_of_a_process_have_ids_and_creation_times() {
     assert!(first.iter().all(|thread| thread.id > 0));
     assert!(first.iter().all(|thread| thread.created > 0));
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (done, slept) = std::sync::mpsc::channel::<()>();
     let sleeper = std::thread::spawn(move || {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(2));
         }
+        let _ = done.send(());
         let _ = stopped.recv();
     });
-    std::thread::sleep(Duration::from_millis(500));
+    slept.recv().unwrap();
     let last = sampler.threads(pid).unwrap();
     let new: Vec<_> = switches_since(&first, &last)
         .into_iter()

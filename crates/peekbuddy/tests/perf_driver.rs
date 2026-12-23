@@ -308,18 +308,29 @@ fn latencies_of(outcome: &peekbuddy_churn::exec::Outcome, sightings: &Sightings)
     }
 }
 
+/// The slowest re-arm of the engine log, whose line `capture: slowest re-arm
+/// 312 us, 4 reconciles` is written as the capture stops.
+fn rearm_max_ms(engine_log: &str) -> Option<f64> {
+    engine_log
+        .lines()
+        .filter_map(|line| line.split("capture: slowest re-arm ").nth(1))
+        .filter_map(|rest| rest.split(' ').next()?.parse::<f64>().ok())
+        .next_back()
+        .map(|us| us / 1_000.0)
+}
+
 /// Waits until the log stood still for `quiet` and the spill file is replayed;
 /// returns for how long it stood still. A slow disk can hold a commit for
 /// longer than the quiet time, and an engine that quits leaves its backlog in
 /// the file for the next start: those rows are late, not lost (#784).
 fn wait_until_replayed(data: &Path, quiet: Duration) -> Duration {
     let spill = data.join("spill").join("spill.bin");
-    let deadline = Instant::now() + Duration::from_mins(10);
+    let limit = Duration::from_mins(10);
     let (mut last, mut since) = (engine::newest_id(data), Instant::now());
     while spill.exists() || since.elapsed() < quiet {
         assert!(
-            Instant::now() < deadline,
-            "the spill file was not replayed in 10 minutes"
+            since.elapsed() < limit,
+            "the spill file is there, but nothing was replayed for 10 minutes"
         );
         std::thread::sleep(Duration::from_millis(50));
         let now = engine::newest_id(data);
@@ -381,6 +392,7 @@ fn ingest() {
     let churn_seconds = started.elapsed().as_secs_f64();
     let settling = Instant::now();
     wait_until_replayed(&data, Duration::from_secs(5));
+    wait_until_settled(&data, Duration::from_secs(5));
     let settle_seconds = settling.elapsed().as_secs_f64();
     stop.store(true, Ordering::Release);
     let probes = poller.join().unwrap();
@@ -399,13 +411,7 @@ fn ingest() {
         .filter(|line| line.contains("slow commit"))
         .map(str::to_owned)
         .collect();
-    // `capture: slowest re-arm 312 us, 4 reconciles`, written as the capture stops.
-    let rearm_max_ms: Option<f64> = engine_log
-        .lines()
-        .filter_map(|line| line.split("capture: slowest re-arm ").nth(1))
-        .filter_map(|rest| rest.split(' ').next()?.parse::<f64>().ok())
-        .next_back()
-        .map(|us| us / 1_000.0);
+    let rearm_max_ms = rearm_max_ms(&engine_log);
 
     let verdict = judge(
         &Run {

@@ -445,29 +445,45 @@ struct StartupAb {
 }
 
 /// Compares the medians of the runs of head and base: the time to ready, and
-/// the CPU cycles.
+/// the CPU cycles. A base of before the probe reported cycles is compared by
+/// its time to ready only, and its CPU row says so.
 fn startup_ab(head: &[Startup], base: &[Startup]) -> Result<StartupAb, String> {
-    let median = |runs: &[Startup], of: &dyn Fn(&Startup) -> Option<f64>| {
-        runs.iter()
-            .map(of)
-            .collect::<Option<Vec<f64>>>()
-            .and_then(|values| stats(&values))
+    let ready = |runs: &[Startup]| {
+        stats(&runs.iter().map(|run| run.ready_ms).collect::<Vec<_>>())
             .map(|stats| stats.median)
-            .ok_or_else(|| String::from("a run of the A/B reported no CPU cycles"))
+            .ok_or_else(|| String::from("the A/B has no runs"))
     };
-    let ready = |run: &Startup| Some(run.ready_ms);
-    let cycles = |run: &Startup| run.cycles;
-    let (base_ready, head_ready) = (median(base, &ready)?, median(head, &ready)?);
-    let (base_cycles, head_cycles) = (median(base, &cycles)?, median(head, &cycles)?);
+    let cycles = |runs: &[Startup]| {
+        let all: Option<Vec<f64>> = runs.iter().map(|run| run.cycles).collect();
+        all.and_then(|cycles| stats(&cycles))
+            .map(|stats| stats.median)
+    };
+    let (base_ready, head_ready) = (ready(base)?, ready(head)?);
+    let head_cycles =
+        cycles(head).ok_or_else(|| String::from("a run of the exe reported no CPU cycles"))?;
+    let (cpu, cpu_note) = cycles(base).map_or_else(
+        || {
+            (
+                Verdict::Report,
+                String::from("; not compared: the base reports no CPU cycles"),
+            )
+        },
+        |base_cycles| {
+            (
+                ab_verdict(base_cycles, head_cycles),
+                format!(
+                    "; A/B {:.1} M cycles, base {:.1} M",
+                    head_cycles / 1_000_000.0,
+                    base_cycles / 1_000_000.0
+                ),
+            )
+        },
+    );
     Ok(StartupAb {
         ready: ab_verdict(base_ready, head_ready),
-        cpu: ab_verdict(base_cycles, head_cycles),
+        cpu,
         ready_note: format!("; A/B base {base_ready:.2} ms"),
-        cpu_note: format!(
-            "; A/B {:.1} M cycles, base {:.1} M",
-            head_cycles / 1_000_000.0,
-            base_cycles / 1_000_000.0
-        ),
+        cpu_note,
     })
 }
 
@@ -545,8 +561,12 @@ const fn settle_secs(idle_secs: u64) -> u64 {
     if idle_secs >= 600 { 120 } else { 30 }
 }
 
-/// Refuses an idle run whose start was not over a second before the window
-/// opened: the writer commits what the last walk found for a moment longer.
+/// How long before the idle window the last walk of the start must be over:
+/// the writer commits what it found, and checkpoints a second later.
+const START_MARGIN_SECS: f64 = 5.0;
+
+/// Refuses an idle run whose start was not over [`START_MARGIN_SECS`] before
+/// the window opened.
 /// Walks after that are the engine's own and count as wakes.
 fn check_started(probe: &Value, window_opened: f64) -> Result<(), String> {
     let (walks, last_us) = probe
@@ -561,7 +581,7 @@ fn check_started(probe: &Value, window_opened: f64) -> Result<(), String> {
         });
     let last = last_us / 1_000_000.0;
     let wanted = WATCHES as u64;
-    if walks < wanted || (walks == wanted && last + 1.0 > window_opened) {
+    if walks < wanted || (walks == wanted && last + START_MARGIN_SECS > window_opened) {
         return Err(format!(
             "the engine was still starting when the idle window opened after \
              {window_opened:.1} s: {walks} of {wanted} walks done, the last after {last:.1} s"
@@ -1823,10 +1843,10 @@ mod tests {
             ]})
         };
         assert!(super::check_started(&walks(10, 12_350_000), 30.0).is_ok());
-        assert!(super::check_started(&walks(10, 29_000_000), 30.0).is_ok());
-        let late = super::check_started(&walks(10, 29_100_000), 30.0).unwrap_err();
+        assert!(super::check_started(&walks(10, 25_000_000), 30.0).is_ok());
+        let late = super::check_started(&walks(10, 25_100_000), 30.0).unwrap_err();
         assert!(
-            late.contains("10 of 10 walks done, the last after 29.1 s"),
+            late.contains("10 of 10 walks done, the last after 25.1 s"),
             "{late}"
         );
         assert!(super::check_started(&walks(9, 1_000_000), 30.0).is_err());
@@ -1907,7 +1927,12 @@ mod tests {
         assert_eq!(same.cpu_note, "; A/B 210.0 M cycles, base 200.0 M");
         let slow = super::startup_ab(&[run(150.0, 62.5, Some(300e6)); 3], &base).unwrap();
         assert_eq!((slow.ready, slow.cpu), (Verdict::Fail, Verdict::Fail));
-        assert!(super::startup_ab(&[run(100.0, 62.5, None); 3], &base).is_err());
+        // An older base has no cycles: its CPU row is not judged.
+        let old = [run(60.0, 62.5, None); 3];
+        let ab = super::startup_ab(&base, &old).unwrap();
+        assert_eq!((ab.ready, ab.cpu), (Verdict::Fail, Verdict::Report));
+        assert!(ab.cpu_note.contains("not compared"));
+        assert!(super::startup_ab(&old, &base).is_err());
         assert!(super::startup_ab(&[], &base).is_err());
     }
 
