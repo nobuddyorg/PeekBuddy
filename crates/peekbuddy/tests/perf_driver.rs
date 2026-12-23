@@ -1137,9 +1137,18 @@ fn high_rate() {
     let began = Instant::now();
     let changes = change_times(&root, rate, seconds);
     let took = began.elapsed().as_secs_f64();
-    // Until the log stands still.
+    // Until the log stands still and the spill file is replayed. A slow disk
+    // can hold a commit for longer than the quiet time, and an engine that
+    // quits leaves its backlog in the file for the next start: those rows are
+    // late, not lost (#784).
+    let spill = data.join("spill").join("spill.bin");
+    let deadline = Instant::now() + Duration::from_mins(10);
     let (mut last, mut since) = (engine::newest_id(&data), Instant::now());
-    while since.elapsed() < Duration::from_secs(3) {
+    while spill.exists() || since.elapsed() < Duration::from_secs(3) {
+        assert!(
+            Instant::now() < deadline,
+            "the spill file was not replayed in 10 minutes"
+        );
         std::thread::sleep(Duration::from_millis(50));
         let now = engine::newest_id(&data);
         if now != last {
@@ -1154,6 +1163,10 @@ fn high_rate() {
     sampler.join().unwrap();
     let _ = second.stop();
     quit(window, &mut engine.child.0);
+    assert!(
+        !spill.exists(),
+        "rows were left in the spill file: the log cannot be judged"
+    );
     let rows = engine::all_rows(&data);
     let gaps = rows.iter().filter(|row| row.kind.is_gap()).count();
     let mut logged: HashMap<String, u64> = HashMap::new();
