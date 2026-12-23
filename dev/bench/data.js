@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798016775884,
+  "lastUpdate": 1798016958104,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -5453,6 +5453,138 @@ window.BENCHMARK_DATA = {
           {
             "name": "viewer/scroll_frame_p99",
             "value": 294200,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "c641770eaa96d6f222f297c093a0bcadd37ecdd4",
+          "message": "fix: clear the osv findings of Scorecard (#781)\n\nBump serde_json to 1.0.157 in the fuzz and spike lockfiles\n(RUSTSEC-2026-0649, -0650, -0659) and give osv-scanner the\nsame ignore list as cargo audit for the zvariant notices.\n\nCo-authored-by: Matthias Eggert <dem.matze@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-19T16:32:00Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/c641770eaa96d6f222f297c093a0bcadd37ecdd4"
+        },
+        "date": 1798016954627,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "filter/eval_6_long_names",
+            "value": 1423.7804300899172,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/eval_6_names",
+            "value": 899.7415101292576,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/mark_6_names",
+            "value": 939.6551855695288,
+            "unit": "ns"
+          },
+          {
+            "name": "metrics/process_list_300",
+            "value": 719.7333006782783,
+            "unit": "ns"
+          },
+          {
+            "name": "name/fold_50_units",
+            "value": 34.68110495803319,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/extended/64kib",
+            "value": 3131.035026372807,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/full/64kib",
+            "value": 3204.1072140376755,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/plain/64kib",
+            "value": 5764.465884554396,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/counters_event",
+            "value": 0.31602419793355485,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/milestone_record",
+            "value": 4.9943716597786985,
+            "unit": "ns"
+          },
+          {
+            "name": "reconcile/walk_unchanged_2000",
+            "value": 1165012.6622244716,
+            "unit": "ns"
+          },
+          {
+            "name": "reparse/classify_8",
+            "value": 19.475962760659023,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_events_50_rules",
+            "value": 12428.624874387497,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_long_events_50_rules",
+            "value": 17271.15873352804,
+            "unit": "ns"
+          },
+          {
+            "name": "store/batch_insert_1000",
+            "value": 3344714.9553571427,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_hit_1000",
+            "value": 62711.501298498246,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_miss_1000",
+            "value": 3862464.0625,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/compact_scroll_frame_p95",
+            "value": 3181525,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_build_12800",
+            "value": 3722342.5,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_feed_200_on_12800",
+            "value": 868393.2738095238,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p95",
+            "value": 472925,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p99",
+            "value": 508475,
             "unit": "ns"
           }
         ]
