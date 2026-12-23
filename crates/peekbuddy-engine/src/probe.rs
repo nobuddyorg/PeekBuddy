@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use peekbuddy_core::perf::{CounterSnapshot, Milestone, MilestoneTable};
 
 /// `schemaVersion` of the document. Bump it with the schema.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// How many batch commits the engine remembers for latency joins.
 pub const COMMIT_RING_CAPACITY: usize = 4096;
@@ -34,6 +34,9 @@ pub struct Sample {
     pub kernel_ticks: u64,
     /// User CPU time in 100 ns ticks.
     pub user_ticks: u64,
+    /// CPU cycles of all threads. The ticks come in steps of 15.6 ms, these
+    /// do not; they compare only on the same machine.
+    pub cycles: u64,
     /// Open handles.
     pub handles: u64,
     /// GDI objects.
@@ -162,7 +165,7 @@ fn sample_json(out: &mut String, sample: &Sample) {
     let _ = write!(
         out,
         "{{\"atUs\":{},\"privateBytes\":{},\"workingSet\":{},\"peakWorkingSet\":{},\
-         \"pageFaults\":{},\"kernelTicks\":{},\"userTicks\":{},\"handles\":{},\
+         \"pageFaults\":{},\"kernelTicks\":{},\"userTicks\":{},\"cycles\":{},\"handles\":{},\
          \"gdiObjects\":{},\"userObjects\":{},\"contextSwitches\":{switches},\
          \"readBytes\":{},\"writeBytes\":{},\"readOps\":{},\"writeOps\":{}}}",
         sample.at_us,
@@ -172,6 +175,7 @@ fn sample_json(out: &mut String, sample: &Sample) {
         sample.page_faults,
         sample.kernel_ticks,
         sample.user_ticks,
+        sample.cycles,
         sample.handles,
         sample.gdi_objects,
         sample.user_objects,
@@ -253,6 +257,7 @@ mod tests {
             page_faults: seed + 4,
             kernel_ticks: seed + 5,
             user_ticks: seed + 6,
+            cycles: seed + 15,
             handles: seed + 7,
             gdi_objects: seed + 8,
             user_objects: seed + 9,
@@ -325,7 +330,7 @@ mod tests {
         assert!(json.ends_with("}\n"));
         assert_eq!(json.matches('\n').count(), 1);
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["schemaVersion"], 1);
+        assert_eq!(value["schemaVersion"], 2);
         assert_eq!(
             value["samples"]["end"]["contextSwitches"],
             serde_json::Value::Null

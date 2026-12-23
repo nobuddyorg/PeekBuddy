@@ -361,18 +361,23 @@ pub fn build_with(
     Ok(executables(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// Environment variables of a bench run.
+pub type Env = Vec<(&'static str, std::ffi::OsString)>;
+
 /// One criterion round of every executable; returns the medians by id.
 pub fn round(
     exes: &[PathBuf],
     source: &Path,
     home: &Path,
     filter: Option<&str>,
+    env: &[(&'static str, std::ffi::OsString)],
 ) -> Result<BTreeMap<String, f64>, String> {
     for exe in exes {
         let mut command = Command::new(exe);
         command
             .current_dir(source)
             .env("CRITERION_HOME", home)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .args(CRITERION_ARGS);
         if let Some(filter) = filter {
             // The ids of the history are the directory names of criterion,
@@ -397,6 +402,125 @@ pub struct Measured {
     pub out: PathBuf,
 }
 
+/// The medians of a bench by round, by bench id.
+pub type Samples = BTreeMap<String, Vec<f64>>;
+
+/// The benches of a base revision and of the working tree, built.
+#[derive(Debug)]
+pub struct Sides {
+    base_rev: String,
+    here: PathBuf,
+    base_src: PathBuf,
+    /// Where the run keeps its files (`target/bench-ab`).
+    pub out: PathBuf,
+    base_exes: Vec<PathBuf>,
+    head_exes: Vec<PathBuf>,
+}
+
+impl Sides {
+    /// Builds the benches of `base_rev` (`None`: the merge base with
+    /// `origin/main`), in a worktree of its own, and of the working tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a failed git or cargo step.
+    pub fn build(base_rev: Option<&str>) -> Result<Self, String> {
+        let out = PathBuf::from("target").join("bench-ab");
+        let base_src = out.join("base-src");
+        let base_rev = match base_rev {
+            Some(rev) => rev.to_owned(),
+            None => run_checked(Command::new("git").args(["merge-base", "origin/main", "HEAD"]))?
+                .trim()
+                .to_owned(),
+        };
+        // A fresh worktree of the base revision next to the working tree.
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&base_src)
+            .output();
+        run_checked(
+            Command::new("git")
+                .args(["worktree", "add", "--detach"])
+                .arg(&base_src)
+                .arg(&base_rev),
+        )?;
+        let base_src = std::fs::canonicalize(&base_src).map_err(|e| e.to_string())?;
+        let here = std::env::current_dir().map_err(|e| e.to_string())?;
+        let out = here.join(&out);
+        let base_exes = build(&base_src, &out.join("base-target"))?;
+        let head_exes = build(&here, &out.join("head-target"))?;
+        Ok(Self {
+            base_rev,
+            here,
+            base_src,
+            out,
+            base_exes,
+            head_exes,
+        })
+    }
+
+    /// Keeps only the executables of the bench target `name`.
+    pub fn only(&mut self, name: &str) {
+        for exes in [&mut self.base_exes, &mut self.head_exes] {
+            exes.retain(|exe| is_target(exe, name));
+        }
+    }
+
+    /// Runs both sides in alternating rounds, optionally only the benches
+    /// `filter` matches; `env` gives the variables of a side (`base` or
+    /// `head`). Returns the samples of the base and of the head.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of a failed bench step.
+    pub fn run(
+        &self,
+        rounds: usize,
+        filter: Option<&str>,
+        env: &dyn Fn(&str) -> Env,
+    ) -> Result<(Samples, Samples), String> {
+        let (mut base, mut head) = (Samples::new(), Samples::new());
+        for index in 0..rounds {
+            // Alternate which side goes first so drift hits both alike.
+            let order = if index % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for is_head in order {
+                let (exes, source, side, samples) = if is_head {
+                    (&self.head_exes, &self.here, "head", &mut head)
+                } else {
+                    (&self.base_exes, &self.base_src, "base", &mut base)
+                };
+                let home = self.out.join("rounds").join(side).join(index.to_string());
+                let _ = std::fs::remove_dir_all(&home);
+                for (id, median) in round(exes, source, &home, filter, &env(side))? {
+                    samples.entry(id).or_default().push(median);
+                }
+            }
+        }
+        Ok((base, head))
+    }
+
+    /// Removes the worktree of the base.
+    pub fn remove_worktree(&self) {
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.base_src)
+            .output();
+    }
+}
+
+/// Whether `exe` is an executable of the bench target `name`: cargo appends
+/// a dash and a hash.
+fn is_target(exe: &Path, name: &str) -> bool {
+    exe.file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .is_some_and(|(target, _)| target == name)
+}
+
 /// Builds the benches of `base_rev` (`None`: the merge base with
 /// `origin/main`) and of the working tree and runs them in alternating
 /// rounds, optionally only the benches `filter` matches.
@@ -409,62 +533,14 @@ pub fn measure(
     rounds: usize,
     filter: Option<&str>,
 ) -> Result<Measured, String> {
-    let out = PathBuf::from("target").join("bench-ab");
-    let base_src = out.join("base-src");
-    let base_rev = match base_rev {
-        Some(rev) => rev.to_owned(),
-        None => run_checked(Command::new("git").args(["merge-base", "origin/main", "HEAD"]))?
-            .trim()
-            .to_owned(),
-    };
-    // A fresh worktree of the base revision next to the working tree.
-    let _ = Command::new("git")
-        .args(["worktree", "remove", "--force"])
-        .arg(&base_src)
-        .output();
-    run_checked(
-        Command::new("git")
-            .args(["worktree", "add", "--detach"])
-            .arg(&base_src)
-            .arg(&base_rev),
-    )?;
-    let base_src = std::fs::canonicalize(&base_src).map_err(|e| e.to_string())?;
-    let here = std::env::current_dir().map_err(|e| e.to_string())?;
-    let out = here.join(&out);
-    let base_exes = build(&base_src, &out.join("base-target"))?;
-    let head_exes = build(&here, &out.join("head-target"))?;
-
-    let mut base: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut head: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for index in 0..rounds {
-        // Alternate which side goes first so drift hits both alike.
-        let order = if index % 2 == 0 {
-            [false, true]
-        } else {
-            [true, false]
-        };
-        for is_head in order {
-            let (exes, source, side, samples) = if is_head {
-                (&head_exes, &here, "head", &mut head)
-            } else {
-                (&base_exes, &base_src, "base", &mut base)
-            };
-            let home = out.join("rounds").join(side).join(index.to_string());
-            let _ = std::fs::remove_dir_all(&home);
-            for (id, median) in round(exes, source, &home, filter)? {
-                samples.entry(id).or_default().push(median);
-            }
-        }
-    }
-    let _ = Command::new("git")
-        .args(["worktree", "remove", "--force"])
-        .arg(&base_src)
-        .output();
+    let sides = Sides::build(base_rev)?;
+    let (base, head) = sides.run(rounds, filter, &|_| Env::new())?;
+    sides.remove_worktree();
     Ok(Measured {
-        base_rev,
+        base_rev: sides.base_rev,
         base,
         head,
-        out,
+        out: sides.out,
     })
 }
 
@@ -655,6 +731,16 @@ mod tests {
             executables(json),
             [std::path::PathBuf::from("/t/hot_paths-1")]
         );
+    }
+
+    #[test]
+    fn an_executable_belongs_to_the_target_before_its_hash() {
+        let is = |exe: &str| super::is_target(std::path::Path::new(exe), "query");
+        assert!(is("/t/release/deps/query-0a1b2c"));
+        assert!(is("query-0a1b2c.exe"));
+        assert!(!is("/t/query_other-0a1b2c"));
+        assert!(!is("/t/viewer-query-0a1b2c"));
+        assert!(!is("/t/query"));
     }
 
     #[test]

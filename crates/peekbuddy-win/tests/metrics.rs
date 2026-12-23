@@ -8,6 +8,7 @@ use std::hint::black_box;
 use std::os::windows::io::AsHandle as _;
 use std::time::{Duration, Instant};
 
+use peekbuddy_win::metrics::process_list::switches_since;
 use peekbuddy_win::metrics::{
     ContextSwitches, arch, cpu_times, current_process, cycle_time, gui_objects, handle_count, io,
     memory, open_process,
@@ -106,6 +107,32 @@ fn context_switches_grow_with_sleeps() {
     // Each sleep blocks the thread, so it is switched in again afterwards.
     assert!(after >= before + 20, "context switches {before} -> {after}");
     assert_eq!(sampler.sample(u32::MAX - 3), None);
+}
+
+#[test]
+fn the_threads_of_a_process_have_ids_and_creation_times() {
+    let mut sampler = ContextSwitches::new();
+    let pid = std::process::id();
+    let first = sampler.threads(pid).unwrap();
+    assert!(first.iter().all(|thread| thread.id > 0));
+    assert!(first.iter().all(|thread| thread.created > 0));
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let sleeper = std::thread::spawn(move || {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = stopped.recv();
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let last = sampler.threads(pid).unwrap();
+    let new: Vec<_> = switches_since(&first, &last)
+        .into_iter()
+        .filter(|thread| first.iter().all(|other| other.id != thread.id))
+        .collect();
+    drop(stop);
+    sleeper.join().unwrap();
+    assert!(new.iter().any(|thread| thread.switches >= 20), "{new:?}");
+    assert_eq!(sampler.threads(u32::MAX - 3), None);
 }
 
 #[test]

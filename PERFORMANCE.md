@@ -204,10 +204,10 @@ never from a timer.
 `peekbuddy --perf-probe <seconds> [--perf-probe-out <file>] [--data-dir <dir>]`
 (#24, #161) starts the engine without a viewer, waits for "engine ready", stays
 up with one one-shot exit timer and no other timer, then prints one JSON
-document (schema `perf/probe.schema.json`, `schemaVersion` 1): the milestone
+document (schema `perf/probe.schema.json`, `schemaVersion` 2): the milestone
 table, a process sample at ready and one at exit (Private Bytes and Working
-Set separate, CPU ticks, handles, GDI and USER objects, context switches,
-I/O), the counters and the bounded ring of batch commits (empty until the
+Set separate, CPU ticks and cycles, handles, GDI and USER objects, context
+switches, I/O), the counters and the bounded ring of batch commits (empty until the
 writer exists, #52). `--perf-probe 0` exits right after ready, for hyperfine.
 Output goes to a redirected stdout, to the parent console, or to the file;
 started from Explorer only the file is reachable. `peekbuddy --diagnostics
@@ -225,7 +225,7 @@ engine from outside without waking it:
 | `working_set`, `peak_working_set` | same | include shared pages |
 | `page_faults` | same | soft and hard |
 | `creation`, `kernel`, `user` | `GetProcessTimes` | 100 ns ticks |
-| cycles | `QueryProcessCycleTime` | same machine and frequency state only |
+| cycles | `QueryProcessCycleTime` | same machine and frequency state only; what the A/B of `engine.startup.cpu` compares, since `kernel` and `user` count whole ticks of 15.6 ms |
 | handles | `GetProcessHandleCount` | `engine.handles.stable` |
 | GDI / USER objects | `GetGuiResources` | |
 | I/O bytes and operations | `GetProcessIoCounters` | `engine.startup.disk_read` |
@@ -233,8 +233,9 @@ engine from outside without waking it:
 | architecture | `IsWow64Process2` + build target | emulated processes give meaningless numbers |
 
 Context switches stand in for wakes (`engine.idle.wakes`): every wake is at
-least one switch-in, so the count is an upper bound on wakes. PDH is banned
-(`cargo xtask check-deps`).
+least one switch-in. The harness takes the difference per thread, so a thread
+that ends does not take its count off the others; what it did itself in the
+window is not counted. PDH is banned (`cargo xtask check-deps`).
 
 Recording a trace: `wpr -start perf\peekbuddy.wprp!PeekBuddy.Light -filemode`,
 run PeekBuddy, `wpr -stop out.etl`, open in WPA.
@@ -347,7 +348,7 @@ failure.
 | Scenario | How it measures | Budget rows |
 | --- | --- | --- |
 | startup | `--perf-probe 0` ten times after three warm-up runs; ready time, CPU and bytes read from the probe sample at `EngineReady` | `engine.ready.warm`, `engine.startup.cpu`, `engine.startup.disk_read` |
-| idle | `--perf-probe <idle-secs>`; CPU and context switches sampled from outside the process after a settle period and before the exit timer, memory and handles from the probe's closing sample | `engine.idle.cpu`, `engine.idle.wakes`, `engine.private_bytes.idle` |
+| idle | `--perf-probe`; CPU and context switches sampled from outside the process for `--idle-secs`, which begin 30 s after the start (120 s for runs of ten minutes and more) and end before the exit timer; memory and handles from the probe's closing sample. A run whose first walks were not over when the window opened is refused | `engine.idle.cpu`, `engine.idle.wakes`, `engine.private_bytes.idle` |
 | ingest | `crates/peekbuddy/tests/perf_driver.rs::ingest` starts the exe on a watched tree and runs the churn profiles `burst-100k`, `sustained-20k` and `latency-10k` (#25); the ledger gives the achieved rate, the comparator the undetected loss, a 5 ms poller of the log the time from the end of an operation to its row being durable, and a sampler the peak private bytes | `ingest.sustained`, `ingest.undetected_loss`, `event.latency.p50`, `event.latency.p99`, `engine.private_bytes.burst` (from `latency-10k` and `burst-100k`), `capture.rearm_latency` (from the engine log of `latency-10k`) |
 | handles | `perf_driver.rs::handles` pauses and resumes all watches over the pipe three times with churn in between and reads `GetProcessHandleCount` after each cycle | `engine.handles.stable` |
 | endurance | `perf_driver.rs::endurance` keeps the exe under a steady load for `PEEKBUDDY_PERF_SECONDS` (600; the nightly 3,000): file operations over a fixed set of names, bursts, pauses. Every cache is full after the warm-up, so what still grows is a leak. Not part of `all` | `engine.endurance.private_bytes`, `engine.endurance.handles`, `engine.endurance.cpu` |
@@ -364,7 +365,8 @@ viewer rows wait for phase 2).
 Gating follows F11: deterministic rows (`engine.idle.wakes`,
 `ingest.undetected_loss`, `engine.handles.stable`) are strict; timing rows only
 report an absolute number and are decided by `--ab`, which alternates base and
-head runs and compares medians (warn +15 %, fail +50 %); resource rows are
+head runs and compares medians (warn +15 %, fail +50 %; the startup rows take
+twice as many runs again when they fail, and all of them decide); resource rows are
 reported, except the ones whose hosted numbers leave room to their limit
 (`engine.private_bytes.idle`, `engine.private_bytes.burst`,
 `engine.startup.disk_read`, the viewer's memory growth, the endurance and
@@ -456,8 +458,12 @@ history (`dev/bench/data.js`). More than +25 % is an alert; with fewer than 3
 earlier points there is no baseline yet. The nightly job `bench trend
 (windows x64)` publishes the medians to gh-pages with github-action-benchmark
 1.22.2 (charts under `dev/bench/`; its own previous-point alert is off). An
-alert fails the job, so the nightly `report` job opens or updates the
-`nightly: bench-trend failing` issue with the run's table. The first run
+alert is measured again with `--confirm-base <rev>`: base and head in turn on
+the same runner, and only a bench that is more than 15 % slower there keeps
+it. The nightly `query bench` job judges its points the same way (`--points`),
+one log at a time. An alert that stays fails the job, so the nightly `report`
+job opens or updates the `nightly: bench-trend failing` issue with the run's
+table. The first run
 creates the `gh-pages` branch; GitHub Pages must be turned on for it to show
 the charts (owner setting).
 

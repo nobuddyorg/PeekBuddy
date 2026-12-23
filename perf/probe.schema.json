@@ -17,7 +17,7 @@
     "batchCommits"
   ],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "const": 2 },
     "role": { "const": "engine" },
     "version": { "type": "string" },
     "arch": { "enum": ["x86_64", "aarch64"] },
@@ -107,6 +107,7 @@
         "pageFaults",
         "kernelTicks",
         "userTicks",
+        "cycles",
         "handles",
         "gdiObjects",
         "userObjects",
@@ -124,6 +125,7 @@
         "pageFaults": { "type": "integer", "minimum": 0 },
         "kernelTicks": { "type": "integer", "minimum": 0 },
         "userTicks": { "type": "integer", "minimum": 0 },
+        "cycles": { "type": "integer", "minimum": 0 },
         "handles": { "type": "integer", "minimum": 0 },
         "gdiObjects": { "type": "integer", "minimum": 0 },
         "userObjects": { "type": "integer", "minimum": 0 },

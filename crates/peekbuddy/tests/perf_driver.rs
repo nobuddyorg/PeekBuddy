@@ -308,6 +308,38 @@ fn latencies_of(outcome: &peekbuddy_churn::exec::Outcome, sightings: &Sightings)
     }
 }
 
+/// Waits until the log stood still for `quiet` and the spill file is replayed;
+/// returns for how long it stood still. A slow disk can hold a commit for
+/// longer than the quiet time, and an engine that quits leaves its backlog in
+/// the file for the next start: those rows are late, not lost (#784).
+fn wait_until_replayed(data: &Path, quiet: Duration) -> Duration {
+    let spill = data.join("spill").join("spill.bin");
+    let deadline = Instant::now() + Duration::from_mins(10);
+    let (mut last, mut since) = (engine::newest_id(data), Instant::now());
+    while spill.exists() || since.elapsed() < quiet {
+        assert!(
+            Instant::now() < deadline,
+            "the spill file was not replayed in 10 minutes"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let now = engine::newest_id(data);
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+    }
+    since.elapsed()
+}
+
+/// A log whose engine left rows in the spill file cannot be judged: they are
+/// written at the next start.
+fn assert_nothing_spilled(data: &Path) {
+    assert!(
+        !data.join("spill").join("spill.bin").exists(),
+        "rows were left in the spill file: the log cannot be judged"
+    );
+}
+
 #[test]
 #[ignore = "run by `cargo xtask perf --scenario ingest`"]
 fn ingest() {
@@ -348,7 +380,7 @@ fn ingest() {
     let outcome = run(&config, |_| (WinTarget::new(&root), WinClock::new()));
     let churn_seconds = started.elapsed().as_secs_f64();
     let settling = Instant::now();
-    wait_until_settled(&data, Duration::from_secs(5));
+    wait_until_replayed(&data, Duration::from_secs(5));
     let settle_seconds = settling.elapsed().as_secs_f64();
     stop.store(true, Ordering::Release);
     let probes = poller.join().unwrap();
@@ -356,6 +388,7 @@ fn ingest() {
     let closing = Instant::now();
     quit_within(window, &mut engine.child.0, Duration::from_mins(15));
     let shutdown_seconds = closing.elapsed().as_secs_f64();
+    assert_nothing_spilled(&data);
     let sightings = sightings_of(&data, &root_units, &probes);
     // The commits of 100 ms and more the engine wrote to its log: what a
     // latency of that size is made of.
@@ -1137,36 +1170,15 @@ fn high_rate() {
     let began = Instant::now();
     let changes = change_times(&root, rate, seconds);
     let took = began.elapsed().as_secs_f64();
-    // Until the log stands still and the spill file is replayed. A slow disk
-    // can hold a commit for longer than the quiet time, and an engine that
-    // quits leaves its backlog in the file for the next start: those rows are
-    // late, not lost (#784).
-    let spill = data.join("spill").join("spill.bin");
-    let deadline = Instant::now() + Duration::from_mins(10);
-    let (mut last, mut since) = (engine::newest_id(&data), Instant::now());
-    while spill.exists() || since.elapsed() < Duration::from_secs(3) {
-        assert!(
-            Instant::now() < deadline,
-            "the spill file was not replayed in 10 minutes"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-        let now = engine::newest_id(&data);
-        if now != last {
-            last = now;
-            since = Instant::now();
-        }
-    }
-    let drained = began.elapsed().as_secs_f64() - took - since.elapsed().as_secs_f64();
+    let still = wait_until_replayed(&data, Duration::from_secs(3));
+    let drained = began.elapsed().as_secs_f64() - took - still.as_secs_f64();
     let cpu = ticks(metrics::cpu_times(process.as_handle()).unwrap()) - cpu;
     wait_until_settled(&data, Duration::from_secs(3));
     stop.store(true, Ordering::Release);
     sampler.join().unwrap();
     let _ = second.stop();
     quit(window, &mut engine.child.0);
-    assert!(
-        !spill.exists(),
-        "rows were left in the spill file: the log cannot be judged"
-    );
+    assert_nothing_spilled(&data);
     let rows = engine::all_rows(&data);
     let gaps = rows.iter().filter(|row| row.kind.is_gap()).count();
     let mut logged: HashMap<String, u64> = HashMap::new();
