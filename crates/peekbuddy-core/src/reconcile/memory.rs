@@ -104,6 +104,8 @@ impl MemoryTree {
 pub struct MemoryLive {
     /// The live rows since the last walk, oldest first.
     pub rows: Vec<(Vec<u16>, super::LiveRow)>,
+    /// The log cannot be read behind the rows.
+    pub unread: bool,
 }
 
 impl MemoryLive {
@@ -115,16 +117,26 @@ impl MemoryLive {
                 .into_iter()
                 .map(|path| (path, super::LiveRow::Created))
                 .collect(),
+            unread: false,
         }
     }
 }
 
 impl super::LiveLog for MemoryLive {
-    fn since_last_walk(&self, _root: u16, each: &mut dyn FnMut(&[u16], super::LiveRow) -> bool) {
+    fn since_last_walk(
+        &self,
+        _root: u16,
+        each: &mut dyn FnMut(&[u16], super::LiveRow) -> bool,
+    ) -> Result<(), super::LogUnread> {
         for (path, row) in &self.rows {
             if !each(path, *row) {
-                break;
+                return Ok(());
             }
+        }
+        if self.unread {
+            Err(super::LogUnread)
+        } else {
+            Ok(())
         }
     }
 }
@@ -287,6 +299,8 @@ pub struct Rows {
     pub rows: Vec<(Kind, Vec<u16>, Event)>,
     /// What [`RowOut::flush`] answers.
     pub durable: bool,
+    /// How many of the next flushes fail before `durable` counts.
+    pub failing: usize,
 }
 
 impl Rows {
@@ -296,6 +310,7 @@ impl Rows {
         Self {
             rows: Vec::new(),
             durable: true,
+            failing: 0,
         }
     }
 
@@ -332,7 +347,11 @@ impl RowOut for Rows {
         self.rows.push((event.kind, name.to_vec(), *event));
     }
 
-    fn flush(&mut self) -> bool {
+    fn flush(&mut self, _: &std::sync::atomic::AtomicBool) -> bool {
+        if let Some(left) = self.failing.checked_sub(1) {
+            self.failing = left;
+            return false;
+        }
         self.durable
     }
 }

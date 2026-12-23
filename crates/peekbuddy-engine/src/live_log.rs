@@ -7,13 +7,13 @@
 //! can tell. Nothing here is on the capture path: it runs on the reconcile
 //! thread and reads the segments through the same read API as the viewer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use peekbuddy_core::event::Kind;
 use peekbuddy_core::filter::KindSet;
-use peekbuddy_core::query::{CancelFlag, Direction, Filter, PageRequest, Row};
-use peekbuddy_core::reconcile::{LiveLog, LiveRow};
+use peekbuddy_core::query::{CancelFlag, Direction, Filter, Page, PageRequest, Row};
+use peekbuddy_core::reconcile::{LiveLog, LiveRow, LogUnread};
 use peekbuddy_store::read::Reader;
 
 use crate::reconciler::RootSpec;
@@ -28,11 +28,16 @@ const WALKS_LOOKED_AT: usize = 16;
 /// rows with a lower id can describe entries that were made after the walk had
 /// listed their directory.
 const START_SLACK: u64 = 100_000_000;
+/// How often a page is read before the lookup gives up, and the pause between
+/// two attempts: a segment can be busy for a moment.
+const READ_ATTEMPTS: u32 = 5;
+const READ_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The live rows of the segments in one data directory.
 #[derive(Debug)]
 pub struct StoreLiveLog {
     reader: Reader,
+    segments: PathBuf,
     roots: Mutex<Vec<(u16, Vec<u16>)>>,
 }
 
@@ -42,6 +47,7 @@ impl StoreLiveLog {
     pub fn new(segments: &Path, specs: &[RootSpec]) -> Self {
         Self {
             reader: Reader::new(segments),
+            segments: segments.to_path_buf(),
             roots: Mutex::new(
                 specs
                     .iter()
@@ -61,6 +67,25 @@ impl StoreLiveLog {
         roots.push((spec.root.0, spec.path.clone()));
     }
 
+    /// One page of the log. A segment that cannot be opened is an error here
+    /// as long as its file is there: only retention may take rows away.
+    fn page(&self, request: &PageRequest, cancel: &CancelFlag) -> Result<Page, LogUnread> {
+        retried(|| {
+            let page = self
+                .reader
+                .page(request, cancel)
+                .map_err(|error| error.to_string())?;
+            match page
+                .retired
+                .iter()
+                .find(|file| self.segments.join(file).exists())
+            {
+                Some(file) => Err(format!("{file} cannot be opened")),
+                None => Ok(page),
+            }
+        })
+    }
+
     /// The newest row of `kinds` older than `before` (the newest of all for
     /// `None`) that `accept` takes.
     ///
@@ -73,7 +98,7 @@ impl StoreLiveLog {
         before: Option<i64>,
         accept: impl Fn(&Row) -> bool,
         cancel: &CancelFlag,
-    ) -> Option<Row> {
+    ) -> Result<Option<Row>, LogUnread> {
         let filter = Filter {
             kinds: Some(KindSet::of(kinds)),
             root: Some(root.to_vec()),
@@ -88,14 +113,14 @@ impl StoreLiveLog {
                 direction: Direction::Older,
                 limit: WALKS_LOOKED_AT,
             };
-            let page = self.reader.page(&request, cancel).ok()?;
+            let page = self.page(&request, cancel)?;
             if let Some(row) = page.rows.iter().find(|row| accept(row)) {
-                return Some(row.clone());
+                return Ok(Some(row.clone()));
             }
             cursor = match page.resume {
                 Some(resume) => Some(resume),
                 None if page.more => page.oldest_id(),
-                None => return None,
+                None => return Ok(None),
             };
         }
     }
@@ -111,18 +136,25 @@ impl StoreLiveLog {
     /// start row is no bound either: it is written after live rows of events
     /// that came later than the start of the walk. A baseline can run for
     /// minutes on a large tree, so every row of the root counts.
-    fn last_finished_walk(&self, root: &[u16], cancel: &CancelFlag) -> Option<i64> {
+    fn last_finished_walk(
+        &self,
+        root: &[u16],
+        cancel: &CancelFlag,
+    ) -> Result<Option<i64>, LogUnread> {
         // `raw_mask` 1 on a finish row: the walk was cancelled and rolled
         // back, so the snapshot is older than that row.
-        let end = self.newest_row(
+        let Some(end) = self.newest_row(
             root,
             &[Kind::ReconcileFinished, Kind::BaselineEstablished],
             None,
             |row| !(row.kind == Kind::ReconcileFinished && row.raw_mask == 1),
             cancel,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         if end.kind != Kind::ReconcileFinished {
-            return Some(0);
+            return Ok(Some(0));
         }
         // Walks of a root do not overlap: the newest start before the finish
         // is its own.
@@ -132,13 +164,33 @@ impl StoreLiveLog {
             Some(end.id),
             |_| true,
             cancel,
-        );
+        )?;
         let from = start.unwrap_or(end);
-        let before = self
-            .reader
-            .id_before(from.ts.saturating_sub(START_SLACK))
-            .unwrap_or(from.id);
-        Some(before.min(from.id))
+        let before = retried(|| {
+            self.reader
+                .id_before(from.ts.saturating_sub(START_SLACK))
+                .map_err(|error| error.to_string())
+        })?;
+        Ok(Some(before.min(from.id)))
+    }
+}
+
+/// Reads until it works, [`READ_ATTEMPTS`] times at most; the last error goes
+/// to the engine log.
+fn retried<T>(mut read: impl FnMut() -> Result<T, String>) -> Result<T, LogUnread> {
+    let mut attempt = 1;
+    loop {
+        match read() {
+            Ok(value) => return Ok(value),
+            Err(_) if attempt < READ_ATTEMPTS => std::thread::sleep(READ_PAUSE),
+            Err(error) => {
+                crate::instrument::log(&format!(
+                    "reconcile: the log could not be read back: {error}"
+                ));
+                return Err(LogUnread);
+            }
+        }
+        attempt += 1;
     }
 }
 
@@ -169,7 +221,11 @@ fn plain(root: &[u16]) -> &[u16] {
 }
 
 impl LiveLog for StoreLiveLog {
-    fn since_last_walk(&self, root: u16, each: &mut dyn FnMut(&[u16], LiveRow) -> bool) {
+    fn since_last_walk(
+        &self,
+        root: u16,
+        each: &mut dyn FnMut(&[u16], LiveRow) -> bool,
+    ) -> Result<(), LogUnread> {
         let Some(root_path) = self
             .roots
             .lock()
@@ -178,12 +234,12 @@ impl LiveLog for StoreLiveLog {
             .find(|(index, _)| *index == root)
             .map(|(_, path)| path.clone())
         else {
-            return;
+            return Ok(());
         };
         let root_path = &root_path;
         let cancel = CancelFlag::new();
-        let Some(after) = self.last_finished_walk(root_path, &cancel) else {
-            return;
+        let Some(after) = self.last_finished_walk(root_path, &cancel)? else {
+            return Ok(());
         };
         let top = plain(root_path);
         let filter = Filter {
@@ -211,9 +267,7 @@ impl LiveLog for StoreLiveLog {
                 direction: Direction::Newer,
                 limit: PAGE,
             };
-            let Ok(page) = self.reader.page(&request, &cancel) else {
-                return;
-            };
+            let page = self.page(&request, &cancel)?;
             // A page is newest first; the walk wants oldest first.
             for row in page.rows.iter().rev() {
                 let live = match row.kind {
@@ -223,7 +277,7 @@ impl LiveLog for StoreLiveLog {
                 if let Some(below) = relative(&row.path, top)
                     && !each(below, live)
                 {
-                    return;
+                    return Ok(());
                 }
             }
             if let Some(resume) = page.resume {
@@ -232,7 +286,7 @@ impl LiveLog for StoreLiveLog {
             }
             cursor = page.newest_id();
             if !page.more || cursor.is_none() {
-                return;
+                return Ok(());
             }
         }
     }
@@ -244,7 +298,7 @@ mod tests {
     use std::sync::Arc;
 
     use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
-    use peekbuddy_core::reconcile::{LiveLog, LiveRow};
+    use peekbuddy_core::reconcile::{LiveLog, LiveRow, LogUnread};
     use peekbuddy_store::batch::Batch;
     use peekbuddy_store::retention::{Caps, NoViewer};
     use peekbuddy_store::segment::{DayFn, DayKey, Rotation};
@@ -409,7 +463,8 @@ mod tests {
                 names.push(String::from_utf16_lossy(below));
             }
             true
-        });
+        })
+        .unwrap();
         names
     }
 
@@ -506,8 +561,40 @@ mod tests {
         log.since_last_walk(0, &mut |below, _| {
             seen.push(String::from_utf16_lossy(below));
             seen.len() < 2
-        });
+        })
+        .unwrap();
         assert_eq!(seen, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_not_an_empty_one() {
+        use Kind::Created;
+        let dir = Dir::new("unread");
+        let log = store(
+            &dir,
+            &[(0, Kind::BaselineEstablished, 1, ""), (0, Created, 1, "a")],
+        );
+        let read = || log.since_last_walk(0, &mut |_, _| true);
+        let catalog = dir.0.join("catalog.db");
+        let away = dir.0.join("away");
+        // A directory of that name cannot be opened, and is still there.
+        std::fs::rename(&catalog, &away).unwrap();
+        std::fs::create_dir(&catalog).unwrap();
+        assert_eq!(read(), Err(LogUnread));
+        std::fs::remove_dir(&catalog).unwrap();
+        std::fs::rename(&away, &catalog).unwrap();
+        assert_eq!(read(), Ok(()));
+        let segment = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path != &catalog && path.extension().is_some_and(|e| e == "db"))
+            .unwrap();
+        std::fs::rename(&segment, &away).unwrap();
+        std::fs::create_dir(&segment).unwrap();
+        assert_eq!(read(), Err(LogUnread));
+        // Retention took it: there is nothing left to read.
+        std::fs::remove_dir(&segment).unwrap();
+        assert_eq!(read(), Ok(()));
     }
 
     #[test]

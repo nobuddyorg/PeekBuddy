@@ -290,9 +290,20 @@ fn an_overflow_makes_the_diff_incomplete_until_a_reconcile_covers_it() {
     let set = changes(dir.path(), 0);
     assert!(set.summary.incomplete());
     assert_eq!(set.summary.gaps.len(), 1);
-    writer
-        .write(&[batch(&[(12, Kind::ReconcileFinished, "", 0)])], &[])
-        .unwrap();
+    // `raw_mask` 1: the walk was given up and runs again; 2: it did without
+    // a part of the log that cannot be read.
+    let finished = |ts, raw_mask| {
+        let mut rows = Batch::standard();
+        let mut row = event(ts, Kind::ReconcileFinished, 0);
+        row.raw_mask = raw_mask;
+        rows.push(row, &[]).unwrap();
+        rows
+    };
+    for raw_mask in [1, 2] {
+        writer.write(&[finished(12, raw_mask)], &[]).unwrap();
+        assert!(changes(dir.path(), 0).summary.incomplete());
+    }
+    writer.write(&[finished(13, 0)], &[]).unwrap();
     let set = changes(dir.path(), 0);
     assert!(!set.summary.incomplete());
     assert!(set.summary.gaps.iter().all(|g| g.reconciled));

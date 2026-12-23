@@ -124,7 +124,7 @@ pub enum Reason {
     ReconcileStarted = 6,
     /// A reconcile finished.
     ReconcileDone = 7,
-    /// A reconcile was cancelled.
+    /// A reconcile was cancelled, or its rows did not become durable.
     ReconcileCancelled = 8,
     /// The user paused the watch.
     UserPause = 9,
@@ -200,7 +200,7 @@ pub enum Signal {
     ReconcileStarted,
     /// A reconcile finished.
     ReconcileDone,
-    /// A reconcile was cancelled.
+    /// A reconcile was cancelled, or its rows did not become durable.
     ReconcileCancelled,
     /// The user paused the watch.
     UserPause,
@@ -538,9 +538,16 @@ impl Machine {
                 }
             }
             Signal::ReconcileCancelled => {
-                if state == Reconciling {
-                    out.push(Action::Reconcile(None));
-                    self.go(Overflowed, Reason::ReconcileCancelled, &mut out);
+                match state {
+                    // The walk of an engine start runs while the watch is
+                    // live already.
+                    Reconciling | Restored | Live => {
+                        out.push(Action::Reconcile(None));
+                        self.go(Overflowed, Reason::ReconcileCancelled, &mut out);
+                    }
+                    Suspended(Why::User) => self.reconcile_wanted = true,
+                    // Another walk is on its way, or the reopen asks for one.
+                    _ => {}
                 }
             }
             Signal::UserPause => {

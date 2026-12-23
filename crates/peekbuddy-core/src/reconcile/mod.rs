@@ -42,6 +42,7 @@ pub mod memory;
 pub mod walk;
 
 use std::cmp::Ordering;
+use std::sync::atomic::AtomicBool;
 
 use crate::event::Event;
 
@@ -234,8 +235,21 @@ pub trait LiveLog: std::fmt::Debug {
     /// every entry that live rows of `root` created, renamed to, deleted or
     /// renamed away since the last finished walk of it, with which of the
     /// two it was, oldest first, until `each` returns `false`.
-    fn since_last_walk(&self, root: u16, each: &mut dyn FnMut(&[u16], LiveRow) -> bool);
+    ///
+    /// # Errors
+    ///
+    /// [`LogUnread`] when a part of the log could not be read: `each` may
+    /// have missed entries.
+    fn since_last_walk(
+        &self,
+        root: u16,
+        each: &mut dyn FnMut(&[u16], LiveRow) -> bool,
+    ) -> Result<(), LogUnread>;
 }
+
+/// The live rows could not be read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogUnread;
 
 /// What a live row did to its path, for [`LiveLog::since_last_walk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,8 +361,9 @@ pub trait Snapshot {
 pub trait RowOut {
     /// Takes one row; `name` is the path relative to the root.
     fn row(&mut self, event: &Event, name: &[u16]);
-    /// Waits until the rows so far are durable; `false` when they are not.
-    fn flush(&mut self) -> bool;
+    /// Waits until the rows so far are durable; `false` when they are not, or
+    /// when `stop` was set meanwhile (they are still on their way then).
+    fn flush(&mut self, stop: &AtomicBool) -> bool;
 }
 
 #[cfg(test)]

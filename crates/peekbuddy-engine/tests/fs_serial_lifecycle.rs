@@ -8,6 +8,7 @@
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -139,7 +140,7 @@ impl RowOut for LogRows {
         self.0.add(event, name);
     }
 
-    fn flush(&mut self) -> bool {
+    fn flush(&mut self, _: &AtomicBool) -> bool {
         true
     }
 }

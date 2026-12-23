@@ -707,3 +707,92 @@ fn a_flush_does_not_return_early_for_a_newer_batch_that_was_lost() {
         "flushed {outcome:?}, {rows} rows of {target_rows} while a whole record waits for its commit"
     );
 }
+
+/// A disk that is slow but gets on is waited for, however long it takes.
+#[test]
+fn a_flush_goes_on_while_the_writer_does_and_ends_when_it_stalls_or_is_told_to() {
+    let dirs = Dirs::new("moving-flush");
+    let (slow, stuck) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut config = Config::new(dirs.spill());
+    let (s, k) = (Arc::clone(&slow), Arc::clone(&stuck));
+    config.hooks.before_commit = Some(Arc::new(move || {
+        if s.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        while k.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }));
+    let pipeline = Pipeline::start(open_writer(&dirs.db()), config).unwrap();
+    let producer = pipeline.producer();
+    // A commit takes 1,000 events, so this is ten commits or more.
+    for batch in 0..40 {
+        producer.push(sbatch(batch * 250 + 1, 250));
+    }
+    let stalled = Duration::from_millis(600);
+    let never = AtomicBool::new(false);
+    let began = Instant::now();
+    let flushed = producer.flush_while_moving(stalled, &never).unwrap();
+    assert_eq!((flushed.rows, flushed.lost_batches), (10_000, 0));
+    assert!(
+        began.elapsed() > stalled,
+        "the test has to outlast the limit"
+    );
+
+    slow.store(false, Ordering::Release);
+    stuck.store(true, Ordering::Release);
+    producer.push(sbatch(10_001, 1));
+    assert!(producer.flush_while_moving(stalled, &never).is_err());
+    let began = Instant::now();
+    let long = Duration::from_secs(60);
+    assert!(
+        producer
+            .flush_while_moving(long, &AtomicBool::new(true))
+            .is_err()
+    );
+    assert!(began.elapsed() < Duration::from_secs(5));
+    stuck.store(false, Ordering::Release);
+    assert_eq!(
+        producer.flush_while_moving(long, &never).unwrap().rows,
+        10_001
+    );
+}
+
+/// A watch that is added while the disk is full: its root was unknown to the
+/// writer for ever, and every row of it was lost.
+#[test]
+fn a_root_that_could_not_be_registered_is_tried_again() {
+    let dirs = Dirs::new("register-again");
+    let writer = open_writer(&dirs.db());
+    writer.set_query_only(true).unwrap();
+    let mut config = Config::new(dirs.spill());
+    // The disk has room again by the next commit.
+    config.hooks.before_attempt = Some(Arc::new(|writer: &Writer| {
+        writer.set_query_only(false).unwrap();
+    }));
+    let pipeline = Pipeline::start(writer, config).unwrap();
+    let producer = pipeline.producer();
+    producer.register_root(RootInfo {
+        idx: RootIdx(7),
+        vol: VolInfo {
+            guid: String::from("vol-7"),
+            serial: 7,
+            letter: None,
+            journal_id: None,
+        },
+        path: units(r"\\?\C:\late"),
+        recursive: true,
+    });
+    producer.push(sbatch(1, 1));
+    pipeline.flush(Duration::from_secs(10)).unwrap();
+    let mut batch = Batch::standard();
+    let mut late = event(2);
+    late.root = RootIdx(7);
+    batch.push(late, &units("late.txt")).unwrap();
+    producer.push(batch);
+    let flushed = pipeline.flush(Duration::from_secs(10)).unwrap();
+    assert_eq!((flushed.rows, flushed.lost_batches), (2, 0));
+}

@@ -43,7 +43,8 @@ stable, a rename degrades to delete and create.
 Every row has `source = Reconcile` and the path relative to the root. A walk
 is framed by `ReconcileStarted` (the gap that asked for it is in `raw_mask`,
 tag + 1) and `ReconcileFinished` (`size` entries scanned, `file_id` rows
-written, `src_ts` duration in 100 ns ticks; `raw_mask` 1 when cancelled).
+written, `src_ts` duration in 100 ns ticks; `raw_mask` 1 when cancelled or
+not durable, 2 when it did without a part of the log).
 
 ## The first walk
 
@@ -62,10 +63,20 @@ directory's listing plus the map of unmatched file ids used to pair renames.
 One walk is one transaction. After it commits, the WAL is checkpointed with
 `TRUNCATE`, and `journal_size_limit` is 4 MiB, so a baseline does not leave a
 WAL as large as the database behind (#669). The snapshot is committed only after the walk's
-rows are durable in the event store (`StoreRows::flush` waits for the writer
-and checks that no batch was lost). A cancelled walk and a walk whose rows
-are not durable roll back, so the snapshot never moves past the rows that
-explain it. A crash between the two commits replays a reconcile: rows can
+rows are durable in the event store: `StoreRows::flush` waits for the writer as
+long as it commits, gives up when it has committed nothing for 30 s, and checks
+that no batch was lost. A cancelled walk and a walk that failed roll back, so
+the snapshot never moves past the rows that explain it, and run again. A walk
+fails when its rows are not durable, when the snapshot cannot be read or
+written, or when the live rows cannot be read back (next section): a row that
+is not in the log would be missed (#594). The repeat waits until the store has
+caught up, and for a pause that starts at a second and doubles up to 5
+minutes; until then the watch shows its gap, and the other watches are walked.
+After five walks of a watch that could not read the log, the next one goes on
+without what cannot be read (`raw_mask` 2 in its finish row): a damaged segment
+does not heal. The finish row is
+written last, after the snapshot. A crash between the commits of the two
+databases replays a reconcile: rows can
 appear twice, never be missing.
 
 Names are exact UTF-16LE bytes and file ids 16 bytes, so lone surrogates and

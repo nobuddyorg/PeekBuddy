@@ -36,7 +36,7 @@ wire byte in bits 16 to 23. The codes are on disk and only ever appended.
 | 1 | armed | the first read was issued |
 | 2 | arm failed | the root could not be opened or watched |
 | 3, 4, 5 | overflow, ring full, parse error | a gap in the stream |
-| 6, 7, 8 | reconcile started, done, cancelled | the reconcile worker |
+| 6, 7, 8 | reconcile started, done, cancelled (or its rows not durable in time: it runs again) | the reconcile worker |
 | 9, 10 | user pause, user resume | the tray, the pipe, the settings |
 | 11, 12 | query remove, query remove failed | `CM_NOTIFY_ACTION_DEVICEQUERYREMOVE` and its failure |
 | 13 | device removed | remove pending or complete |

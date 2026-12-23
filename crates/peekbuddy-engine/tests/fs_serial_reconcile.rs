@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use peekbuddy_core::event::{Event, GapReason, Kind, RootIdx, VolIdx};
-use peekbuddy_core::reconcile::RowOut;
-use peekbuddy_engine::reconciler::{NoObserver, Reconciler, RootSpec};
+use peekbuddy_core::reconcile::{Depth, Listing, Meta, RowOut, Snapshot};
+use peekbuddy_engine::reconciler::{NoObserver, Observer, Reconciler, RootSpec};
 use peekbuddy_store::snapshot::SnapshotDb;
 use peekbuddy_win::io::path::to_long_path;
 
@@ -106,7 +106,7 @@ impl RowOut for Rows {
             .push((event.kind, String::from_utf16_lossy(name)));
     }
 
-    fn flush(&mut self) -> bool {
+    fn flush(&mut self, _: &AtomicBool) -> bool {
         true
     }
 }
@@ -148,7 +148,7 @@ fn spec(tree: &Path) -> RootSpec {
         root: ROOT,
         vol: VolIdx(0),
         path: to_long_path(&wide(tree)).unwrap(),
-        depth: peekbuddy_core::reconcile::Depth::Tree,
+        depth: Depth::Tree,
     }
 }
 
@@ -461,5 +461,128 @@ fn triggers_during_a_walk_become_one_follow_up() {
                 .iter()
                 .any(|(k, n)| *k == Kind::ReconciledCreated && n == "b.txt")
     );
+    reconciler.stop();
+}
+
+/// Whether each walk has to run again, as the lifecycle is told.
+#[derive(Default)]
+struct Seen(Mutex<Vec<bool>>);
+
+impl Observer for Seen {
+    fn started(&self, _: RootIdx) {}
+    fn finished(&self, _: RootIdx, again: bool) {
+        self.0.lock().unwrap().push(again);
+    }
+}
+
+/// #594: a walk whose rows did not become durable runs again once the store
+/// has caught up, and the lifecycle is told to ask for it.
+#[test]
+fn a_walk_whose_rows_were_not_durable_is_asked_for_again() {
+    struct Slow(Arc<Mutex<u32>>);
+    impl RowOut for Slow {
+        fn row(&mut self, _: &Event, _: &[u16]) {}
+        fn flush(&mut self, _: &AtomicBool) -> bool {
+            let mut calls = self.0.lock().unwrap();
+            *calls += 1;
+            // The walk and the first look before the next find the store
+            // behind.
+            *calls > 2
+        }
+    }
+    let scratch = Scratch::new("behind");
+    let tree = scratch.tree();
+    std::fs::write(tree.join("a.txt"), b"a").unwrap();
+    let calls = Arc::new(Mutex::new(0));
+    let seen = Arc::new(Seen::default());
+    let mut reconciler = Reconciler::start(
+        SnapshotDb::open(&scratch.db()).unwrap(),
+        Slow(Arc::clone(&calls)),
+        vec![spec(&tree)],
+        clock,
+        Arc::clone(&seen) as Arc<dyn Observer>,
+    )
+    .unwrap();
+    reconciler.trigger(ROOT, None);
+    assert!(reconciler.wait_idle(Duration::from_secs(30)));
+    assert_eq!(*seen.0.lock().unwrap(), [true]);
+    assert_eq!(*calls.lock().unwrap(), 1);
+    reconciler.trigger(ROOT, None);
+    assert!(reconciler.wait_idle(Duration::from_secs(30)));
+    assert_eq!(*seen.0.lock().unwrap(), [true, false]);
+    assert_eq!(*calls.lock().unwrap(), 4, "it waited for the store");
+    reconciler.stop();
+}
+
+/// A snapshot whose first commit fails, as on a full disk.
+struct FullOnce(SnapshotDb, bool);
+
+impl Snapshot for FullOnce {
+    type Error = String;
+
+    fn baseline(&mut self, root: u16) -> Result<Option<Depth>, String> {
+        self.0.baseline(root).map_err(|e| e.to_string())
+    }
+    fn set_baselined(&mut self, root: u16, depth: Depth) -> Result<(), String> {
+        self.0.set_baselined(root, depth).map_err(|e| e.to_string())
+    }
+    fn begin(&mut self) -> Result<(), String> {
+        self.0.begin().map_err(|e| e.to_string())
+    }
+    fn commit(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.1) {
+            return Err(String::from("the disk is full"));
+        }
+        self.0.commit().map_err(|e| e.to_string())
+    }
+    fn rollback(&mut self) {
+        self.0.rollback();
+    }
+    fn children(&mut self, root: u16, parent: i64, out: &mut Listing) -> Result<(), String> {
+        self.0
+            .children(root, parent, out)
+            .map_err(|e| e.to_string())
+    }
+    fn upsert(
+        &mut self,
+        root: u16,
+        parent: i64,
+        name: &[u16],
+        meta: &Meta,
+        existing: Option<i64>,
+    ) -> Result<i64, String> {
+        self.0
+            .upsert(root, parent, name, meta, existing)
+            .map_err(|e| e.to_string())
+    }
+    fn remove(&mut self, root: u16, id: i64) -> Result<(), String> {
+        self.0.remove(root, id).map_err(|e| e.to_string())
+    }
+}
+
+/// It counted as finished: the watch went live and nobody looked again.
+#[test]
+fn a_walk_whose_snapshot_failed_is_asked_for_again() {
+    let scratch = Scratch::new("snapshot-full");
+    let tree = scratch.tree();
+    std::fs::write(tree.join("a.txt"), b"a").unwrap();
+    let seen = Arc::new(Seen::default());
+    let rows = Rows {
+        log: Log::default(),
+        gate: Gate::new(true),
+    };
+    let mut reconciler = Reconciler::start(
+        FullOnce(SnapshotDb::open(&scratch.db()).unwrap(), true),
+        rows,
+        vec![spec(&tree)],
+        clock,
+        Arc::clone(&seen) as Arc<dyn Observer>,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        reconciler.trigger(ROOT, None);
+        assert!(reconciler.wait_idle(Duration::from_secs(30)));
+    }
+    assert_eq!(*seen.0.lock().unwrap(), [true, false]);
     reconciler.stop();
 }

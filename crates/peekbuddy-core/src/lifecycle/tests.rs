@@ -93,6 +93,22 @@ fn a_gap_is_overflowed_then_reconciling_then_live() {
     let out = m.signal(Signal::ReconcileCancelled);
     assert_eq!(m.state(), State::Overflowed);
     assert_eq!(actions(&out), [Action::Reconcile(None)]);
+    // So does the one of an engine start, which runs in a live watch.
+    let mut m = live();
+    let out = m.signal(Signal::ReconcileCancelled);
+    assert_eq!(m.state(), State::Overflowed);
+    assert_eq!(actions(&out), [Action::Reconcile(None)]);
+    // A gap in between has asked already.
+    assert_eq!(m.signal(Signal::ReconcileCancelled), Outcome::default());
+    // The one of a paused watch waits for the resume.
+    let mut m = live();
+    let _ = feed(&mut m, &[Signal::UserPause, Signal::ReconcileCancelled]);
+    assert_eq!(m.state(), State::Suspended(Why::User));
+    let out = m.signal(Signal::UserResume {
+        missed: 0,
+        lower_bound: false,
+    });
+    assert_eq!(actions(&out), [Action::Reconcile(None)]);
 }
 
 #[test]
