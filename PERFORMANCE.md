@@ -235,7 +235,11 @@ engine from outside without waking it:
 Context switches stand in for wakes (`engine.idle.wakes`): every wake is at
 least one switch-in. The harness takes the difference per thread, so a thread
 that ends does not take its count off the others; what it did itself in the
-window is not counted. PDH is banned (`cargo xtask check-deps`).
+window is not counted. The window is four minutes, or an hour in the nightly
+`idle 60 minutes`: Windows starts thread pool threads in any process now and
+then (91, 300 and 600 s after the start in the traces, 2 to 6 switches each
+time), and in a window of a minute one of those is over the limit, whatever
+the engine does. PDH is banned (`cargo xtask check-deps`).
 
 Recording a trace: `wpr -start perf\peekbuddy.wprp!PeekBuddy.Light -filemode`,
 run PeekBuddy, `wpr -stop out.etl`, open in WPA.
@@ -348,7 +352,7 @@ failure.
 | Scenario | How it measures | Budget rows |
 | --- | --- | --- |
 | startup | `--perf-probe 0` ten times after three warm-up runs; ready time, CPU and bytes read from the probe sample at `EngineReady` | `engine.ready.warm`, `engine.startup.cpu`, `engine.startup.disk_read` |
-| idle | `--perf-probe`; CPU and context switches sampled from outside the process for `--idle-secs`, which begin 30 s after the start (120 s for runs of ten minutes and more) and end before the exit timer; memory and handles from the probe's closing sample. A run whose first walks were not over when the window opened is refused | `engine.idle.cpu`, `engine.idle.wakes`, `engine.private_bytes.idle` |
+| idle | `--perf-probe`; CPU and context switches sampled from outside the process for `--idle-secs` (240), which begin 30 s after the start (120 s for runs of ten minutes and more) and end before the exit timer; memory and handles from the probe's closing sample. A run whose first walks were not over when the window opened is refused | `engine.idle.cpu`, `engine.idle.wakes`, `engine.private_bytes.idle` |
 | ingest | `crates/peekbuddy/tests/perf_driver.rs::ingest` starts the exe on a watched tree and runs the churn profiles `burst-100k`, `sustained-20k` and `latency-10k` (#25); the ledger gives the achieved rate, the comparator the undetected loss, a 5 ms poller of the log the time from the end of an operation to its row being durable, and a sampler the peak private bytes | `ingest.sustained`, `ingest.undetected_loss`, `event.latency.p50`, `event.latency.p99`, `engine.private_bytes.burst` (from `latency-10k` and `burst-100k`), `capture.rearm_latency` (from the engine log of `latency-10k`) |
 | handles | `perf_driver.rs::handles` pauses and resumes all watches over the pipe three times with churn in between and reads `GetProcessHandleCount` after each cycle | `engine.handles.stable` |
 | endurance | `perf_driver.rs::endurance` keeps the exe under a steady load for `PEEKBUDDY_PERF_SECONDS` (600; the nightly 3,000): file operations over a fixed set of names, bursts, pauses. Every cache is full after the warm-up, so what still grows is a leak. Not part of `all` | `engine.endurance.private_bytes`, `engine.endurance.handles`, `engine.endurance.cpu` |

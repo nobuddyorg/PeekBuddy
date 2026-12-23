@@ -127,13 +127,21 @@ struct Options {
     out: PathBuf,
 }
 
+/// The idle window unless `--idle-secs` says otherwise. Windows itself wakes a
+/// process now and then: the traces of the nightly idle hours show it start
+/// thread pool threads in the engine 91, 300 and 600 s after the start, for 2
+/// to 6 switches each time. In a window of a minute one such event is over
+/// the limit of 2 per minute; this one has room for two and still ends before
+/// the event at 300 s.
+const IDLE_SECS: u64 = 240;
+
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         scenario: Scenario::All,
         exe: PathBuf::from("target/release/peekbuddy.exe"),
         runs: 10,
         warmup: 3,
-        idle_secs: 60,
+        idle_secs: IDLE_SECS,
         ab_base: None,
         profiles: Vec::new(),
         expect_fail: None,
