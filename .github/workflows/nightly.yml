@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Nightly toolchain with Miri
-        run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+        run: rustup toolchain install nightly --profile minimal --component miri,rust-src --allow-downgrade
       - name: Miri (OS-independent crates)
         # Miri looks for UB, not for rare inputs: proptest-long covers depth.
         env:
@@ -270,10 +270,13 @@ jobs:
       - name: Beta toolchain
         run: rustup toolchain install beta --profile minimal --component clippy
       - run: cargo +beta clippy --workspace --all-targets --all-features --locked
+      # The tests run even when clippy fails: a new lint hid them for two nights.
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        if: ${{ !cancelled() }}
         with:
           tool: cargo-nextest@0.9.149
       - run: cargo +beta nextest run --workspace --profile ci --locked --no-tests=pass
+        if: ${{ !cancelled() }}
 
   fresh-deps:
     name: fresh dependencies
@@ -292,7 +295,13 @@ jobs:
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest@0.9.149
-      - run: cargo update
+      # A yanked version whose successor is younger than global-min-publish-age
+      # leaves `cargo update` without a candidate (13 nights in December 2026).
+      # Such a crate stays at its locked version, everything else is updated;
+      # the yank itself is what the audit workflow reports.
+      - name: cargo update
+        shell: bash
+        run: ./scripts/ci/fresh-deps-update.sh
       - run: cargo build --workspace --all-targets
       # nextest, not cargo test: the fs-serial group only exists under nextest.
       - run: cargo nextest run --workspace --profile ci --no-tests=pass

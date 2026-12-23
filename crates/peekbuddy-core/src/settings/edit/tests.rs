@@ -463,3 +463,52 @@ fn the_options_of_a_watch_change_and_bad_ones_change_nothing() {
         Err(Refusal::Unknown(String::from("other")))
     );
 }
+
+#[test]
+fn removing_a_watch_takes_it_out_of_the_rules_that_name_it() {
+    let rule = |name: &str, watches: &[&str]| crate::rules::Rule {
+        name: name.to_owned(),
+        watches: watches.iter().map(|id| (*id).to_owned()).collect(),
+        ..crate::rules::Rule::default()
+    };
+    let mut settings = settings_with(&[("a", r"C:\a", true), ("b", r"C:\b", true)]);
+    settings.rules = vec![
+        rule("only a", &["a"]),
+        rule("both", &["a", "b"]),
+        rule("only b", &["b"]),
+        rule("every", &[]),
+    ];
+    let removed = remove_watch(&mut settings, "a").unwrap();
+    assert!(!removed.rules.is_empty());
+    assert_eq!(removed.rules.deleted, ["only a"]);
+    assert_eq!(removed.rules.narrowed, ["both"]);
+    assert_eq!(
+        removed.rules.describe(),
+        "deletes the rule \"only a\" (it names only this watch); takes this watch out of the rule \"both\""
+    );
+    let left: Vec<_> = settings
+        .rules
+        .iter()
+        .map(|rule| (rule.name.as_str(), rule.watches.clone()))
+        .collect();
+    let b = || vec![String::from("b")];
+    assert_eq!(
+        left,
+        [("both", b()), ("only b", b()), ("every", Vec::new())]
+    );
+
+    settings.rules.retain(|rule| rule.watches.is_empty());
+    let removed = remove_watch(&mut settings, "b").unwrap();
+    assert!(removed.rules.is_empty());
+    assert_eq!(removed.rules.describe(), "");
+
+    let narrowed = super::Affected {
+        narrowed: vec![String::from("x"), String::from("y")],
+        ..super::Affected::default()
+    };
+    assert!(!narrowed.is_empty());
+    assert_eq!(
+        narrowed.describe(),
+        "takes this watch out of the rules \"x\", \"y\""
+    );
+}
