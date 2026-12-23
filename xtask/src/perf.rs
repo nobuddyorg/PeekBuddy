@@ -24,10 +24,10 @@ const SCHEMA_VERSION: u32 = 1;
 const AB_WARN: f64 = 0.15;
 /// Fail when head is this much slower than base.
 const AB_FAIL: f64 = 0.50;
-/// The CPU time of a process is counted in clock ticks of 15.6 ms, so two
-/// runs of one exe differ by whole ticks: 31 ms against 47 ms is +50 % of
-/// nothing. A difference below two ticks is not a change.
-const CPU_RESOLUTION_MS: f64 = 31.25;
+/// How many more sets of runs a failed startup A/B takes before it is judged
+/// for good, on all of them together: the medians of ten runs of one exe
+/// differed by up to 64 % on a hosted runner.
+const AB_MORE_SETS: usize = 2;
 
 const USAGE: &str = "usage: cargo xtask perf [--scenario startup|idle|memory|ingest|handles|viewer-memory|viewer-frames|endurance|many-dirs|viewer-live|high-rate|pr|all] \
 [--exe path] [--runs n] [--warmup n] [--idle-secs n] [--profile name]... [--ab <base-exe>] \
@@ -127,13 +127,21 @@ struct Options {
     out: PathBuf,
 }
 
+/// The idle window unless `--idle-secs` says otherwise. Windows itself wakes a
+/// process now and then: the traces of the nightly idle hours show it start
+/// thread pool threads in the engine 91, 300 and 600 s after the start, for 2
+/// to 6 switches each time. In a window of a minute one such event is over
+/// the limit of 2 per minute; this one has room for two and still ends before
+/// the event at 300 s.
+const IDLE_SECS: u64 = 240;
+
 fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         scenario: Scenario::All,
         exe: PathBuf::from("target/release/peekbuddy.exe"),
         runs: 10,
         warmup: 3,
-        idle_secs: 60,
+        idle_secs: IDLE_SECS,
         ab_base: None,
         profiles: Vec::new(),
         expect_fail: None,
@@ -192,6 +200,10 @@ fn number<T: std::str::FromStr>(text: &str) -> Result<T, String> {
 struct Startup {
     ready_ms: f64,
     cpu_ms: f64,
+    /// CPU cycles, which the A/B compares: the CPU time counts whole clock
+    /// ticks of 15.6 ms, and a start takes four of them, so two runs of one
+    /// exe differ by +50 % and more. `None` from an exe that does not report them.
+    cycles: Option<f64>,
     disk_read_mb: f64,
     /// `WatcherArmed` milestones: [`WATCHES`] when the workload ran.
     armed: u64,
@@ -236,6 +248,9 @@ fn startup_from(probe: &Value) -> Result<Startup, String> {
     Ok(Startup {
         ready_ms: ready_us(probe)? / 1_000.0,
         cpu_ms: ticks / 10_000.0,
+        cycles: field(probe, &[start[0], start[1], "cycles"])
+            .ok()
+            .filter(|cycles| *cycles > 0.0),
         disk_read_mb: field(probe, &[start[0], start[1], "readBytes"])? / 1_000_000.0,
         armed: armed(probe),
     })
@@ -427,14 +442,57 @@ fn ab_verdict(base: f64, head: f64) -> Verdict {
     }
 }
 
-/// [`ab_verdict`] for a measure that comes in steps of `resolution`: a
-/// difference smaller than the resolution passes whatever its ratio.
-fn ab_verdict_stepped(base: f64, head: f64, resolution: f64) -> Verdict {
-    if (head - base).abs() < resolution {
-        Verdict::Pass
-    } else {
-        ab_verdict(base, head)
-    }
+/// The A/B of the startup runs.
+#[derive(Debug, Clone, PartialEq)]
+struct StartupAb {
+    ready: Verdict,
+    cpu: Verdict,
+    /// What the notes of the two rows say about the base.
+    ready_note: String,
+    cpu_note: String,
+}
+
+/// Compares the medians of the runs of head and base: the time to ready, and
+/// the CPU cycles. A base of before the probe reported cycles is compared by
+/// its time to ready only, and its CPU row says so.
+fn startup_ab(head: &[Startup], base: &[Startup]) -> Result<StartupAb, String> {
+    let ready = |runs: &[Startup]| {
+        stats(&runs.iter().map(|run| run.ready_ms).collect::<Vec<_>>())
+            .map(|stats| stats.median)
+            .ok_or_else(|| String::from("the A/B has no runs"))
+    };
+    let cycles = |runs: &[Startup]| {
+        let all: Option<Vec<f64>> = runs.iter().map(|run| run.cycles).collect();
+        all.and_then(|cycles| stats(&cycles))
+            .map(|stats| stats.median)
+    };
+    let (base_ready, head_ready) = (ready(base)?, ready(head)?);
+    let head_cycles =
+        cycles(head).ok_or_else(|| String::from("a run of the exe reported no CPU cycles"))?;
+    let (cpu, cpu_note) = cycles(base).map_or_else(
+        || {
+            (
+                Verdict::Report,
+                String::from("; not compared: the base reports no CPU cycles"),
+            )
+        },
+        |base_cycles| {
+            (
+                ab_verdict(base_cycles, head_cycles),
+                format!(
+                    "; A/B {:.1} M cycles, base {:.1} M",
+                    head_cycles / 1_000_000.0,
+                    base_cycles / 1_000_000.0
+                ),
+            )
+        },
+    );
+    Ok(StartupAb {
+        ready: ab_verdict(base_ready, head_ready),
+        cpu,
+        ready_note: format!("; A/B base {base_ready:.2} ms"),
+        cpu_note,
+    })
 }
 
 fn markdown(rows: &[Row]) -> String {
@@ -479,14 +537,65 @@ fn rows_json(rows: &[Row]) -> Value {
 }
 
 /// What an outside observer saw of the engine while it idled.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct External {
+    /// Seconds from the start of the engine to the first observation.
+    opened: f64,
     /// Seconds between the two observations.
     seconds: f64,
     /// CPU time (user + kernel) used in between, 100 ns ticks.
     cpu_ticks: u64,
-    /// Context switches of all its threads in between, when reported.
-    switches: Option<u64>,
+    /// The context switches in between of each thread alive at the second
+    /// observation, when reported. A difference of two sums would
+    /// take the count of a thread that ended off the others, enough to hide a
+    /// timer.
+    threads: Option<Vec<u32>>,
+}
+
+impl External {
+    fn switches(&self) -> Option<u64> {
+        self.threads
+            .as_ref()
+            .map(|threads| threads.iter().map(|count| u64::from(*count)).sum())
+    }
+}
+
+/// How long the engine runs before the idle window opens, on top of
+/// `--idle-secs`. "Ready" comes before the walks that record the watched
+/// trees are done, and those run at background priority: 1.2 to 2.0 s on most
+/// hosted runners, 4.2 to 12.4 s on the busy ones of three nights in December
+/// 2026, whose hour then counted 266 to 922 switches of the start.
+const fn settle_secs(idle_secs: u64) -> u64 {
+    if idle_secs >= 600 { 120 } else { 30 }
+}
+
+/// How long before the idle window the last walk of the start must be over:
+/// the writer commits what it found, and checkpoints a second later.
+const START_MARGIN_SECS: f64 = 5.0;
+
+/// Refuses an idle run whose start was not over [`START_MARGIN_SECS`] before
+/// the window opened.
+/// Walks after that are the engine's own and count as wakes.
+fn check_started(probe: &Value, window_opened: f64) -> Result<(), String> {
+    let (walks, last_us) = probe
+        .get("milestones")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.iter().find(|row| row["name"] == "ReconcileEnd"))
+        .map_or((0, 0.0), |row| {
+            (
+                row["count"].as_u64().unwrap_or(0),
+                row["lastUs"].as_f64().unwrap_or(0.0),
+            )
+        });
+    let last = last_us / 1_000_000.0;
+    let wanted = WATCHES as u64;
+    if walks < wanted || (walks == wanted && last + START_MARGIN_SECS > window_opened) {
+        return Err(format!(
+            "the engine was still starting when the idle window opened after \
+             {window_opened:.1} s: {walks} of {wanted} walks done, the last after {last:.1} s"
+        ));
+    }
+    Ok(())
 }
 
 /// The watches the startup and idle scenarios run with: the "10 roots" of
@@ -550,7 +659,11 @@ mod launch {
         Err(String::from("cargo xtask perf runs on Windows only"))
     }
 
-    pub fn idle(_exe: &std::path::Path, _seconds: u64) -> Result<(Value, External), String> {
+    pub fn idle(
+        _exe: &std::path::Path,
+        _seconds: u64,
+        _settle: u64,
+    ) -> Result<(Value, External), String> {
         Err(String::from("cargo xtask perf runs on Windows only"))
     }
 
@@ -567,6 +680,7 @@ mod launch {
     use std::time::{Duration, Instant};
 
     use peekbuddy_win::job::Job;
+    use peekbuddy_win::metrics::process_list::switches_since;
     use peekbuddy_win::metrics::{self, ContextSwitches};
     use serde_json::Value;
 
@@ -616,36 +730,40 @@ mod launch {
         result
     }
 
-    /// Like [`probe`], and samples the engine from this process after a
-    /// settle period and again shortly before its exit timer fires, so the
+    /// Like [`probe`], and samples the engine from this process after
+    /// `settle` seconds, which come on top of `seconds`, and again shortly before its exit timer fires, so the
     /// probe's own sampling and the teardown are not in the numbers.
-    pub fn idle(exe: &Path, seconds: u64) -> Result<(Value, External), String> {
+    pub fn idle(exe: &Path, seconds: u64, settle: u64) -> Result<(Value, External), String> {
         let dir = scratch("idle")?;
         let out = dir.join("probe.json");
         let mut seen = None;
         let result = seed(&dir).and_then(|()| {
-            launch(exe, seconds, &dir, &out, &mut |pid| {
-                let settle = Duration::from_secs((seconds / 4).min(3));
-                let tail = Duration::from_secs((seconds / 4).min(2));
+            launch(exe, seconds + settle, &dir, &out, &mut |pid| {
+                let started = Instant::now();
+                let tail = Duration::from_secs((seconds / 4).min(5));
                 let process = metrics::open_process(pid).map_err(|error| error.to_string())?;
                 let mut switches = ContextSwitches::new();
-                std::thread::sleep(settle);
+                std::thread::sleep(Duration::from_secs(settle));
                 let first = (
                     Instant::now(),
                     metrics::cpu_times(process.as_handle()).map_err(|error| error.to_string())?,
-                    switches.sample(pid),
+                    switches.threads(pid),
                 );
-                std::thread::sleep(Duration::from_secs(seconds).saturating_sub(settle + tail));
+                std::thread::sleep(Duration::from_secs(seconds).saturating_sub(tail));
                 let last = (
                     Instant::now(),
                     metrics::cpu_times(process.as_handle()).map_err(|error| error.to_string())?,
-                    switches.sample(pid),
+                    switches.threads(pid),
                 );
                 seen = Some(External {
+                    opened: first.0.duration_since(started).as_secs_f64(),
                     seconds: last.0.duration_since(first.0).as_secs_f64(),
                     cpu_ticks: (last.1.user + last.1.kernel)
                         .saturating_sub(first.1.user + first.1.kernel),
-                    switches: first.2.zip(last.2).map(|(a, b)| b.saturating_sub(a)),
+                    threads: first.2.zip(last.2).map(|(a, b)| {
+                        let since = switches_since(&a, &b);
+                        since.iter().map(|thread| thread.switches).collect()
+                    }),
                 });
                 Ok(())
             })
@@ -787,9 +905,10 @@ fn runner_info() -> Value {
 fn startup_runs(
     options: &Options,
     base: Option<&Path>,
+    runs: usize,
 ) -> Result<(Vec<Startup>, Vec<Startup>), String> {
     let (mut head, mut base_runs) = (Vec::new(), Vec::new());
-    for index in 0..options.warmup + options.runs {
+    for index in 0..options.warmup + runs {
         let probe = launch::probe(&options.exe, 0, &format!("h{index}"))?;
         let base_probe = base
             .map(|exe| launch::probe(exe, 0, &format!("b{index}")))
@@ -822,7 +941,18 @@ fn measure_startup(
     rows: &mut Vec<Row>,
     detail: &mut Detail,
 ) -> Result<(), String> {
-    let (head, base) = startup_runs(options, options.ab_base.as_deref())?;
+    let base_exe = options.ab_base.as_deref();
+    let (mut head, mut base) = startup_runs(options, base_exe, options.runs)?;
+    let mut ab = base_exe.map(|_| startup_ab(&head, &base)).transpose()?;
+    if ab
+        .as_ref()
+        .is_some_and(|ab| ab.ready == Verdict::Fail || ab.cpu == Verdict::Fail)
+    {
+        let more = startup_runs(options, base_exe, options.runs * AB_MORE_SETS)?;
+        head.extend(more.0);
+        base.extend(more.1);
+        ab = Some(startup_ab(&head, &base)?);
+    }
     for run in &head {
         check_armed("startup", run.armed)?;
     }
@@ -846,18 +976,14 @@ fn measure_startup(
         cpu.map_or(0.0, |s| s.median),
         &note,
     );
-    if options.ab_base.is_some() {
-        let base_ready = stats(&base.iter().map(|run| run.ready_ms).collect::<Vec<_>>());
-        let base_cpu = stats(&base.iter().map(|run| run.cpu_ms).collect::<Vec<_>>());
-        if let (Some(b), Some(h)) = (base_ready, ready) {
-            ready_row.verdict = ab_verdict(b.median, h.median);
-            let _ = write!(ready_row.note, "; A/B base {:.2} ms", b.median);
-        }
-        if let (Some(b), Some(h)) = (base_cpu, cpu) {
-            cpu_row.verdict = ab_verdict_stepped(b.median, h.median, CPU_RESOLUTION_MS);
-            let _ = write!(cpu_row.note, "; A/B base {:.2} ms", b.median);
-        }
+    if let Some(ab) = ab {
+        ready_row.verdict = ab.ready;
+        ready_row.note.push_str(&ab.ready_note);
+        cpu_row.verdict = ab.cpu;
+        cpu_row.note.push_str(&ab.cpu_note);
     }
+    let cycles = |runs: &[Startup]| runs.iter().map(|run| run.cycles).collect::<Vec<_>>();
+    let ready_all = |runs: &[Startup]| runs.iter().map(|run| run.ready_ms).collect::<Vec<_>>();
     rows.push(ready_row);
     rows.push(cpu_row);
     rows.push(judge(
@@ -874,6 +1000,10 @@ fn measure_startup(
             "readyMs": ready.map(|s| [s.min, s.median, s.max]),
             "cpuMs": cpu.map(|s| [s.min, s.median, s.max]),
             "diskReadMb": disk.map(|s| [s.min, s.median, s.max]),
+            "cycles": cycles(&head),
+            "baseCycles": cycles(&base),
+            "readyMsRuns": ready_all(&head),
+            "baseReadyMsRuns": ready_all(&base),
         }),
     );
     Ok(())
@@ -885,17 +1015,22 @@ fn measure_idle(
     rows: &mut Vec<Row>,
     detail: &mut Detail,
 ) -> Result<(), String> {
-    let (probe, external) = launch::idle(&options.exe, options.idle_secs)?;
+    let (probe, external) = launch::idle(
+        &options.exe,
+        options.idle_secs,
+        settle_secs(options.idle_secs),
+    )?;
     let idle = idle_from(
         &probe,
         Observed {
             seconds: external.seconds,
             cpu_ticks: as_f64(external.cpu_ticks),
-            switches: external.switches.map(as_f64),
+            switches: external.switches().map(as_f64),
         },
     )?;
     let watchers = armed(&probe);
     check_armed("idle", watchers)?;
+    check_started(&probe, external.opened)?;
     let note = format!("{:.0} s idle, {}", idle.seconds, workload());
     rows.push(judge(budgets, "engine.idle.cpu", idle.cpu_percent, &note));
     match idle.wakes_per_min {
@@ -919,7 +1054,10 @@ fn measure_idle(
         String::from("idle"),
         serde_json::json!({
             "seconds": idle.seconds,
+            "openedAfterSeconds": external.opened,
+            "milestones": probe.get("milestones"),
             "watchersArmed": watchers,
+            "threadSwitches": external.threads,
             "cpuPercent": idle.cpu_percent,
             "wakesPerMin": idle.wakes_per_min,
             "privateMb": idle.private_mb,
@@ -1559,8 +1697,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AB_FAIL, Observed, Scenario, Verdict, ab_verdict, ab_verdict_stepped, idle_from, judge,
-        markdown, not_exercised, parse_args, startup_from, stats,
+        AB_FAIL, Observed, Scenario, Verdict, ab_verdict, idle_from, judge, markdown,
+        not_exercised, parse_args, startup_from, stats,
     };
     use crate::budgets::Budget;
 
@@ -1569,7 +1707,7 @@ mod tests {
             json!({
                 "atUs": at, "privateBytes": 10_485_760, "workingSet": 20_971_520,
                 "peakWorkingSet": 25_000_000, "pageFaults": 100,
-                "kernelTicks": ticks, "userTicks": ticks, "handles": 90,
+                "kernelTicks": ticks, "userTicks": ticks, "cycles": ticks * 300, "handles": 90,
                 "gdiObjects": 0, "userObjects": 0, "contextSwitches": switches,
                 "readBytes": reads, "writeBytes": 0, "readOps": 0, "writeOps": 0
             })
@@ -1705,6 +1843,35 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_window_that_opened_during_the_start_is_refused() {
+        let walks = |count: u64, last_us: u64| {
+            json!({"milestones": [
+                {"name": "WatcherArmed", "firstUs": 1, "lastUs": 2, "count": 10},
+                {"name": "ReconcileEnd", "firstUs": 1, "lastUs": last_us, "count": count}
+            ]})
+        };
+        assert!(super::check_started(&walks(10, 12_350_000), 30.0).is_ok());
+        assert!(super::check_started(&walks(10, 25_000_000), 30.0).is_ok());
+        let late = super::check_started(&walks(10, 25_100_000), 30.0).unwrap_err();
+        assert!(
+            late.contains("10 of 10 walks done, the last after 25.1 s"),
+            "{late}"
+        );
+        assert!(super::check_started(&walks(9, 1_000_000), 30.0).is_err());
+        assert!(super::check_started(&json!({}), 30.0).is_err());
+        // A walk more than the start needs is the engine's own: it is counted.
+        assert!(super::check_started(&walks(11, 50_000_000), 30.0).is_ok());
+    }
+
+    #[test]
+    fn the_settle_time_grows_with_the_run() {
+        assert_eq!(super::settle_secs(60), 30);
+        assert_eq!(super::settle_secs(599), 30);
+        assert_eq!(super::settle_secs(600), 120);
+        assert_eq!(super::settle_secs(3_600), 120);
+    }
+
+    #[test]
     fn missing_context_switches_leave_wakes_unmeasured() {
         let seen = Observed {
             seconds: 60.0,
@@ -1749,10 +1916,32 @@ mod tests {
         assert_eq!(ab_verdict(100.0, 100.0 * (1.0 + AB_FAIL)), Verdict::Fail);
         assert_eq!(ab_verdict(100.0, 60.0), Verdict::Pass);
         assert_eq!(ab_verdict(0.0, 5.0), Verdict::Report);
-        // Whole clock ticks: 2 against 3 ticks is no change, 2 against 20 is.
-        assert_eq!(ab_verdict_stepped(31.25, 46.88, 31.25), Verdict::Pass);
-        assert_eq!(ab_verdict_stepped(46.88, 31.25, 31.25), Verdict::Pass);
-        assert_eq!(ab_verdict_stepped(31.25, 312.5, 31.25), Verdict::Fail);
+    }
+
+    /// Four clock ticks against six are +50 %, and are what the same exe gives
+    /// on two sets of runs: the cycles decide.
+    #[test]
+    fn the_startup_ab_compares_cycles_not_clock_ticks() {
+        let run = |ready_ms: f64, cpu_ms: f64, cycles: Option<f64>| super::Startup {
+            ready_ms,
+            cpu_ms,
+            cycles,
+            disk_read_mb: 0.0,
+            armed: 10,
+        };
+        let base = [run(100.0, 62.5, Some(200e6)); 3];
+        let same = super::startup_ab(&[run(110.0, 93.75, Some(210e6)); 3], &base).unwrap();
+        assert_eq!((same.ready, same.cpu), (Verdict::Pass, Verdict::Pass));
+        assert_eq!(same.cpu_note, "; A/B 210.0 M cycles, base 200.0 M");
+        let slow = super::startup_ab(&[run(150.0, 62.5, Some(300e6)); 3], &base).unwrap();
+        assert_eq!((slow.ready, slow.cpu), (Verdict::Fail, Verdict::Fail));
+        // An older base has no cycles: its CPU row is not judged.
+        let old = [run(60.0, 62.5, None); 3];
+        let ab = super::startup_ab(&base, &old).unwrap();
+        assert_eq!((ab.ready, ab.cpu), (Verdict::Fail, Verdict::Report));
+        assert!(ab.cpu_note.contains("not compared"));
+        assert!(super::startup_ab(&old, &base).is_err());
+        assert!(super::startup_ab(&[], &base).is_err());
     }
 
     #[test]

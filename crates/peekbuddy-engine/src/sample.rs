@@ -1,7 +1,7 @@
 //! A measurement of this process for the perf probe (#24, #161).
 
 use peekbuddy_win::metrics::{
-    ContextSwitches, cpu_times, current_process, gui_objects, handle_count, io, memory,
+    ContextSwitches, cpu_times, current_process, cycle_time, gui_objects, handle_count, io, memory,
 };
 use peekbuddy_win::perf::since_process_create_us;
 
@@ -23,6 +23,7 @@ pub fn take(switches: &mut ContextSwitches) -> Sample {
         page_faults: u64::from(memory.page_faults),
         kernel_ticks: cpu.kernel,
         user_ticks: cpu.user,
+        cycles: cycle_time(process).unwrap_or(0),
         handles: u64::from(handle_count(process).unwrap_or(0)),
         gdi_objects: u64::from(gui.gdi),
         user_objects: u64::from(gui.user),
@@ -52,5 +53,6 @@ mod tests {
         assert!(sample.working_set > 0);
         assert!(sample.handles > 0);
         assert!(sample.user_ticks + sample.kernel_ticks > 0);
+        assert!(sample.cycles > 0);
     }
 }

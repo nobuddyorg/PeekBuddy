@@ -155,16 +155,18 @@ pub fn confirm(rows: &mut [Row], base_rev: &str, rounds: usize) -> Result<(), St
         return Ok(());
     }
     let measured = bench_ab::measure(Some(base_rev), rounds, Some(&alerts.join("|")))?;
+    judge_again(rows, &measured.base, &measured.head);
+    Ok(())
+}
+
+/// Takes the alert from each row whose bench is at most
+/// [`bench_ab::WARN_RATIO`] slower in `head` than in `base`. A bench that was
+/// not measured on both sides keeps it.
+fn judge_again(rows: &mut [Row], base: &bench_ab::Samples, head: &bench_ab::Samples) {
     for row in rows.iter_mut().filter(|row| row.trend == Trend::Alert) {
-        let base = measured
-            .base
-            .get(&row.name)
-            .and_then(|v| bench_ab::median(v));
-        let head = measured
-            .head
-            .get(&row.name)
-            .and_then(|v| bench_ab::median(v));
-        if let (Some(base), Some(head)) = (base, head) {
+        let id = criterion_id(&row.name);
+        let of = |side: &bench_ab::Samples| side.get(&id).and_then(|v| bench_ab::median(v));
+        if let (Some(base), Some(head)) = (of(base), of(head)) {
             let ratio = head / base;
             row.ab_ratio = Some(ratio);
             if ratio <= bench_ab::WARN_RATIO {
@@ -172,6 +174,81 @@ pub fn confirm(rows: &mut [Row], base_rev: &str, rounds: usize) -> Result<(), St
             }
         }
     }
+}
+
+/// The criterion id of a point: the query bench job (#267) publishes
+/// `query/<bench>` as `query.<bench>`.
+fn criterion_id(name: &str) -> String {
+    name.strip_prefix("query.")
+        .map_or_else(|| name.to_owned(), |bench| format!("query/{bench}"))
+}
+
+/// The log a query bench reads: `PEEKBUDDY_QUERY_ROWS` and `PEEKBUDDY_DAYS`
+/// of the step of the nightly `query bench` job that runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct QueryLog {
+    rows: u64,
+    days: Option<u64>,
+}
+
+impl QueryLog {
+    /// By the name of the point: `query.days336_open`, `query.page_keyset_10m`.
+    fn of(name: &str) -> Option<Self> {
+        let bench = name.strip_prefix("query.")?;
+        let days = bench
+            .strip_prefix("days")
+            .and_then(|rest| rest.split('_').next())
+            .and_then(|days| days.parse().ok());
+        let rows = if bench.ends_with("_10m") {
+            10_000_000
+        } else {
+            1_000_000
+        };
+        Some(Self { rows, days })
+    }
+
+    fn env(self, store: &std::path::Path) -> bench_ab::Env {
+        let mut env = vec![
+            ("PEEKBUDDY_QUERY_ROWS", self.rows.to_string().into()),
+            ("PEEKBUDDY_QUERY_DIR", store.as_os_str().to_owned()),
+        ];
+        if let Some(days) = self.days {
+            env.push(("PEEKBUDDY_DAYS", days.to_string().into()));
+        }
+        env
+    }
+}
+
+/// [`confirm`] for the points of the query bench job, whose benches read a log
+/// of millions of rows: one log at a time, and each side has its own, as the
+/// base may write another format. The logs take gigabytes, so they are removed
+/// before the next.
+///
+/// # Errors
+///
+/// Returns the error of the A/B run.
+pub fn confirm_query(rows: &mut [Row], base_rev: &str, rounds: usize) -> Result<(), String> {
+    let mut logs: BTreeMap<QueryLog, Vec<String>> = BTreeMap::new();
+    for row in rows.iter().filter(|row| row.trend == Trend::Alert) {
+        if let Some(log) = QueryLog::of(&row.name) {
+            logs.entry(log).or_default().push(criterion_id(&row.name));
+        }
+    }
+    if logs.is_empty() {
+        return Ok(());
+    }
+    let mut sides = bench_ab::Sides::build(Some(base_rev))?;
+    sides.only("query");
+    let stores = sides.out.join("stores");
+    for (log, ids) in logs {
+        let _ = std::fs::remove_dir_all(&stores);
+        // Whole ids: `regex_post_filter_1m` is also the start of another one.
+        let filter = format!("^({})$", ids.join("|"));
+        let (base, head) = sides.run(rounds, Some(&filter), &|side| log.env(&stores.join(side)))?;
+        judge_again(rows, &base, &head);
+    }
+    let _ = std::fs::remove_dir_all(&stores);
+    sides.remove_worktree();
     Ok(())
 }
 
@@ -295,7 +372,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             other => {
                 return Err(format!(
                     "unknown option {other}; usage: cargo xtask bench-trend [--rounds <n>] \
-                     [--history <data.js>] [--entry <name>] [--points <output.json>]                      [--confirm-base <rev>]"
+                     [--history <data.js>] [--entry <name>] [--points <output.json>] \
+                     [--confirm-base <rev>]"
                 ));
             }
         }
@@ -331,7 +409,7 @@ fn measure(
     for index in 0..options.rounds {
         let home = out.join("rounds").join(index.to_string());
         let _ = std::fs::remove_dir_all(&home);
-        for (id, median) in bench_ab::round(&exes, here, &home, None)? {
+        for (id, median) in bench_ab::round(&exes, here, &home, None, &[])? {
             samples.entry(id).or_default().push(median);
         }
     }
@@ -378,8 +456,12 @@ pub fn run(args: &[String]) -> Result<String, String> {
         _ => BTreeMap::new(),
     };
     let mut rows = compare(&tonight, &earlier);
-    if let (Some(base), None) = (&options.confirm_base, &options.points) {
-        confirm(&mut rows, base, options.rounds)?;
+    if let Some(base) = &options.confirm_base {
+        if options.points.is_some() {
+            confirm_query(&mut rows, base, options.rounds)?;
+        } else {
+            confirm(&mut rows, base, options.rounds)?;
+        }
     }
     let shape = format!(
         "{} {} with {} logical CPUs",
@@ -575,6 +657,52 @@ mod tests {
                 "high on the history, not slower in the same-runner A/B (+2.0 % vs the base)"
             ),
             "{report}"
+        );
+    }
+
+    #[test]
+    fn a_paired_run_takes_the_alert_only_from_a_bench_it_finds_no_slower() {
+        let history: &[f64] = &[1_000.0, 1_000.0, 1_000.0, 1_000.0, 2_000.0];
+        let names = ["query.gone", "query.noise", "query.slow"];
+        let mut rows = compare(
+            &tonight(&names.map(|name| (name, 2_000.0))),
+            &earlier(&names.map(|name| (name, history))),
+        );
+        assert!(rows.iter().all(|row| row.trend == Trend::Alert));
+        let base = earlier(&[
+            ("query/gone", &[100.0]),
+            ("query/noise", &[100.0, 90.0, 110.0]),
+            ("query/slow", &[100.0, 90.0, 110.0]),
+        ]);
+        let head = earlier(&[
+            ("query/noise", &[115.0, 80.0, 300.0]),
+            ("query/slow", &[116.0, 80.0, 300.0]),
+        ]);
+        super::judge_again(&mut rows, &base, &head);
+        let trends: Vec<Trend> = rows.iter().map(|row| row.trend).collect();
+        assert_eq!(trends, [Trend::Alert, Trend::NotConfirmed, Trend::Alert]);
+        assert_eq!(rows[0].ab_ratio, None);
+        assert_eq!(rows[2].ab_ratio, Some(1.16));
+    }
+
+    #[test]
+    fn a_query_bench_is_measured_again_on_the_log_of_its_step() {
+        let log = |name: &str| super::QueryLog::of(name).map(|log| (log.rows, log.days));
+        assert_eq!(log("query.page_keyset_10m"), Some((10_000_000, None)));
+        assert_eq!(log("query.hidden_count_1m"), Some((1_000_000, None)));
+        assert_eq!(log("query.export_1m_rows"), Some((1_000_000, None)));
+        assert_eq!(log("query.days336_open"), Some((1_000_000, Some(336))));
+        assert_eq!(log("filter/eval_6_names"), None);
+        let env = super::QueryLog::of("query.days336_open")
+            .unwrap()
+            .env(std::path::Path::new("s"));
+        assert_eq!(
+            env,
+            [
+                ("PEEKBUDDY_QUERY_ROWS", "1000000".into()),
+                ("PEEKBUDDY_QUERY_DIR", "s".into()),
+                ("PEEKBUDDY_DAYS", "336".into()),
+            ]
         );
     }
 

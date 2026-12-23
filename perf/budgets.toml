@@ -36,7 +36,7 @@ scenario = "startup"
 status = "calibrated"
 source = "F7; #671: owner PC (Intel N150, 2026-12-03, local release build, two runs of perf-baremetal.ps1): medians 187.5 ms twice"
 workload = "10 roots of 110 entries each, one preset, one rule; warm start"
-how = "GetProcessTimes at the ready milestone (#24)"
+how = "GetProcessTimes at the ready milestone (#24); the A/B compares QueryProcessCycleTime"
 arch = ["x86_64", "aarch64"]
 owner_pc = 187.5
 

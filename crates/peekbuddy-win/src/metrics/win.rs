@@ -15,12 +15,12 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
-    QueryProcessCycleTime, SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
+    CLIENT_ID, QueryProcessCycleTime, SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
 };
 
 use super::process_list::{
     PROCESS_ENTRY_SIZE, PROCESS_ID_OFFSET, PROCESS_THREADS_OFFSET, THREAD_CONTEXT_SWITCHES_OFFSET,
-    THREAD_ENTRY_SIZE,
+    THREAD_CREATED_OFFSET, THREAD_ENTRY_SIZE, THREAD_ID_OFFSET, ThreadSwitches,
 };
 use super::{Arch, CpuTimes, GuiObjects, Io, Memory, filetime_ticks};
 
@@ -35,6 +35,16 @@ const _: () = {
     assert!(
         std::mem::offset_of!(SYSTEM_THREAD_INFORMATION, Reserved3)
             == THREAD_CONTEXT_SWITCHES_OFFSET
+    );
+    // `CreateTime` is the last of the three times of `Reserved1`.
+    assert!(
+        std::mem::offset_of!(SYSTEM_THREAD_INFORMATION, Reserved1) + 2 * size_of::<i64>()
+            == THREAD_CREATED_OFFSET
+    );
+    assert!(
+        std::mem::offset_of!(SYSTEM_THREAD_INFORMATION, ClientId)
+            + std::mem::offset_of!(CLIENT_ID, UniqueThread)
+            == THREAD_ID_OFFSET
     );
 };
 
@@ -223,6 +233,17 @@ impl ContextSwitches {
     /// Context switches summed over all threads of `pid`, or `None` when the
     /// list cannot be read or does not contain `pid`.
     pub fn sample(&mut self, pid: u32) -> Option<u64> {
+        super::process_list::context_switches(self.read()?, pid)
+    }
+
+    /// The threads of `pid` with their context switches, or `None` as for
+    /// [`Self::sample`].
+    pub fn threads(&mut self, pid: u32) -> Option<Vec<ThreadSwitches>> {
+        super::process_list::threads(self.read()?, pid)
+    }
+
+    /// Reads the system process list into the buffer.
+    fn read(&mut self) -> Option<&[u8]> {
         // Grow and retry: the list changes between the size query and the
         // read, so a few rounds may be needed.
         for _ in 0..8 {
@@ -258,8 +279,7 @@ impl ContextSwitches {
             let bytes =
                 unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), capacity) };
             // On success `needed` is the number of bytes written.
-            let filled = bytes.get(..usize::try_from(needed).ok()?)?;
-            return super::process_list::context_switches(filled, pid);
+            return bytes.get(..usize::try_from(needed).ok()?);
         }
         None
     }

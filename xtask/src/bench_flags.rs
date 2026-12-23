@@ -84,7 +84,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
             };
             let home = out.join("rounds").join(side).join(index.to_string());
             let _ = std::fs::remove_dir_all(&home);
-            for (id, median) in round(exes, &here, &home, options.filter.as_deref())? {
+            for (id, median) in round(exes, &here, &home, options.filter.as_deref(), &[])? {
                 samples.entry(id).or_default().push(median);
             }
         }

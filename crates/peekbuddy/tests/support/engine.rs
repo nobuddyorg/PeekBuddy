@@ -186,7 +186,7 @@ pub fn reconcile_state(data: &Path) -> String {
     )
 }
 
-/// The newest walk has finished, no gap is newer than it, and the watch says
+/// The newest walk has finished and was not cancelled, no gap is newer than it, and the watch says
 /// it is live. A walk that a killed engine never finished stays open for good,
 /// so only the newest one counts. A gap newer than every walk row is a walk
 /// still to start, and a walk that ends after a later gap leaves the watch
@@ -200,7 +200,7 @@ pub fn reconciles_balanced(data: &Path) -> bool {
         .find(|r| {
             r.kind.is_gap() || matches!(r.kind, Kind::ReconcileStarted | Kind::ReconcileFinished)
         })
-        .is_none_or(|r| r.kind == Kind::ReconcileFinished);
+        .is_none_or(|r| r.kind == Kind::ReconcileFinished && r.raw_mask != 1);
     let live = rows
         .iter()
         .rev()

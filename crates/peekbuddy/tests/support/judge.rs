@@ -72,6 +72,7 @@ pub fn judge_records(run: &Run, records: &[peekbuddy_churn::ledger::Record]) -> 
         .collect();
 
     // A gap covers the whole root until the reconcile that follows it ends.
+    // `raw_mask` 1: that walk was cancelled and compared nothing for good.
     let gap_rows = rows.iter().filter(|row| row.kind.is_gap()).count();
     let gaps: Vec<Gap> = rows
         .iter()
@@ -80,7 +81,7 @@ pub fn judge_records(run: &Run, records: &[peekbuddy_churn::ledger::Record]) -> 
         .filter_map(|(at, _)| {
             rows.iter()
                 .skip(at)
-                .find(|row| row.kind == Kind::ReconcileFinished)
+                .find(|row| row.kind == Kind::ReconcileFinished && row.raw_mask != 1)
                 .map(|finish| Gap {
                     subtree: Vec::new(),
                     reconciled: finish.ts,
