@@ -21,6 +21,8 @@
 mod engine;
 #[path = "support/judge.rs"]
 mod judge;
+#[path = "support/spill_files.rs"]
+mod spill_files;
 #[expect(
     dead_code,
     reason = "the store fixture of the benches, of which only `build` is used here"
@@ -324,10 +326,9 @@ fn rearm_max_ms(engine_log: &str) -> Option<f64> {
 /// longer than the quiet time, and an engine that quits leaves its backlog in
 /// the file for the next start: those rows are late, not lost (#784).
 fn wait_until_replayed(data: &Path, quiet: Duration) -> Duration {
-    let spill = data.join("spill").join("spill.bin");
     let limit = Duration::from_mins(10);
     let (mut last, mut since) = (engine::newest_id(data), Instant::now());
-    while spill.exists() || since.elapsed() < quiet {
+    while spill_files::is_spilled(data) || since.elapsed() < quiet {
         assert!(
             since.elapsed() < limit,
             "the spill file is there, but nothing was replayed for 10 minutes"
@@ -346,7 +347,7 @@ fn wait_until_replayed(data: &Path, quiet: Duration) -> Duration {
 /// written at the next start.
 fn assert_nothing_spilled(data: &Path) {
     assert!(
-        !data.join("spill").join("spill.bin").exists(),
+        !spill_files::is_spilled(data),
         "rows were left in the spill file: the log cannot be judged"
     );
 }

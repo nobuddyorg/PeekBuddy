@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
 use peekbuddy_store::batch::Batch;
 use peekbuddy_store::pipeline::{Config, Health, Hooks, Pipeline, Producer, Push};
+use peekbuddy_store::spill::Spill;
 use peekbuddy_store::writer::{RootInfo, VolInfo, Writer};
 use rusqlite::Connection;
 
@@ -476,4 +477,233 @@ fn a_reader_that_holds_the_log_only_shows_once_the_file_is_far_past_the_threshol
     assert!(!pipeline.stats().wal_blocked, "reported too early");
     reader.execute_batch("COMMIT").unwrap();
     drop(pipeline.close());
+}
+
+/// The first spill file.
+fn spill_bin(dirs: &Dirs) -> PathBuf {
+    dirs.spill().join("spill-0000000001.bin")
+}
+
+/// A batch of `count` events with long names, so a few of them fill a record.
+fn sbatch(first: u64, count: u64) -> Batch {
+    let mut b = Batch::standard();
+    for ts in first..first + count {
+        b.push(
+            event(ts),
+            &units(&format!("d\\f{ts}-{}.txt", "x".repeat(40))),
+        )
+        .unwrap();
+    }
+    b
+}
+
+/// A leftover spill file, as a previous run left it.
+fn leftover(dirs: &Dirs, records: u64) {
+    let mut spill = Spill::open(&dirs.spill(), 0, 0).unwrap();
+    for i in 0..records {
+        spill.append(&sbatch(i * 10 + 1, 10)).unwrap();
+    }
+}
+
+/// A pipeline with a small ring whose commits wait while the first flag is
+/// set; the second says that one does.
+fn gated(dirs: &Dirs) -> (Pipeline, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let (blocked, entered) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (b, e) = (Arc::clone(&blocked), Arc::clone(&entered));
+    let mut config = Config::new(dirs.spill());
+    config.ring_batches = 4;
+    config.hooks.before_commit = Some(Arc::new(move || {
+        e.store(true, Ordering::Release);
+        while b.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }));
+    (
+        Pipeline::start(open_writer(&dirs.db()), config).unwrap(),
+        blocked,
+        entered,
+    )
+}
+
+/// The engine starts, the loss is counted so that it becomes a gap, and what
+/// is pushed from then on is stored.
+#[test]
+fn a_leftover_that_stays_unreadable_is_a_loss_not_the_end_of_the_start() {
+    let dirs = Dirs::new("leftover-unreadable");
+    // A directory of that name cannot be read, removed or replaced.
+    std::fs::create_dir_all(spill_bin(&dirs)).unwrap();
+    let pipeline = Pipeline::start(open_writer(&dirs.db()), Config::new(dirs.spill())).unwrap();
+    wait_for("the loss", || pipeline.stats().lost_batches == 1);
+    pipeline.producer().push(sbatch(1, 10));
+    let flushed = pipeline.flush(Duration::from_secs(10)).unwrap();
+    assert_eq!((flushed.rows, flushed.lost_batches), (10, 1));
+    drop(pipeline.close());
+}
+
+/// The group was read from the file, so nothing was left in it to replay, and
+/// the file was removed as finished though no commit had worked.
+#[test]
+fn a_leftover_that_was_read_but_not_committed_survives_a_quit() {
+    let dirs = Dirs::new("leftover-quit");
+    leftover(&dirs, 5);
+    let faulting = Arc::new(AtomicBool::new(true));
+    let health = Arc::new(Mutex::new(Vec::new()));
+    let pipeline = faulty_pipeline(&dirs, Fault::ReadOnly, &faulting, &health);
+    wait_for("failing", || pipeline.stats().failing);
+    let producer = pipeline.producer();
+    drop(pipeline.close());
+    let exists = spill_bin(&dirs).exists();
+    let lost = producer.lost_batches();
+    let again = Pipeline::start(open_writer(&dirs.db()), Config::new(dirs.spill())).unwrap();
+    wait_for("the replay", || again.stats().rows >= 50);
+    drop(again.close());
+    assert_eq!((exists, lost, stored_ts(&dirs.db()).len()), (true, 0, 50));
+}
+
+/// A name that is too long for a standard batch travels in one of its own
+/// (#622); the replay took its record for damage.
+#[test]
+fn a_very_long_name_in_the_spill_file_does_not_take_the_rest_with_it() {
+    let dirs = Dirs::new("long-name");
+    let mut spill = Spill::open(&dirs.spill(), 0, 0).unwrap();
+    let mut own = Batch::with_capacity(1, 20_001);
+    own.push(event(1), &vec![u16::from(b'a'); 20_000]).unwrap();
+    spill.append(&own).unwrap();
+    for i in 0..5 {
+        spill.append(&sbatch(i * 10 + 2, 10)).unwrap();
+    }
+    drop(spill);
+    let p = Pipeline::start(open_writer(&dirs.db()), Config::new(dirs.spill())).unwrap();
+    wait_for("the replay", || p.stats().rows >= 51);
+    let stats = p.stats();
+    drop(p.close());
+    assert_eq!(
+        (stored_ts(&dirs.db()).len(), stats.torn_tail_bytes),
+        (51, 0)
+    );
+}
+
+/// The file could be neither read nor removed, and can be at the next start.
+/// Its rows were counted lost and a reconcile stored what it found: they must
+/// not follow the newer ones.
+#[test]
+fn rows_that_were_given_up_do_not_come_back_after_newer_ones() {
+    let dirs = Dirs::new("given-up");
+    let (pipeline, blocked, entered) = gated(&dirs);
+    let producer = pipeline.producer();
+    producer.push(sbatch(1, 250));
+    wait_for("entered", || entered.load(Ordering::Acquire));
+    let mut next = 251;
+    while pipeline.stats().spilled_batches < 5 {
+        producer.push(sbatch(next, 250));
+        next += 250;
+    }
+    wait_for("spilled", || !producer.is_failing());
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::rename(spill_bin(&dirs), dirs.0.join("away")).unwrap();
+    blocked.store(false, Ordering::Release);
+    let f = pipeline.flush(Duration::from_secs(30)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    producer.push(sbatch(next, 10));
+    pipeline.flush(Duration::from_secs(30)).unwrap();
+    drop(pipeline.close());
+    std::fs::rename(dirs.0.join("away"), spill_bin(&dirs)).unwrap();
+    let again = Pipeline::start(open_writer(&dirs.db()), Config::new(dirs.spill())).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(again.close());
+    let ts = stored_ts(&dirs.db());
+    assert!(
+        ts.is_sorted(),
+        "lost {} but {} rows stored, out of order",
+        f.lost_batches,
+        ts.len()
+    );
+}
+
+/// The producer keeps the spiller busy, so the file is never finished: what
+/// comes after the loss has to go to a new one.
+#[test]
+fn ingest_goes_on_under_load_after_the_spill_file_was_unreadable() {
+    let dirs = Dirs::new("under-load");
+    let (pipeline, blocked, entered) = gated(&dirs);
+    let producer = pipeline.producer();
+    producer.push(sbatch(1, 250));
+    wait_for("entered", || entered.load(Ordering::Acquire));
+    let mut next = 251;
+    while pipeline.stats().spilled_batches < 10 {
+        producer.push(sbatch(next, 250));
+        next += 250;
+    }
+    std::fs::rename(spill_bin(&dirs), dirs.0.join("away")).unwrap();
+    blocked.store(false, Ordering::Release);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(45) && pipeline.stats().rows < 5_000 {
+        producer.push(sbatch(next, 250));
+        next += 250;
+    }
+    let stats = pipeline.stats();
+    assert!(
+        stats.rows >= 5_000 && stats.lost_batches > 0,
+        "ingest did not go on: {stats:?}"
+    );
+}
+
+/// A flush counts batches: one that was lost must not stand for an older one
+/// whose commit is still to come.
+#[test]
+fn a_flush_does_not_return_early_for_a_newer_batch_that_was_lost() {
+    let dirs = Dirs::new("early-flush");
+    let allowed = Arc::new(AtomicU32::new(0));
+    let entered = Arc::new(AtomicU32::new(0));
+    let (a, e) = (Arc::clone(&allowed), Arc::clone(&entered));
+    let mut config = Config::new(dirs.spill());
+    config.ring_batches = 4;
+    config.hooks.before_commit = Some(Arc::new(move || {
+        let mine = e.fetch_add(1, Ordering::AcqRel) + 1;
+        while a.load(Ordering::Acquire) < mine {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }));
+    let pipeline = Pipeline::start(open_writer(&dirs.db()), config).unwrap();
+    let producer = pipeline.producer();
+    producer.push(sbatch(1, 250));
+    wait_for("entered", || entered.load(Ordering::Acquire) == 1);
+    let mut next = 251;
+    for spilled in 1..=6 {
+        while pipeline.stats().spilled_batches < spilled {
+            producer.push(sbatch(next, 250));
+            next += 250;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    // Damage the second record.
+    let mut bytes = std::fs::read(spill_bin(&dirs)).unwrap();
+    let first = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    bytes[8 + 8 + first + 30] ^= 0xFF;
+    std::fs::write(spill_bin(&dirs), &bytes).unwrap();
+    let target_rows = next - 1;
+    let flusher = {
+        let producer = producer.clone();
+        std::thread::spawn(move || producer.flush(Duration::from_secs(3)))
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let before = pipeline.stats().spilled_batches;
+    while pipeline.stats().spilled_batches < before + 3 {
+        producer.push(sbatch(next, 250));
+        next += 250;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The first group and the ring are committed; the first record is not.
+    allowed.store(2, Ordering::Release);
+    let outcome = flusher.join().unwrap();
+    let rows = pipeline.stats().rows;
+    allowed.store(u32::MAX, Ordering::Release);
+    drop(pipeline.close());
+    assert!(
+        outcome.is_err(),
+        "flushed {outcome:?}, {rows} rows of {target_rows} while a whole record waits for its commit"
+    );
 }

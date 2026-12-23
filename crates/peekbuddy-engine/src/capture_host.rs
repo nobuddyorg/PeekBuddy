@@ -556,10 +556,11 @@ impl StoreSink {
 
     /// Reports batches the pipeline lost (a full disk the spill file could
     /// not take) as a gap of every watch once the store commits again, so
-    /// the reconcile finds what they held (#622).
+    /// the reconcile finds what they held (#622). That includes what the
+    /// pipeline found missing in the spill files of the previous run, before
+    /// this sink was there.
     #[must_use]
     pub fn with_gaps(mut self, signals: Arc<OnceLock<Signaller>>) -> Self {
-        self.lost_seen = self.producer.lost_batches();
         self.gaps = Some(signals);
         self
     }
