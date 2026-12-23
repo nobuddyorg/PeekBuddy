@@ -26,6 +26,8 @@ mod engine;
 mod judge;
 #[path = "support/spill.rs"]
 mod spill;
+#[path = "support/spill_files.rs"]
+mod spill_files;
 #[path = "support/tree.rs"]
 mod tree;
 

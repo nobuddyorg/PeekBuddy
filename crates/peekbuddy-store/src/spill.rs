@@ -1,39 +1,65 @@
-//! The spill file: where batches go when the writer cannot keep up (#52).
+//! The spill files: where batches go when the writer cannot keep up (#52).
 //!
-//! When the ring passes its high-water mark all new batches are appended here
-//! instead, and the writer replays them in order once the ring is empty, so id
-//! order is preserved. Each record is `u32 LE length | u32 LE CRC-32 | payload`;
-//! the payload is the batch in the event wire format. A torn tail (a crash in
-//! the middle of an append) is found when the file is opened: every record
-//! from the replay position on is checked (length, CRC, decode), the file is
-//! cut after the last whole one and the cut is reported ([`Spill::torn_bytes`]).
-//! The batch being appended is lost, which the reconcile pass after a restart
-//! reports as a gap, never silently. Cutting at open matters: records that
-//! are appended after a torn tail would otherwise sit behind garbage and be
-//! discarded with it.
+//! When the ring passes its high-water mark all new batches are appended to a
+//! file here instead, and the writer replays them in order once the ring is
+//! empty, so id order is preserved. A file starts with a header, `PBSP` and a
+//! `u32` generation. Each record is `u32 LE length | u32 LE CRC-32 | payload`;
+//! the payload is the batch in the event wire format.
 //!
-//! The file starts with a header, `PBSP` and a `u32` generation. The writer
-//! commits the generation and the offset it has replayed up to in the same
-//! transaction as the replayed rows (`meta.spill_gen`, `meta.spill_offset`),
-//! so after any restart the replay resumes exactly after the last record that
-//! reached the database: no record is committed twice and none is skipped.
+//! The writer commits the generation and the offset it has replayed up to in
+//! the same transaction as the replayed rows (`meta.spill_gen`,
+//! `meta.spill_offset`): everything before that position is in the database or
+//! counted lost, everything behind it is not. Three rules keep that true
+//! through a crash at any point:
+//!
+//! - Every generation has a file of its own, `spill-<generation>.bin`, and a
+//!   generation is never used twice. A file of an earlier run is replayed and
+//!   never appended to.
+//! - A file is removed only after a position behind it was committed
+//!   ([`Spill::committed`]). One that cannot be removed is before the
+//!   position and is not replayed again.
+//! - What cannot be read (a torn tail after a crash in the middle of an
+//!   append, damage, a file that stays unreadable) is given up as a whole
+//!   from the first bad record on ([`Spill::given_up`]). The loss is counted
+//!   when the position behind it is committed; until then the file stays as it
+//!   is, so a crash does not hide it.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use peekbuddy_core::event::wire::{self, MAX_ENCODED_LEN};
 use peekbuddy_core::event::{Event, MAX_NAME_UNITS, NameArena};
 
 use crate::batch::Batch;
 
-/// File name inside the spill directory.
-pub const FILE_NAME: &str = "spill.bin";
+/// The one spill file of versions that had no file per generation; one they
+/// left is still replayed.
+const OLD_NAME: &str = "spill.bin";
 
 /// Magic bytes at the start of the file.
 const MAGIC: &[u8; 4] = b"PBSP";
 /// Magic and generation.
 const HEADER_LEN: u64 = 8;
+
+/// How long the files of a previous run are tried to be read before they are
+/// given up, and the pause between two attempts: another program (a virus
+/// scanner) may hold one for a moment. The start waits for it.
+const OPEN_PATIENCE: Duration = Duration::from_secs(1);
+const OPEN_PAUSE: Duration = Duration::from_millis(50);
+
+/// How often a file is tried to be removed, and the pause after each.
+const REMOVE_ATTEMPTS: u32 = 5;
+const REMOVE_PAUSE: Duration = Duration::from_millis(20);
+
+/// The offset behind everything a file can hold, as the database stores it.
+const BEHIND_ALL: u64 = i64::MAX.cast_unsigned();
+
+/// How far the generation is moved on when a file may be there whose
+/// generation is not known: a run uses one per spill, far fewer than this.
+const UNKNOWN_FILES: u32 = 1 << 16;
 
 /// Largest payload of one record; a bigger length is corruption.
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -85,7 +111,9 @@ pub fn encode_batch(batch: &Batch, scratch: &mut Vec<u8>, out: &mut Vec<u8>) -> 
     Ok(())
 }
 
-/// Decodes a payload into `into` (cleared first).
+/// Decodes a payload into `into` (cleared first). A batch that is too small
+/// for the record is replaced: a very long name travels in a batch of its own
+/// size (#622).
 ///
 /// # Errors
 ///
@@ -103,12 +131,91 @@ pub fn decode_batch(payload: &[u8], into: &mut Batch) -> Result<(), String> {
         let rest = payload.get(at..).ok_or("truncated record")?;
         let (event, used): (Event, usize) =
             wire::decode(rest, &mut arena).map_err(|error| format!("{error:?}"))?;
-        let name = arena.get(event.name).unwrap_or_default().to_vec();
-        into.push(event, &name)
-            .map_err(|full| format!("batch full: {full:?}"))?;
+        let name = arena.get(event.name).unwrap_or_default();
+        if into.push(event, name).is_err() {
+            // Neither the events nor the units can be more than the bytes.
+            let mut larger = Batch::with_capacity(
+                count.min(payload.len()).max(256),
+                payload.len().max(16 * 1024),
+            );
+            larger.absorb(into);
+            larger
+                .push(event, name)
+                .map_err(|full| format!("batch full: {full:?}"))?;
+            *into = larger;
+        }
         at += used;
     }
     Ok(())
+}
+
+/// Fills `buffer` from `file`. `false` when the file ends first; an error is
+/// one of reading, which says nothing about what the file holds.
+fn read_whole(file: &mut File, buffer: &mut [u8]) -> std::io::Result<bool> {
+    match file.read_exact(buffer) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The name of the file of `generation`. The numbers sort like the text.
+fn file_name(generation: u32) -> String {
+    format!("spill-{generation:010}.bin")
+}
+
+/// The spill files in `dir` that carry their generation in the name.
+fn numbered(dir: &Path) -> std::io::Result<Vec<(u32, PathBuf)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let generation = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("spill-")?.strip_suffix(".bin"))
+            .and_then(|digits| digits.parse().ok());
+        if let Some(generation) = generation {
+            files.push((generation, entry.path()));
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// What the start of a file says.
+struct Contents {
+    /// The generation in the header; `None` when it is not a whole header of
+    /// ours.
+    generation: Option<u32>,
+    length: u64,
+}
+
+fn header_of(file: &mut File) -> std::io::Result<Contents> {
+    let length = file.metadata()?.len();
+    let mut header = [0u8; 8];
+    let ours = read_whole(file, &mut header)? && header.starts_with(MAGIC);
+    let [_, _, _, _, g0, g1, g2, g3] = header;
+    Ok(Contents {
+        generation: ours.then_some(u32::from_le_bytes([g0, g1, g2, g3])),
+        length,
+    })
+}
+
+/// Runs `read` until it works or `until` has passed.
+fn patiently<T>(
+    until: Instant,
+    mut read: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    loop {
+        match read() {
+            Err(error)
+                if error.kind() != std::io::ErrorKind::NotFound && Instant::now() < until =>
+            {
+                std::thread::sleep(OPEN_PAUSE);
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The offset just after the last whole record that starts at or after
@@ -120,7 +227,7 @@ fn whole_records(file: &mut File, from: u64, end: u64) -> std::io::Result<u64> {
     while at < end {
         file.seek(SeekFrom::Start(at))?;
         let mut header = [0u8; 8];
-        if at + 8 > end || file.read_exact(&mut header).is_err() {
+        if at + 8 > end || !read_whole(file, &mut header)? {
             break;
         }
         let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
@@ -130,7 +237,7 @@ fn whole_records(file: &mut File, from: u64, end: u64) -> std::io::Result<u64> {
             break;
         }
         payload.resize(length, 0);
-        if file.read_exact(&mut payload).is_err()
+        if !read_whole(file, &mut payload)?
             || crc32(&payload) != crc
             || decode_batch(&payload, &mut batch).is_err()
         {
@@ -141,16 +248,55 @@ fn whole_records(file: &mut File, from: u64, end: u64) -> std::io::Result<u64> {
     Ok(at)
 }
 
-/// The spill file of one data directory.
+/// The rest of a file that is not replayed ([`Spill::given_up`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GivenUp {
+    /// Records in it that this run had appended (0 when the file is of a
+    /// previous run).
+    pub own: u64,
+    /// The position behind everything in it, for the database.
+    pub position: (u32, u64),
+}
+
+/// One spill file.
 #[derive(Debug)]
-pub struct Spill {
+struct Part {
     path: PathBuf,
     generation: u32,
+    /// Where the next record is read from.
+    read_pos: u64,
+    /// The end of the last whole record.
+    end: u64,
+    /// Whether this run writes it.
+    own: bool,
+    /// Records appended by this run and not yet replayed.
+    waiting: u64,
+    /// Nothing behind `end` is replayed, and the loss is not committed yet.
+    given_up: bool,
+}
+
+impl Part {
+    const fn has_pending(&self) -> bool {
+        self.end > self.read_pos
+    }
+}
+
+/// The spill files of one data directory.
+#[derive(Debug)]
+pub struct Spill {
+    dir: PathBuf,
+    /// Oldest first: the first is being replayed, the last is written while
+    /// `append` is there.
+    parts: VecDeque<Part>,
+    /// The generation of the next file.
+    next: u32,
     append: Option<File>,
     read: Option<File>,
-    read_pos: u64,
-    end: u64,
+    /// The last position that was committed.
+    committed: (u32, u64),
     torn: u64,
+    /// Reads that failed since the last one that worked.
+    read_failures: u32,
     scratch: Vec<u8>,
     payload: Vec<u8>,
 }
@@ -159,100 +305,245 @@ impl Spill {
     /// Opens the spill directory `dir` (created if needed).
     ///
     /// `last_gen` and `consumed` are the position the database says it has
-    /// replayed up to (generation and byte offset). A file of that generation
-    /// resumes after `consumed`; a newer one is replayed from its start.
+    /// replayed up to (generation and byte offset). The file of that
+    /// generation resumes after `consumed`, newer ones are replayed from
+    /// their start, older ones are removed.
+    ///
+    /// A file that stays unreadable is given up ([`Spill::given_up`]): an
+    /// engine that does not start loses more than the file holds.
     ///
     /// # Errors
     ///
-    /// The I/O error from creating the directory or reading the file.
+    /// The I/O error from creating the directory.
     pub fn open(dir: &Path, last_gen: u32, consumed: u64) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(FILE_NAME);
         let mut spill = Self {
-            path,
-            generation: last_gen.saturating_add(1),
+            dir: dir.to_path_buf(),
+            parts: VecDeque::new(),
+            next: last_gen.saturating_add(1),
             append: None,
             read: None,
-            read_pos: 0,
-            end: 0,
+            committed: (last_gen, consumed),
             torn: 0,
+            read_failures: 0,
             scratch: Vec::new(),
             payload: Vec::new(),
         };
-        let Ok(mut file) = File::open(&spill.path) else {
-            return Ok(spill);
-        };
-        let length = file.metadata()?.len();
-        let mut header = [0u8; 8];
-        if length < HEADER_LEN
-            || file.read_exact(&mut header).is_err()
-            || !header.starts_with(MAGIC)
-        {
-            // Not a spill file we wrote (a crash before the header was
-            // complete): nothing in it can be trusted or needed.
-            drop(file);
-            let _ = std::fs::remove_file(&spill.path);
-            spill.torn = length;
-            return Ok(spill);
+        let until = Instant::now() + OPEN_PATIENCE;
+        let numbered = patiently(until, || numbered(dir));
+        let mut unknown = numbered.is_err();
+        let mut files = numbered.unwrap_or_default();
+        let old = dir.join(OLD_NAME);
+        match patiently(until, || header_of(&mut File::open(&old)?)) {
+            Ok(Contents {
+                generation: Some(generation),
+                ..
+            }) => files.push((generation, old)),
+            Ok(Contents { length, .. }) => {
+                spill.torn += length;
+                unknown = true;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Counted at an earlier start: nothing else moves the generation
+            // that far.
+            Err(_) if last_gen > UNKNOWN_FILES => {}
+            Err(_) => unknown = true,
         }
-        let [_, _, _, _, g0, g1, g2, g3] = header;
-        let found = u32::from_le_bytes([g0, g1, g2, g3]);
-        spill.generation = found;
-        spill.end = length;
-        spill.read_pos = if found == last_gen {
-            consumed.clamp(HEADER_LEN, length)
-        } else {
-            HEADER_LEN
-        };
-        let whole = whole_records(&mut file, spill.read_pos, length)?;
-        drop(file);
-        if whole < length {
-            OpenOptions::new()
-                .write(true)
-                .open(&spill.path)?
-                .set_len(whole)?;
-            spill.end = whole;
-            spill.torn = length - whole;
+        files.sort_unstable();
+        for (generation, path) in files {
+            spill.next = spill.next.max(generation.saturating_add(1));
+            if let Some(part) = spill.inspect(path, generation, (last_gen, consumed), until) {
+                spill.parts.push_back(part);
+            }
+        }
+        if unknown {
+            // There may be a file, and nothing says of which generation: the
+            // new ones begin far behind it, so that it does not come back
+            // after them once it can be read.
+            let generation = spill.next.saturating_add(UNKNOWN_FILES);
+            spill.next = generation.saturating_add(1);
+            spill.parts.push_back(Part {
+                path: dir.join(OLD_NAME),
+                generation,
+                read_pos: 0,
+                end: 0,
+                own: false,
+                waiting: 0,
+                given_up: true,
+            });
         }
         Ok(spill)
     }
 
-    /// Bytes cut from the end of the file because a record was not whole (a
-    /// crash in the middle of an append), or the whole file when its header
-    /// was not complete. 0 for a file that was whole.
+    /// Checks every record of a file of a previous run that is not replayed
+    /// yet. `None` when there is nothing left to do with it.
+    fn inspect(
+        &mut self,
+        path: PathBuf,
+        generation: u32,
+        (last_gen, consumed): (u32, u64),
+        until: Instant,
+    ) -> Option<Part> {
+        // One that is locked is not opened for nothing.
+        let done = generation < last_gen
+            || generation == last_gen
+                && (consumed == BEHIND_ALL
+                    || std::fs::metadata(&path).is_ok_and(|meta| meta.len() == consumed));
+        let checked = if done {
+            Ok(None)
+        } else {
+            patiently(until, || {
+                let mut file = File::open(&path)?;
+                let Contents {
+                    generation: header,
+                    length,
+                } = header_of(&mut file)?;
+                let from = if generation == last_gen { consumed } else { 0 };
+                if length == HEADER_LEN && header.is_some() && from <= length {
+                    return Ok(None);
+                }
+                // The database has more of it than there is: the rest was cut.
+                if header != Some(generation) || from > length {
+                    return Ok(Some((0, 0, length)));
+                }
+                let from = from.max(HEADER_LEN);
+                Ok(Some((
+                    from,
+                    whole_records(&mut file, from, length)?,
+                    length,
+                )))
+            })
+        };
+        let (read_pos, end, length) = match checked {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                // Replayed or counted lost, and the file could not be removed
+                // then, or a crash came first.
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => (0, 0, 0),
+        };
+        self.torn += length - end;
+        Some(Part {
+            path,
+            generation,
+            read_pos,
+            end,
+            own: false,
+            waiting: 0,
+            given_up: end < length || length == 0,
+        })
+    }
+
+    /// Bytes in the files of previous runs that are not replayed, because a
+    /// record was not whole (a crash in the middle of an append) or damaged.
+    /// 0 when all were whole.
     #[must_use]
     pub const fn torn_bytes(&self) -> u64 {
         self.torn
     }
 
-    /// The generation of the file being written or replayed.
+    /// The generation of the file being replayed, or of the next one.
     #[must_use]
-    pub const fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    /// Size of the file in bytes (0 when there is none).
-    #[must_use]
-    pub const fn end(&self) -> u64 {
-        self.end
+    pub fn generation(&self) -> u32 {
+        self.parts.front().map_or(self.next, |part| part.generation)
     }
 
     /// Whether records wait to be replayed.
     #[must_use]
-    pub const fn has_pending(&self) -> bool {
-        self.end > self.read_pos
+    pub fn has_pending(&self) -> bool {
+        self.parts.iter().any(Part::has_pending)
     }
 
-    /// Where the next record is read from (bytes from the start of the file).
+    /// Where the next record is read from (bytes from the start of the file
+    /// being replayed).
     #[must_use]
-    pub const fn position(&self) -> u64 {
-        self.read_pos
+    pub fn position(&self) -> u64 {
+        self.parts.front().map_or(0, |part| part.read_pos)
+    }
+
+    /// Whether the file being replayed was written by this run.
+    #[must_use]
+    pub fn is_own(&self) -> bool {
+        self.parts.front().is_none_or(|part| part.own)
+    }
+
+    /// How many reads in a row failed ([`Spill::next`] returned an error).
+    #[must_use]
+    pub const fn read_failures(&self) -> u32 {
+        self.read_failures
+    }
+
+    /// Gives up on what is not replayed yet of the file being replayed,
+    /// because it is damaged or cannot be read. Records that are appended
+    /// from now on go into a new file.
+    pub fn give_up(&mut self) {
+        self.read = None;
+        self.read_failures = 0;
+        if self.parts.len() == 1 {
+            self.append = None;
+        }
+        if let Some(part) = self.parts.front_mut() {
+            part.end = part.read_pos;
+            part.given_up = true;
+        }
+    }
+
+    /// What is lost with the file being replayed, once everything before the
+    /// damage has been. Its position has to be committed: only then the next
+    /// file follows ([`Spill::committed`]).
+    #[must_use]
+    pub fn given_up(&self) -> Option<GivenUp> {
+        self.parts
+            .front()
+            .filter(|part| part.given_up && !part.has_pending())
+            .map(|part| GivenUp {
+                own: part.waiting,
+                position: (part.generation, BEHIND_ALL),
+            })
+    }
+
+    /// Everything before `position` (generation and offset) is in the
+    /// database or counted there as lost: the files before it are removed.
+    /// The file that is being written stays, see [`Spill::finish`].
+    pub fn committed(&mut self, position: (u32, u64)) {
+        self.committed = position;
+        self.release();
+    }
+
+    /// Removes the first files as long as they are before the committed
+    /// position and not written any more.
+    fn release(&mut self) {
+        let (generation, offset) = self.committed;
+        while let Some(part) = self.parts.front() {
+            let behind = part.generation < generation
+                || part.generation == generation
+                    && (offset == BEHIND_ALL || !part.given_up && offset >= part.end);
+            if !behind || self.parts.len() == 1 && self.append.is_some() {
+                return;
+            }
+            self.remove_first();
+        }
+    }
+
+    /// Goes back to `position` in the file being replayed, where `records`
+    /// records read since then begin: they were not committed and stay for
+    /// the next start.
+    pub fn rewind(&mut self, position: u64, records: u64) {
+        if let Some(part) = self.parts.front_mut() {
+            if part.own {
+                part.waiting += records;
+            }
+            part.read_pos = position;
+        }
     }
 
     /// Bytes written and not yet replayed.
     #[must_use]
-    pub const fn pending_bytes(&self) -> u64 {
-        self.end.saturating_sub(self.read_pos)
+    pub fn pending_bytes(&self) -> u64 {
+        self.parts.iter().map(|part| part.end - part.read_pos).sum()
     }
 
     /// Appends `batch` as one record.
@@ -269,116 +560,188 @@ impl Spill {
     ///
     /// # Errors
     ///
-    /// The I/O error (a full disk): none of the group is then in the file.
+    /// The I/O error (a full disk): none of the group is then in a file.
     pub fn append_group(&mut self, batches: &[Batch]) -> std::io::Result<()> {
+        let mut bytes: Vec<u8> = Vec::new();
         if self.append.is_none() {
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            if self.end == 0 {
-                let mut header = Vec::with_capacity(8);
-                header.extend_from_slice(MAGIC);
-                header.extend_from_slice(&self.generation.to_le_bytes());
-                file.write_all(&header)?;
-                self.end = HEADER_LEN;
-                self.read_pos = HEADER_LEN;
-            }
+            let (generation, path, file) = self.create()?;
+            bytes.extend_from_slice(MAGIC);
+            bytes.extend_from_slice(&generation.to_le_bytes());
             self.append = Some(file);
+            self.parts.push_back(Part {
+                path,
+                generation,
+                read_pos: HEADER_LEN,
+                end: 0,
+                own: true,
+                waiting: 0,
+                given_up: false,
+            });
         }
-        let mut record: Vec<u8> = Vec::new();
+        let written = self.write_records(batches, &mut bytes);
+        let Some(part) = self.parts.back_mut() else {
+            return written;
+        };
+        if let Err(error) = written {
+            // Half a record may be there: nothing is appended behind it, the
+            // next record begins a new file.
+            self.append = None;
+            if part.end == 0 {
+                let _ = std::fs::remove_file(&part.path);
+                self.parts.pop_back();
+            } else {
+                // Not needed for the replay of this run: a later one would
+                // take the rest for a loss of its own.
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .open(&part.path)
+                    .and_then(|file| file.set_len(part.end));
+            }
+            // If the file is replayed, its space may be what is missing.
+            self.release();
+            return Err(error);
+        }
+        part.end += bytes.len() as u64;
+        part.waiting += batches.len() as u64;
+        // The file before a new one may be replayed already.
+        self.release();
+        Ok(())
+    }
+
+    /// Begins the file of the next generation that has none.
+    fn create(&mut self) -> std::io::Result<(u32, PathBuf, File)> {
+        loop {
+            let generation = self.next;
+            let path = self.dir.join(file_name(generation));
+            let made = OpenOptions::new().append(true).create_new(true).open(&path);
+            match made {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists
+                        && generation < u32::MAX =>
+                {
+                    self.next = generation + 1;
+                }
+                Err(error) => return Err(error),
+                Ok(file) => {
+                    self.next = generation.saturating_add(1);
+                    return Ok((generation, path, file));
+                }
+            }
+        }
+    }
+
+    /// Writes `batches` behind what `bytes` holds already.
+    fn write_records(&mut self, batches: &[Batch], bytes: &mut Vec<u8>) -> std::io::Result<()> {
         for batch in batches {
             self.payload.clear();
             encode_batch(batch, &mut self.scratch, &mut self.payload)
                 .map_err(std::io::Error::other)?;
-            record.extend_from_slice(
+            bytes.extend_from_slice(
                 &u32::try_from(self.payload.len())
                     .unwrap_or(u32::MAX)
                     .to_le_bytes(),
             );
-            record.extend_from_slice(&crc32(&self.payload).to_le_bytes());
-            record.extend_from_slice(&self.payload);
+            bytes.extend_from_slice(&crc32(&self.payload).to_le_bytes());
+            bytes.extend_from_slice(&self.payload);
         }
-        if let Some(file) = &mut self.append {
-            let written = file.write_all(&record).and_then(|()| file.sync_data());
-            if let Err(error) = written {
-                // A full disk can leave half a record: cut it, or the records
-                // appended once there is room again would sit behind it and
-                // be discarded with it at the replay.
-                // (An append-only handle may not truncate: open another.)
-                let end = self.end;
-                self.append = None;
-                let _ = OpenOptions::new()
-                    .write(true)
-                    .open(&self.path)
-                    .and_then(|file| file.set_len(end));
-                return Err(error);
-            }
-        }
-        self.end += record.len() as u64;
-        Ok(())
+        self.append.as_mut().map_or(Ok(()), |file| {
+            file.write_all(bytes)?;
+            file.sync_data()
+        })
     }
 
     /// Reads the next record into `into` and returns the offset just after it.
-    /// `Ok(None)` when everything written has been replayed, or when the rest
-    /// is a torn or corrupt tail (which is then discarded).
+    /// `Ok(None)` when the file being replayed has no more: the next one
+    /// follows once this one is committed ([`Spill::committed`]). A damaged
+    /// record ends the file too, see [`Spill::given_up`].
     ///
     /// # Errors
     ///
-    /// The I/O error from reading.
+    /// The I/O error from reading. The record is still there: the next call
+    /// opens the file again and reads the same one.
     pub fn next(&mut self, into: &mut Batch) -> std::io::Result<Option<u64>> {
-        if !self.has_pending() {
-            return Ok(None);
-        }
-        if self.read.is_none() {
-            self.read = Some(File::open(&self.path)?);
-        }
-        let Some(file) = &mut self.read else {
+        let Some(part) = self.parts.front_mut().filter(|part| part.has_pending()) else {
             return Ok(None);
         };
-        file.seek(SeekFrom::Start(self.read_pos))?;
-        let mut header = [0u8; 8];
-        if file.read_exact(&mut header).is_err() {
-            return Ok(self.discard_tail());
+        match read_record(part, &mut self.read, &mut self.payload, into) {
+            Ok(Some(after)) => {
+                part.waiting = part.waiting.saturating_sub(1);
+                part.read_pos = after;
+                self.read_failures = 0;
+                Ok(Some(after))
+            }
+            Ok(None) => {
+                self.give_up();
+                Ok(None)
+            }
+            Err(error) => {
+                self.read = None;
+                self.read_failures = self.read_failures.saturating_add(1);
+                Err(error)
+            }
         }
-        let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
-        let length = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
-        let crc = u32::from_le_bytes([c0, c1, c2, c3]);
-        if length > MAX_PAYLOAD || (self.read_pos + 8 + length as u64) > self.end {
-            return Ok(self.discard_tail());
-        }
-        self.payload.resize(length, 0);
-        if file.read_exact(&mut self.payload).is_err() || crc32(&self.payload) != crc {
-            return Ok(self.discard_tail());
-        }
-        if decode_batch(&self.payload, into).is_err() {
-            return Ok(self.discard_tail());
-        }
-        self.read_pos += 8 + length as u64;
-        Ok(Some(self.read_pos))
     }
 
-    fn discard_tail(&mut self) -> Option<u64> {
-        self.read_pos = self.end;
-        None
-    }
-
-    /// After a full replay: removes the file so the next spill starts empty.
-    ///
-    /// # Errors
-    ///
-    /// The I/O error from deleting the file.
-    pub fn finish(&mut self) -> std::io::Result<()> {
+    /// Removes all files, once everything in them is replayed and committed:
+    /// the next spill begins a new one. Does nothing while records wait.
+    pub fn finish(&mut self) {
+        if self.has_pending() {
+            return;
+        }
         self.append = None;
-        self.read = None;
-        self.read_pos = 0;
-        self.end = 0;
-        self.generation = self.generation.saturating_add(1);
-        match std::fs::remove_file(&self.path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+        while !self.parts.is_empty() {
+            self.remove_first();
         }
     }
+
+    fn remove_first(&mut self) {
+        self.read = None;
+        self.read_failures = 0;
+        if let Some(part) = self.parts.pop_front() {
+            // One that stays is before the committed position: the next start
+            // removes it.
+            for _ in 0..REMOVE_ATTEMPTS {
+                match std::fs::remove_file(&part.path) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(REMOVE_PAUSE);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}
+
+/// The record at the read position of `part` and the offset after it; `None`
+/// when it is not a whole one.
+fn read_record(
+    part: &Part,
+    open: &mut Option<File>,
+    payload: &mut Vec<u8>,
+    into: &mut Batch,
+) -> std::io::Result<Option<u64>> {
+    let file = match open {
+        Some(file) => file,
+        None => open.insert(File::open(&part.path)?),
+    };
+    file.seek(SeekFrom::Start(part.read_pos))?;
+    let mut header = [0u8; 8];
+    if !read_whole(file, &mut header)? {
+        return Ok(None);
+    }
+    let [l0, l1, l2, l3, c0, c1, c2, c3] = header;
+    let length = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+    let crc = u32::from_le_bytes([c0, c1, c2, c3]);
+    let after = part.read_pos + 8 + length as u64;
+    if length > MAX_PAYLOAD || after > part.end {
+        return Ok(None);
+    }
+    payload.resize(length, 0);
+    if !read_whole(file, payload)? || crc32(payload) != crc || decode_batch(payload, into).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(Some(after))
 }
 
 #[cfg(test)]
@@ -386,7 +749,8 @@ impl Spill {
 mod tests {
     use std::io::Write as _;
 
-    use super::{Spill, crc32, decode_batch, encode_batch, whole_records};
+    use super::{BEHIND_ALL, GivenUp, OLD_NAME, Spill, file_name, whole_records};
+    use super::{crc32, decode_batch, encode_batch};
     use crate::batch::Batch;
     use crate::batch::tests::{event, units};
 
@@ -413,13 +777,33 @@ mod tests {
         8 + payload.len()
     }
 
+    /// Reads everything, and commits what is read when another file follows.
     fn collect(spill: &mut Spill) -> Vec<(u64, Vec<u16>)> {
         let mut out = Vec::new();
         let mut into = Batch::with_capacity(64, 4096);
-        while spill.next(&mut into).unwrap().is_some() {
-            out.extend(into.iter().map(|(e, n)| (e.ts, n.to_vec())));
+        loop {
+            while spill.next(&mut into).unwrap().is_some() {
+                out.extend(into.iter().map(|(e, n)| (e.ts, n.to_vec())));
+            }
+            if !spill.has_pending() {
+                return out;
+            }
+            let read = (spill.generation(), spill.position());
+            spill.committed(spill.given_up().map_or(read, |file| file.position));
         }
-        out
+    }
+
+    fn stamps(spill: &mut Spill) -> Vec<u64> {
+        collect(spill).into_iter().map(|(ts, _)| ts).collect()
+    }
+
+    /// The file of `generation`.
+    fn file(dir: &std::path::Path, generation: u32) -> std::path::PathBuf {
+        dir.join(file_name(generation))
+    }
+
+    fn files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).unwrap().count()
     }
 
     #[test]
@@ -457,11 +841,11 @@ mod tests {
             spill.append(&batch(first, 10)).unwrap();
         }
         assert!(spill.has_pending());
-        let ts: Vec<u64> = collect(&mut spill).into_iter().map(|(ts, _)| ts).collect();
+        let ts: Vec<u64> = stamps(&mut spill);
         assert_eq!(ts, (1..=30).collect::<Vec<_>>());
         assert!(!spill.has_pending());
-        spill.finish().unwrap();
-        assert!(!dir.join(super::FILE_NAME).exists());
+        spill.finish();
+        assert!(!file(&dir, 1).exists());
         spill.append(&batch(100, 1)).unwrap();
         assert_eq!(collect(&mut spill).len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -486,36 +870,47 @@ mod tests {
         spill.append(&batch(1, 4)).unwrap();
         spill.append(&batch(5, 4)).unwrap();
         drop(spill);
-        let path = dir.join(super::FILE_NAME);
+        let path = file(&dir, 1);
         let whole = std::fs::read(&path).unwrap();
         // A crash in the middle of the second record.
         std::fs::write(&path, &whole[..whole.len() - 10]).unwrap();
         let mut again = Spill::open(&dir, 0, 0).unwrap();
-        let ts: Vec<u64> = collect(&mut again).into_iter().map(|(ts, _)| ts).collect();
+        let ts: Vec<u64> = stamps(&mut again);
         assert_eq!(ts, [1, 2, 3, 4]);
         assert!(!again.has_pending());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A crash between the start and the commit of the loss must not hide it.
     #[test]
-    fn a_torn_tail_is_cut_at_open_and_reported() {
-        let dir = dir("torn-cut");
+    fn a_torn_tail_stays_until_its_loss_is_committed() {
+        let dir = dir("torn-stays");
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
         spill.append(&batch(1, 4)).unwrap();
         spill.append(&batch(5, 4)).unwrap();
         drop(spill);
-        let path = dir.join(super::FILE_NAME);
+        let path = file(&dir, 1);
         let whole = std::fs::read(&path).unwrap();
         std::fs::write(&path, &whole[..whole.len() - 10]).unwrap();
-        let again = Spill::open(&dir, 0, 0).unwrap();
-        // The second record is gone from the file, not just skipped.
-        let second = whole.len() - record_len(&batch(5, 4));
-        assert_eq!(again.torn_bytes(), (whole.len() - 10 - second) as u64);
-        assert_eq!(again.end(), second as u64);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), second as u64);
-        // A file that was whole has nothing torn.
-        let clean = Spill::open(&dir, 0, 0).unwrap();
-        assert_eq!(clean.torn_bytes(), 0);
+        let torn = (record_len(&batch(5, 4)) - 10) as u64;
+        let lost = GivenUp {
+            own: 0,
+            position: (1, BEHIND_ALL),
+        };
+        for _ in 0..2 {
+            let mut again = Spill::open(&dir, 0, 0).unwrap();
+            assert_eq!((again.torn_bytes(), again.given_up()), (torn, None));
+            assert_eq!(stamps(&mut again), [1, 2, 3, 4]);
+            assert_eq!(again.given_up(), Some(lost));
+            // The rows are committed, the loss is not.
+            again.committed((1, again.position()));
+            assert_eq!(again.given_up(), Some(lost));
+            assert!(path.exists());
+        }
+        let mut again = Spill::open(&dir, 0, 0).unwrap();
+        again.committed(lost.position);
+        assert_eq!((again.given_up(), again.generation()), (None, 2));
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -526,13 +921,13 @@ mod tests {
         spill.append(&batch(1, 3)).unwrap();
         spill.append(&batch(4, 3)).unwrap();
         drop(spill);
-        let path = dir.join(super::FILE_NAME);
+        let path = file(&dir, 1);
         let whole = std::fs::read(&path).unwrap();
         std::fs::write(&path, &whole[..whole.len() - 5]).unwrap();
         // The next run spills before it has replayed the old file.
         let mut again = Spill::open(&dir, 0, 0).unwrap();
         again.append(&batch(100, 2)).unwrap();
-        let ts: Vec<u64> = collect(&mut again).into_iter().map(|(ts, _)| ts).collect();
+        let ts: Vec<u64> = stamps(&mut again);
         assert_eq!(ts, [1, 2, 3, 100, 101]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -545,7 +940,7 @@ mod tests {
         spill.append(&batch(3, 2)).unwrap();
         spill.append(&batch(5, 2)).unwrap();
         drop(spill);
-        let path = dir.join(super::FILE_NAME);
+        let path = file(&dir, 1);
         let mut bytes = std::fs::read(&path).unwrap();
         // Flip a payload byte of the middle record.
         let first = record_len(&batch(1, 2));
@@ -553,7 +948,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let mut again = Spill::open(&dir, 0, 0).unwrap();
         assert!(again.torn_bytes() > 0);
-        let ts: Vec<u64> = collect(&mut again).into_iter().map(|(ts, _)| ts).collect();
+        let ts: Vec<u64> = stamps(&mut again);
         assert_eq!(ts, [1, 2]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -564,7 +959,7 @@ mod tests {
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
         spill.append(&batch(1, 2)).unwrap();
         drop(spill);
-        let path = dir.join(super::FILE_NAME);
+        let path = file(&dir, 1);
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(&[9, 0, 0]);
         std::fs::write(&path, &bytes).unwrap();
@@ -575,16 +970,32 @@ mod tests {
     }
 
     #[test]
-    fn a_file_without_a_complete_header_is_dropped_and_reported() {
+    fn a_file_without_a_whole_header_is_given_up_and_reported() {
         let dir = dir("torn-magic");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(super::FILE_NAME);
-        std::fs::write(&path, b"PBS").unwrap();
-        let spill = Spill::open(&dir, 0, 0).unwrap();
-        assert_eq!(spill.torn_bytes(), 3);
-        assert!(!spill.has_pending());
-        assert!(!path.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
+        for (name, bytes) in [
+            (file_name(1), &b"PBS"[..]),
+            (file_name(1), b"garbage-not-a-spill"),
+            (file_name(1), b""),
+            // The name says another generation than the header.
+            (file_name(1), b"PBSP\x07\0\0\0 and records"),
+            (String::from(OLD_NAME), b"PBS"),
+            (String::from(OLD_NAME), b"garbage-not-a-spill"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(&name), bytes).unwrap();
+            let mut spill = Spill::open(&dir, 0, 0).unwrap();
+            assert_eq!(spill.torn_bytes(), bytes.len() as u64, "{name}");
+            assert!(!spill.has_pending());
+            let lost = spill.given_up().unwrap();
+            spill.committed(lost.position);
+            assert_eq!((spill.given_up(), files(&dir)), (None, 0), "{name}");
+            // What is spilled next is behind it.
+            spill.append(&batch(1, 2)).unwrap();
+            drop(spill);
+            let mut again = Spill::open(&dir, lost.position.0, lost.position.1).unwrap();
+            assert_eq!(stamps(&mut again), [1, 2]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -600,16 +1011,16 @@ mod tests {
         drop(spill);
         // Same generation: skip what the database already has.
         let mut again = Spill::open(&dir, generation, after_first).unwrap();
-        let ts: Vec<u64> = collect(&mut again).into_iter().map(|(ts, _)| ts).collect();
-        assert_eq!(ts, (11..=30).collect::<Vec<_>>());
+        assert_eq!(stamps(&mut again), (11..=30).collect::<Vec<_>>());
         // A database that knows an older generation replays the whole file.
         let mut fresh = Spill::open(&dir, generation - 1, after_first).unwrap();
         assert_eq!(collect(&mut fresh).len(), 30);
         // A database that already consumed the whole file replays nothing.
-        let len = std::fs::metadata(dir.join(super::FILE_NAME)).unwrap().len();
+        let len = std::fs::metadata(file(&dir, generation)).unwrap().len();
         let mut done = Spill::open(&dir, generation, len).unwrap();
         assert!(!done.has_pending());
         assert_eq!(collect(&mut done), []);
+        assert_eq!((done.generation(), files(&dir)), (generation + 1, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -620,7 +1031,7 @@ mod tests {
         assert_eq!(spill.generation(), 5);
         spill.append(&batch(1, 1)).unwrap();
         collect(&mut spill);
-        spill.finish().unwrap();
+        spill.finish();
         assert_eq!(spill.generation(), 6);
         spill.append(&batch(2, 1)).unwrap();
         drop(spill);
@@ -632,23 +1043,12 @@ mod tests {
     }
 
     #[test]
-    fn a_header_that_is_not_ours_is_discarded() {
-        let dir = dir("header");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(super::FILE_NAME), b"garbage-not-a-spill").unwrap();
-        let spill = Spill::open(&dir, 0, 0).unwrap();
-        assert!(!spill.has_pending());
-        assert!(!dir.join(super::FILE_NAME).exists());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn a_flipped_byte_is_caught_by_the_checksum() {
         let dir = dir("crc");
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
         spill.append(&batch(1, 4)).unwrap();
         drop(spill);
-        let path = dir.join(super::FILE_NAME);
+        let path = file(&dir, 1);
         let mut bytes = std::fs::read(&path).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xFF;
@@ -676,15 +1076,15 @@ mod tests {
     fn a_record_that_announces_more_than_the_limit_is_a_torn_tail() {
         let dir = dir("announce");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut file = b"PBSP".to_vec();
-        file.extend_from_slice(&1_u32.to_le_bytes());
+        let mut bytes = b"PBSP".to_vec();
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
         // 64 MiB and one byte, a checksum, and a few bytes that are not it.
-        file.extend_from_slice(&67_108_865_u32.to_le_bytes());
-        file.extend_from_slice(&0_u32.to_le_bytes());
-        file.extend_from_slice(&[7; 16]);
-        std::fs::write(dir.join(super::FILE_NAME), &file).unwrap();
+        bytes.extend_from_slice(&67_108_865_u32.to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&[7; 16]);
+        std::fs::write(file(&dir, 1), &bytes).unwrap();
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
-        // Found at open: the 24 bytes after the header are cut, not replayed.
+        // Found at open: the 24 bytes after the header are not replayed.
         assert_eq!(spill.torn_bytes(), 24);
         assert!(!spill.has_pending());
         let mut into = Batch::with_capacity(64, 4096);
@@ -693,17 +1093,82 @@ mod tests {
     }
 
     #[test]
-    fn a_file_with_only_its_header_is_a_valid_empty_spill() {
+    fn a_file_with_only_its_header_is_nothing_to_replay_and_no_loss() {
         let dir = dir("header-only");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut file = b"PBSP".to_vec();
-        file.extend_from_slice(&5_u32.to_le_bytes());
-        std::fs::write(dir.join(super::FILE_NAME), &file).unwrap();
-        let spill = Spill::open(&dir, 9, 0).unwrap();
-        assert_eq!(spill.generation(), 5);
+        let mut bytes = b"PBSP".to_vec();
+        bytes.extend_from_slice(&5_u32.to_le_bytes());
+        std::fs::write(file(&dir, 5), &bytes).unwrap();
+        let spill = Spill::open(&dir, 4, 0).unwrap();
         assert!(!spill.has_pending());
-        assert_eq!((spill.torn_bytes(), spill.end()), (0, 8));
-        assert!(dir.join(super::FILE_NAME).exists());
+        assert_eq!((spill.torn_bytes(), spill.given_up()), (0, None));
+        assert_eq!((spill.generation(), files(&dir)), (6, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file of a version that had one for all generations.
+    #[test]
+    fn the_file_of_an_older_version_is_replayed_first() {
+        let dir = dir("old-name");
+        let (path, _) = written(&dir, 2);
+        std::fs::rename(&path, dir.join(OLD_NAME)).unwrap();
+        let mut spill = Spill::open(&dir, 0, 0).unwrap();
+        spill.append(&batch(50, 2)).unwrap();
+        assert_eq!(files(&dir), 2);
+        assert_eq!(stamps(&mut spill), [1, 2, 3, 4, 50, 51]);
+        assert!(!dir.join(OLD_NAME).exists() && file(&dir, 2).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file of an older generation is one that was finished or given up and
+    /// could not be removed: its rows are in the database or counted lost.
+    #[test]
+    fn a_file_of_an_older_generation_is_not_replayed() {
+        let dir = dir("older");
+        let (path, _) = written(&dir, 2);
+        let mut spill = Spill::open(&dir, 2, 0).unwrap();
+        assert!(!spill.has_pending() && !path.exists());
+        assert_eq!((spill.generation(), spill.torn_bytes()), (3, 0));
+        spill.append(&batch(50, 2)).unwrap();
+        drop(spill);
+        let mut again = Spill::open(&dir, 2, 0).unwrap();
+        assert_eq!(collect(&mut again).len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The records behind a damaged one go into a new file: in the old one the
+    /// next start would not find them.
+    #[test]
+    fn records_appended_after_a_file_was_given_up_survive_a_restart() {
+        let dir = dir("after-given-up");
+        let mut spill = Spill::open(&dir, 0, 0).unwrap();
+        spill.append(&batch(1, 5)).unwrap();
+        let replayed = std::fs::metadata(file(&dir, 1)).unwrap().len();
+        spill.append(&batch(11, 5)).unwrap();
+        let mut bytes = std::fs::read(file(&dir, 1)).unwrap();
+        bytes[usize::try_from(replayed).unwrap() + 20] ^= 0xFF;
+        std::fs::write(file(&dir, 1), &bytes).unwrap();
+        let mut into = Batch::standard();
+        assert_eq!(spill.next(&mut into).unwrap(), Some(replayed));
+        assert_eq!(spill.next(&mut into).unwrap(), None);
+        let lost = GivenUp {
+            own: 1,
+            position: (1, BEHIND_ALL),
+        };
+        assert_eq!(spill.given_up(), Some(lost));
+        spill.append(&batch(21, 5)).unwrap();
+        // The loss is not committed: its file is still the first one.
+        assert_eq!(spill.next(&mut into).unwrap(), None);
+        assert_eq!(spill.given_up(), Some(lost));
+        drop(spill);
+        // Killed before anything behind the first record was committed.
+        let mut again = Spill::open(&dir, 1, replayed).unwrap();
+        assert_eq!(
+            again.given_up().map(|file| file.position),
+            Some(lost.position)
+        );
+        assert!(again.torn_bytes() > 0);
+        assert_eq!(stamps(&mut again), [21, 22, 23, 24, 25]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -715,7 +1180,7 @@ mod tests {
             spill.append(&batch(index * 2 + 1, 2)).unwrap();
         }
         drop(spill);
-        (dir.join(super::FILE_NAME), record_len(&batch(1, 2)))
+        (file(dir, 1), record_len(&batch(1, 2)))
     }
 
     #[test]
@@ -724,7 +1189,7 @@ mod tests {
         let (path, record) = written(&dir, 3);
         let size = std::fs::metadata(&path).unwrap().len();
         let mut again = Spill::open(&dir, 0, 0).unwrap();
-        assert_eq!((again.torn_bytes(), again.end()), (0, size));
+        assert_eq!((again.torn_bytes(), again.pending_bytes()), (0, size - 8));
         assert_eq!(size, (8 + 3 * record) as u64);
         assert_eq!(collect(&mut again).len(), 6);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -740,7 +1205,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         let again = Spill::open(&dir, 0, 0).unwrap();
         assert_eq!(again.torn_bytes(), 8);
-        assert_eq!(again.end(), (8 + 2 * record) as u64);
+        assert_eq!(again.pending_bytes(), (2 * record) as u64);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -773,7 +1238,7 @@ mod tests {
         drop(file);
         let again = Spill::open(&dir_payload, 0, 0).unwrap();
         assert_eq!(again.torn_bytes(), 8 + junk.len() as u64);
-        assert_eq!(again.end(), (8 + record) as u64);
+        assert_eq!(again.pending_bytes(), record as u64);
         std::fs::remove_dir_all(&dir_payload).unwrap();
     }
 
@@ -800,7 +1265,7 @@ mod tests {
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
         assert_eq!(spill.pending_bytes(), 0);
         spill.append(&batch(1, 4)).unwrap();
-        let length = std::fs::metadata(dir.join(super::FILE_NAME)).unwrap().len();
+        let length = std::fs::metadata(file(&dir, 1)).unwrap().len();
         assert_eq!(spill.pending_bytes(), length - 8);
         assert_eq!(collect(&mut spill).len(), 4);
         assert_eq!(spill.pending_bytes(), 0);
@@ -811,8 +1276,8 @@ mod tests {
     fn finishing_without_a_file_is_not_an_error() {
         let dir = dir("no-file");
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
-        spill.finish().unwrap();
-        spill.finish().unwrap();
+        spill.finish();
+        spill.finish();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -840,14 +1305,169 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The disk is full for a moment while records wait: their file is not
+    /// written any more, so it must not stand before the next one.
     #[test]
-    fn finishing_reports_a_file_that_cannot_be_removed() {
-        let dir = dir("unremovable");
+    fn a_file_that_was_read_to_its_end_does_not_stand_before_a_new_one() {
+        let dir = dir("read-to-end");
         let mut spill = Spill::open(&dir, 0, 0).unwrap();
-        // A directory where the file belongs: removing it as a file fails with
-        // something other than "not found".
-        std::fs::create_dir_all(dir.join(super::FILE_NAME)).unwrap();
-        assert!(spill.finish().is_err());
+        spill.append(&batch(1, 2)).unwrap();
+        // A handle that cannot write fails as a full disk does.
+        spill.append = Some(std::fs::File::open(file(&dir, 1)).unwrap());
+        assert!(spill.append(&batch(3, 2)).is_err());
+        assert_eq!(stamps(&mut spill), [1, 2], "it is still replayed");
+        assert_eq!(files(&dir), 1, "nothing of it is committed");
+        spill.committed((1, spill.position()));
+        assert_eq!(files(&dir), 0);
+        spill.append(&batch(5, 2)).unwrap();
+        assert_eq!((spill.generation(), files(&dir)), (2, 1));
+        assert_eq!(stamps(&mut spill), [5, 6]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A loss was counted again at every start, each time with a gap.
+    #[test]
+    fn a_file_that_stays_unreadable_is_given_up_once() {
+        for name in [file_name(1), String::from(OLD_NAME)] {
+            let dir = dir("given-up-once");
+            // A directory of that name can be neither read nor removed.
+            std::fs::create_dir_all(dir.join(&name)).unwrap();
+            let mut spill = Spill::open(&dir, 0, 0).unwrap();
+            let (generation, offset) = spill.given_up().unwrap().position;
+            spill.committed((generation, offset));
+            for _ in 0..2 {
+                let again = Spill::open(&dir, generation, offset).unwrap();
+                assert_eq!(again.given_up(), None, "{name}");
+                assert_eq!(again.generation(), generation + 1);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_shorter_than_what_was_replayed_of_it_is_damaged() {
+        let dir = dir("too-short");
+        let (path, record) = written(&dir, 3);
+        let whole = std::fs::read(&path).unwrap();
+        let replayed = 8 + 2 * record;
+        std::fs::write(&path, &whole[..replayed - 1]).unwrap();
+        let spill = Spill::open(&dir, 1, replayed as u64).unwrap();
+        assert!(spill.given_up().is_some() && !spill.has_pending());
+        // As long as that, it is one that was replayed and not removed.
+        std::fs::write(&path, &whole[..replayed]).unwrap();
+        let spill = Spill::open(&dir, 1, replayed as u64).unwrap();
+        assert_eq!((spill.given_up(), files(&dir)), (None, 0));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// It kept the disk full, and every new batch was lost.
+    #[test]
+    fn a_replayed_file_is_removed_when_the_next_append_fails() {
+        let dir = dir("frees-space");
+        let mut spill = Spill::open(&dir, 0, 0).unwrap();
+        spill.append(&batch(1, 2)).unwrap();
+        collect(&mut spill);
+        spill.committed((1, spill.position()));
+        // A handle that cannot write fails as a full disk does.
+        spill.append = Some(std::fs::File::open(file(&dir, 1)).unwrap());
+        assert!(spill.append(&batch(3, 2)).is_err());
+        assert_eq!(files(&dir), 0);
+        spill.append(&batch(5, 2)).unwrap();
+        assert_eq!(stamps(&mut spill), [5, 6]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn finishing_removes_nothing_that_waits() {
+        let dir = dir("finish-waits");
+        let mut spill = Spill::open(&dir, 0, 0).unwrap();
+        spill.append(&batch(1, 2)).unwrap();
+        spill.finish();
+        assert_eq!(stamps(&mut spill), [1, 2]);
+        spill.finish();
+        assert_eq!(files(&dir), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The generation of a file that cannot be read is not known: new files
+    /// have to be behind it for good.
+    #[test]
+    fn a_file_of_unknown_generation_never_comes_back_after_newer_ones() {
+        let dir = dir("unknown");
+        // A directory of that name can be neither read nor removed.
+        std::fs::create_dir_all(dir.join(OLD_NAME)).unwrap();
+        let mut spill = Spill::open(&dir, 3, 0).unwrap();
+        let lost = spill.given_up().unwrap();
+        assert!(lost.position.0 > 1_000 && lost.own == 0);
+        spill.append(&batch(50, 2)).unwrap();
+        assert_eq!(stamps(&mut spill), [50, 51]);
+        assert!(spill.generation() > lost.position.0);
+        drop(spill);
+        std::fs::remove_dir(dir.join(OLD_NAME)).unwrap();
+        let elsewhere = super::tests::dir("unknown-old");
+        let (path, _) = written(&elsewhere, 2);
+        std::fs::rename(&path, dir.join(OLD_NAME)).unwrap();
+        let mut again = Spill::open(&dir, lost.position.0, lost.position.1).unwrap();
+        assert_eq!(stamps(&mut again), [50, 51]);
+        std::fs::remove_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_generation_that_has_a_file_is_not_used_again() {
+        let dir = dir("left-behind");
+        let mut spill = Spill::open(&dir, 0, 0).unwrap();
+        spill.append(&batch(1, 5)).unwrap();
+        collect(&mut spill);
+        let left = std::fs::read(file(&dir, 1)).unwrap();
+        spill.finish();
+        // As if removing it had failed, and one that nobody knows of.
+        std::fs::write(file(&dir, 1), &left).unwrap();
+        std::fs::write(file(&dir, 2), &left).unwrap();
+        spill.append(&batch(100, 2)).unwrap();
+        assert_eq!(spill.generation(), 3);
+        assert_eq!(stamps(&mut spill), [100, 101]);
+        assert_eq!(spill.given_up(), None);
+        assert_eq!(std::fs::read(file(&dir, 2)).unwrap(), left);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_error_keeps_the_record_and_giving_up_says_how_many_were_own() {
+        let dir = dir("read-error");
+        written(&dir, 1);
+        let mut spill = Spill::open(&dir, 0, 0).unwrap();
+        for first in [50, 60, 70] {
+            spill.append(&batch(first, 2)).unwrap();
+        }
+        let mut into = Batch::with_capacity(64, 4096);
+        assert!(!spill.is_own());
+        assert!(spill.next(&mut into).unwrap().is_some());
+        // Its own files follow once the one of the previous run is committed.
+        assert_eq!(spill.next(&mut into).unwrap(), None);
+        spill.committed((1, spill.position()));
+        assert!(spill.is_own());
+        let away = dir.join("away");
+        std::fs::rename(file(&dir, 2), &away).unwrap();
+        for failures in 1..=2 {
+            assert!(spill.next(&mut into).is_err());
+            assert_eq!(spill.read_failures(), failures);
+        }
+        assert_eq!((spill.position(), spill.given_up()), (8, None));
+        std::fs::rename(&away, file(&dir, 2)).unwrap();
+        assert!(spill.next(&mut into).unwrap().is_some());
+        assert_eq!(spill.read_failures(), 0);
+        // Read and not committed, then read again.
+        spill.rewind(8, 1);
+        assert!(spill.next(&mut into).unwrap().is_some());
+        spill.give_up();
+        assert!(!spill.has_pending());
+        assert_eq!(spill.pending_bytes(), 0);
+        let lost = spill.given_up().unwrap();
+        assert_eq!((lost.own, lost.position), (2, (2, BEHIND_ALL)));
+        assert!(file(&dir, 2).exists(), "the loss is not committed");
+        spill.committed(lost.position);
+        assert_eq!((spill.given_up(), files(&dir)), (None, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -863,7 +1483,7 @@ mod tests {
         let start = 8;
         let first_end = start + record_len(&first) as u64;
         let end = first_end + record_len(&second) as u64;
-        let mut file = std::fs::File::open(dir.join(super::FILE_NAME)).unwrap();
+        let mut file = std::fs::File::open(file(&dir, 1)).unwrap();
         assert_eq!(file.metadata().unwrap().len(), end);
 
         assert_eq!(whole_records(&mut file, start, end).unwrap(), end);

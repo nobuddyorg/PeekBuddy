@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 
 use peekbuddy_core::event::{Event, Flags, Kind, NameKind, NameRef, RootIdx, Source, VolIdx};
 use peekbuddy_store::batch::Batch;
-use peekbuddy_store::pipeline::{Config, Pipeline};
-use peekbuddy_store::spill::{FILE_NAME, Spill, crc32, encode_batch};
+use peekbuddy_store::pipeline::{Config, Pipeline, Stats};
+use peekbuddy_store::spill::{Spill, crc32, encode_batch};
+
+/// The first spill file of a new directory.
+const FILE_NAME: &str = "spill-0000000001.bin";
 use peekbuddy_store::writer::{RootInfo, VolInfo, Writer};
 use rusqlite::Connection;
 
@@ -185,15 +188,18 @@ fn a_kill_in_the_middle_of_an_append_leaves_a_tail_that_is_detected_not_replayed
     // The next start: the pipeline over the same spill directory.
     let db = dir.0.join("segment.db");
     let pipeline = Pipeline::start(open_writer(&db), Config::new(spill_dir.clone())).unwrap();
-    // The old file is replayed by the writer on its own.
+    // The old file is replayed by the writer on its own, and what is lost of
+    // it is counted with a commit of its own after the last row.
     let until = Instant::now() + Duration::from_secs(30);
-    while pipeline.stats().rows < 5 * PER_BATCH {
+    let done = |stats: Stats| stats.rows >= 5 * PER_BATCH && stats.lost_batches > 0;
+    while !done(pipeline.stats()) {
         assert!(Instant::now() < until, "{:?}", pipeline.stats());
         std::thread::sleep(Duration::from_millis(20));
     }
     pipeline.flush(Duration::from_secs(30)).unwrap();
     let stats = pipeline.stats();
     assert_eq!(stats.torn_tail_bytes, half, "the tail is reported");
+    assert_eq!(stats.lost_batches, 1, "the batch in it is counted lost");
     drop(pipeline.close());
     let conn = Connection::open(&db).unwrap();
     let stored: Vec<u64> = conn
@@ -241,12 +247,9 @@ fn kills_at_random_points_never_replay_a_partial_record() {
             "round {round}"
         );
         // Every byte is a replayed record or the reported tail.
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().len() + torn,
-            size,
-            "round {round}"
-        );
-        // Opening again finds nothing more to cut.
-        assert_eq!(Spill::open(&spill_dir, 0, 0).unwrap().torn_bytes(), 0);
+        assert_eq!(spill.position() + torn, size, "round {round}");
+        // Opening again finds the same: the loss is not committed yet.
+        assert_eq!(spill.given_up().is_some(), torn > 0, "round {round}");
+        assert_eq!(Spill::open(&spill_dir, 0, 0).unwrap().torn_bytes(), torn);
     }
 }

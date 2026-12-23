@@ -7,7 +7,8 @@
 //! spill file; from then on everything goes there until the writer has caught
 //! up and replayed it, which keeps the id order. If even the spill cannot be
 //! written (disk full) the batch is dropped and counted in
-//! [`Stats::lost_batches`]; the engine's capture sink reads the counter at
+//! [`Stats::lost_batches`], and so is what a damaged spill file, or one that
+//! stays unreadable, still held; the engine's capture sink reads the counter at
 //! the end of every completion and, once the writer commits again
 //! ([`Producer::is_failing`]), raises a `RingFull` gap on every watch, whose
 //! reconcile finds what the batches held, so a loss is always detected (F2,
@@ -39,6 +40,11 @@ const COMMIT_ATTEMPTS: u32 = 3;
 const SPARE_BATCHES: usize = 64;
 /// Pause between retries once the writer is failing (a full disk, say).
 const FAILING_PAUSE: Duration = Duration::from_millis(100);
+
+/// Reads of the spill file that may fail in a row, [`FAILING_PAUSE`] apart (5 s
+/// in all), before the rest of it is given up and counted lost. Until then
+/// nothing new is committed, so it cannot go on for ever.
+const READ_ATTEMPTS: u32 = 50;
 
 /// What the thread tells its observers after each commit.
 #[derive(Debug, Clone, Copy)]
@@ -181,7 +187,8 @@ pub struct Stats {
     pub commits: u64,
     /// Batches that went through the spill file.
     pub spilled_batches: u64,
-    /// Batches dropped because they could not be written anywhere.
+    /// Batches dropped because they could not be written anywhere, or not be
+    /// read back from the spill file.
     pub lost_batches: u64,
     /// Bytes cut from the spill file of a previous run at start because its
     /// last record was not whole (a crash in the middle of an append). They
@@ -226,7 +233,25 @@ struct State {
     closed: bool,
     pushed: u64,
     done: u64,
+    /// Batches that could not be spilled: how many, and how many were pushed
+    /// before them.
+    unspilled: VecDeque<(u64, u64)>,
     high_water: usize,
+}
+
+impl State {
+    /// `count` more batches, the oldest, are committed or lost. Ones that
+    /// could not be spilled count once everything older is done: a flush
+    /// counts, and would not wait for the older ones otherwise.
+    fn finish(&mut self, count: u64) {
+        self.done += count;
+        while let Some((lost, _)) = self
+            .unspilled
+            .pop_front_if(|(_, before)| *before <= self.done)
+        {
+            self.done += lost;
+        }
+    }
 }
 
 struct Shared {
@@ -241,9 +266,6 @@ struct Shared {
     room: Condvar,
     spill: Mutex<Spill>,
     capacity: usize,
-    /// Size of the spill file found at start: records below it were pushed by
-    /// a previous run and are not counted in `pushed`.
-    old_end: u64,
     rows: AtomicU64,
     commits: AtomicU64,
     spilled: AtomicU64,
@@ -482,11 +504,10 @@ impl Pipeline {
         // resumes without a gap.
         let saved = writer.cursors().map_err(std::io::Error::other)?;
         let spill = Spill::open(&config.spill_dir, generation, consumed)?;
-        let old_end = spill.end();
         let torn_tail_bytes = spill.torn_bytes();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                spilling: spill.has_pending(),
+                spilling: spill.has_pending() || spill.given_up().is_some(),
                 saved,
                 ..State::default()
             }),
@@ -496,7 +517,6 @@ impl Pipeline {
             room: Condvar::new(),
             spill: Mutex::new(spill),
             capacity: config.ring_batches.max(1),
-            old_end,
             rows: AtomicU64::new(0),
             commits: AtomicU64::new(0),
             spilled: AtomicU64::new(0),
@@ -602,6 +622,7 @@ fn spill_loop(shared: &Shared) {
         if group.is_empty() {
             return;
         }
+        let before = state.pushed - (state.overflow.len() + take) as u64;
         state.spiller_busy = true;
         drop(state);
         shared.room.notify_all();
@@ -623,7 +644,8 @@ fn spill_loop(shared: &Shared) {
         state.spiller_busy = false;
         if written.is_err() {
             // A lost batch counts as done, so a flush cannot hang on it.
-            state.done += count;
+            state.unspilled.push_back((count, before));
+            state.finish(0);
             shared.progress.notify_all();
         }
         for batch in group {
@@ -650,6 +672,7 @@ enum Work {
         counted: bool,
         /// Generation and end offset of a replayed record.
         spill_end: Option<(u32, u64)>,
+        replayed: Option<Replayed>,
     },
     CursorsOnly(Vec<Cursor>),
     /// Roots are waiting to be registered and nothing else is.
@@ -659,6 +682,16 @@ enum Work {
     Stop,
 }
 
+/// Where a replayed group came from.
+#[derive(Debug, Clone, Copy)]
+struct Replayed {
+    /// The offset of its first record.
+    from: u64,
+    /// There are no records: the rest of the file is given up, and so many
+    /// records of this run with it.
+    given_up: Option<u64>,
+}
+
 /// How long after the last commit an idle writer runs its one checkpoint.
 const IDLE_CHECKPOINT: Duration = Duration::from_secs(1);
 
@@ -666,6 +699,8 @@ enum Step {
     Work(Work),
     /// The spill state changed; look at the queue again.
     Again,
+    /// The file could not be read: try again after a pause.
+    Later,
     /// Nothing to replay now (closing with records left for the next start).
     Skip,
 }
@@ -681,22 +716,26 @@ fn replay_step(
     (closed, max_events): (bool, usize),
 ) -> Step {
     let mut spill = lock(&shared.spill);
-    if closed && spill.has_pending() {
-        // Quitting: the rest stays in the file for the next start.
+    if closed && (spill.has_pending() || spill.given_up().is_some()) {
+        // Quitting: the rest stays in the file for the next start, and so
+        // does a loss, which may not be possible to commit.
         return Step::Skip;
     }
     let generation = spill.generation();
-    let counted = spill.position() >= shared.old_end;
+    let counted = spill.is_own();
+    let from = spill.position();
     let mut batches: Vec<Batch> = Vec::new();
     let mut events = 0;
     let mut spill_end = 0;
-    // Records of a previous run are not counted in `pushed`, those of this run
-    // are: one commit never holds both.
-    while events < max_events
-        && (batches.is_empty() || (spill.position() >= shared.old_end) == counted)
-    {
-        let Ok(Some(end)) = spill.next(replay) else {
-            break;
+    let mut unreadable = false;
+    while events < max_events {
+        let end = match spill.next(replay) {
+            Ok(Some(end)) => end,
+            Ok(None) => break,
+            Err(_) => {
+                unreadable = true;
+                break;
+            }
         };
         let mut batch = Batch::standard();
         std::mem::swap(&mut batch, replay);
@@ -705,7 +744,13 @@ fn replay_step(
         batches.push(batch);
         spill_end = end;
     }
-    if !batches.is_empty() {
+    if batches.is_empty() && unreadable && spill.read_failures() >= READ_ATTEMPTS {
+        spill.give_up();
+    }
+    // What was read before the damage is committed first: until the loss is
+    // committed too, the file stays and a crash does not hide it.
+    let given_up = spill.given_up().filter(|_| batches.is_empty());
+    if !batches.is_empty() || given_up.is_some() {
         drop(spill);
         let cursors = std::mem::take(&mut lock(&shared.state).cursors);
         return Step::Work(Work::Group {
@@ -714,10 +759,18 @@ fn replay_step(
             cursors,
             from_spill: true,
             counted,
-            spill_end: Some((generation, spill_end)),
+            spill_end: Some(given_up.map_or((generation, spill_end), |file| file.position)),
+            replayed: Some(Replayed {
+                from,
+                given_up: given_up.map(|file| file.own),
+            }),
         });
     }
-    // Everything written so far is replayed (or the rest was a torn tail).
+    if unreadable || spill.has_pending() {
+        // The records are still there: read them again in a moment.
+        return Step::Later;
+    }
+    // Everything written so far is replayed (or counted lost).
     // The file is done only when the spiller has nothing more for it; the
     // lock on the file is held, so it cannot start a record meanwhile.
     let mut state = lock(&shared.state);
@@ -725,7 +778,7 @@ fn replay_step(
         drop(state);
         return Step::Skip;
     }
-    let _ = spill.finish();
+    spill.finish();
     if state.queue.is_empty() {
         state.spilling = false;
     }
@@ -805,6 +858,7 @@ fn next_work(
                 from_spill: false,
                 counted: true,
                 spill_end: None,
+                replayed: None,
             };
         }
         // Nothing queued. Older data in the spill file comes next, while the
@@ -819,7 +873,19 @@ fn next_work(
                     state = lock(&shared.state);
                     continue;
                 }
-                Step::Skip => state = lock(&shared.state),
+                Step::Later => {
+                    std::thread::sleep(FAILING_PAUSE);
+                    state = lock(&shared.state);
+                    continue;
+                }
+                Step::Skip => {
+                    state = lock(&shared.state);
+                    // The spiller may have finished between the look at it
+                    // and this lock, and its wake-up went nowhere.
+                    if !state.closed && state.overflow.is_empty() && !state.spiller_busy {
+                        continue;
+                    }
+                }
             }
         }
         if !state.cursors.is_empty() {
@@ -894,6 +960,7 @@ fn write_loop(
                 from_spill,
                 counted,
                 spill_end,
+                replayed,
             } => {
                 pending.clear();
                 let target = GroupTarget {
@@ -902,6 +969,7 @@ fn write_loop(
                     from_spill,
                     counted,
                     spill_end,
+                    replayed,
                 };
                 commit_group(&mut writer, shared, hooks, &mut batches, &target);
                 dirty_since.get_or_insert_with(Instant::now);
@@ -982,23 +1050,53 @@ struct GroupTarget<'a> {
     from_spill: bool,
     counted: bool,
     spill_end: Option<(u32, u64)>,
+    replayed: Option<Replayed>,
+}
+
+impl GroupTarget<'_> {
+    /// Records of this run that are given up with this commit.
+    fn given_up_own(&self) -> u64 {
+        self.replayed
+            .and_then(|replayed| replayed.given_up)
+            .unwrap_or(0)
+    }
+
+    /// Counts what went with a file that was given up. A loss of a previous
+    /// run alone counts too: it has to become a gap. A lost batch counts as
+    /// done, so a flush cannot hang on it, but only now: a flush counts, and
+    /// the batches of the group are older.
+    fn count_given_up(&self, shared: &Shared, state: &mut State) {
+        if let Some(own) = self.replayed.and_then(|replayed| replayed.given_up) {
+            shared.lost.fetch_add(own.max(1), Ordering::Relaxed);
+            state.finish(own);
+        }
+    }
 }
 
 /// A group the writer could not commit before shutdown: appended to the spill
-/// file (a group that came from it is still there) so the next start replays
-/// it. Counted lost only when the spill file cannot take it either.
-fn give_to_spill(shared: &Shared, group: &mut Vec<Batch>, folded: u64, from_spill: bool) {
-    if !from_spill {
+/// file, or left in it when it came from there, so the next start replays it.
+/// Counted lost only when the spill file cannot take it either.
+fn give_to_spill(shared: &Shared, group: &mut Vec<Batch>, target: &GroupTarget<'_>) {
+    let count = group.len() as u64;
+    let mut spill = lock(&shared.spill);
+    if let Some(replayed) = target.replayed {
+        // Read, not committed: the next start finds the records, or the
+        // damage, again.
+        spill.rewind(replayed.from, count);
+    } else {
         for batch in group.iter() {
-            if lock(&shared.spill).append(batch).is_err() {
+            if spill.append(batch).is_err() {
                 shared.lost.fetch_add(1, Ordering::Relaxed);
             } else {
                 shared.spilled.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
+    drop(spill);
     let mut state = lock(&shared.state);
-    state.done += group.len() as u64 + folded;
+    if target.counted {
+        state.finish(count + target.folded + target.given_up_own());
+    }
     group.clear();
     drop(state);
     shared.progress.notify_all();
@@ -1014,13 +1112,15 @@ fn commit_group(
     target: &GroupTarget<'_>,
 ) {
     let GroupTarget {
-        cursors,
+        mut cursors,
         folded,
         from_spill,
         counted,
         spill_end,
+        ..
     } = *target;
     let mut outcome: Option<Commit> = None;
+    let mut dropped = 0;
     let mut attempt: u32 = 0;
     let write_started = Instant::now();
     // The group is drained after the commit: note the first stamp now (the
@@ -1042,7 +1142,16 @@ fn commit_group(
                 outcome = Some(commit);
                 break;
             }
-            Err(WriteError::UnknownRoot(_)) => break,
+            Err(WriteError::UnknownRoot(_)) => {
+                // These rows can never be stored. The position behind them
+                // has to be, or they would be read again at the next start.
+                dropped = group.len() as u64;
+                group.clear();
+                cursors = &[];
+                if spill_end.is_none() {
+                    break;
+                }
+            }
             Err(_) => {
                 shared.failures.fetch_add(1, Ordering::Relaxed);
                 if attempt < COMMIT_ATTEMPTS {
@@ -1057,7 +1166,7 @@ fn commit_group(
                     tell(hooks, Health::Failing);
                 }
                 if lock(&shared.state).closed {
-                    give_to_spill(shared, group, folded, from_spill);
+                    give_to_spill(shared, group, target);
                     shared.failing.store(false, Ordering::Relaxed);
                     return;
                 }
@@ -1068,10 +1177,13 @@ fn commit_group(
     if shared.failing.swap(false, Ordering::Relaxed) {
         tell(hooks, Health::Recovered);
     }
-    let count = group.len() as u64 + folded;
+    if let Some(position) = spill_end {
+        lock(&shared.spill).committed(position);
+    }
+    let count = group.len() as u64 + dropped + folded;
     let mut state = lock(&shared.state);
     match outcome {
-        Some(commit) => {
+        Some(commit) if dropped == 0 => {
             shared.rows.fetch_add(commit.rows, Ordering::Relaxed);
             shared.commits.fetch_add(1, Ordering::Relaxed);
             if let Some(observer) = &hooks.on_commit {
@@ -1087,13 +1199,14 @@ fn commit_group(
                 });
             }
         }
-        None => {
+        _ => {
             shared.lost.fetch_add(count, Ordering::Relaxed);
         }
     }
     if counted {
-        state.done += count;
+        state.finish(count);
     }
+    target.count_given_up(shared, &mut state);
     for mut batch in group.drain(..) {
         batch.clear();
         if state.free.len() < shared.capacity.min(SPARE_BATCHES) {

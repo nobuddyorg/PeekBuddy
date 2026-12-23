@@ -208,7 +208,7 @@ fn a_stalled_writer_spills_and_the_replay_keeps_the_order() {
     assert_eq!(stored_ts(&dirs.db()), (1..=7_500).collect::<Vec<_>>());
     assert!(ids_are_contiguous(&dirs.db()));
     assert!(
-        !dirs.spill().join("spill.bin").exists(),
+        !spill_file(&dirs).exists(),
         "the spill file was not removed"
     );
 }
@@ -346,7 +346,7 @@ fn a_spill_left_by_a_previous_run_is_replayed_first() {
         committed_before < 5_000,
         "everything was committed before the restart"
     );
-    assert!(dirs.spill().join("spill.bin").exists());
+    assert!(spill_file(&dirs).exists());
 
     // Run 2: the old spill is replayed before new events, ids continue.
     let pipeline = Pipeline::start(open_writer(&dirs.db()), config(&dirs)).unwrap();
@@ -360,6 +360,122 @@ fn a_spill_left_by_a_previous_run_is_replayed_first() {
     expected.extend(100_000..100_010);
     assert_eq!(stored_ts(&dirs.db()), expected);
     assert!(ids_are_contiguous(&dirs.db()));
+}
+
+/// The spill file, or where the first one will be.
+fn spill_file(dirs: &Dirs) -> PathBuf {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dirs.spill())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort();
+    files
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| dirs.spill().join("spill-0000000001.bin"))
+}
+
+/// Pushes batches of 250 events until `count` of them went to the spill file,
+/// while the writer is blocked. Returns the last `ts` pushed.
+fn spill_batches(pipeline: &Pipeline, first: u64, count: u64) -> u64 {
+    let producer = pipeline.producer();
+    let before = pipeline.stats().spilled_batches;
+    let mut next = first;
+    let mut overflowed = 0;
+    while overflowed < count {
+        overflowed += u64::from(push_events(&producer, next, 250));
+        next += 250;
+    }
+    wait_until("the batches to be in the spill file", || {
+        pipeline.stats().spilled_batches >= before + count
+    });
+    next - 1
+}
+
+#[test]
+fn a_spill_file_that_cannot_be_read_for_a_moment_loses_nothing() {
+    let dirs = Dirs::new("read-error");
+    let (pipeline, blocked, entered) = blocked_pipeline(&dirs, open_writer(&dirs.db()));
+    push_events(&pipeline.producer(), 1, 250);
+    wait_until("the writer to stop", || entered.load(Ordering::Acquire));
+    let last = spill_batches(&pipeline, 251, 10);
+    // The file is out of reach when the replay opens it, and back later.
+    let (file, away) = (spill_file(&dirs), dirs.root.join("away.bin"));
+    std::fs::rename(&file, &away).unwrap();
+    blocked.store(false, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::rename(&away, &file).unwrap();
+    let flushed = pipeline.flush(Duration::from_secs(20)).unwrap();
+    assert_eq!(flushed.lost_batches, 0);
+    drop(pipeline.close());
+    assert_eq!(stored_ts(&dirs.db()), (1..=last).collect::<Vec<_>>());
+    assert!(!file.exists(), "the spill file was not removed");
+}
+
+#[test]
+fn a_spill_file_that_stays_unreadable_is_counted_lost_and_ingest_goes_on() {
+    let dirs = Dirs::new("read-error-for-good");
+    let (pipeline, blocked, entered) = blocked_pipeline(&dirs, open_writer(&dirs.db()));
+    push_events(&pipeline.producer(), 1, 250);
+    wait_until("the writer to stop", || entered.load(Ordering::Acquire));
+    let last = spill_batches(&pipeline, 251, 10);
+    let away = dirs.root.join("away.bin");
+    std::fs::rename(spill_file(&dirs), &away).unwrap();
+    blocked.store(false, Ordering::Release);
+    let flushed = pipeline.flush(Duration::from_secs(30)).unwrap();
+    assert!(flushed.lost_batches > 0, "a loss went unnoticed");
+    assert_eq!(flushed.rows + flushed.lost_batches * 250, last);
+    push_events(&pipeline.producer(), last + 1, 10);
+    let after = pipeline.flush(Duration::from_secs(20)).unwrap();
+    assert_eq!(after.rows, flushed.rows + 10);
+    drop(pipeline.close());
+}
+
+#[test]
+fn a_spill_record_damaged_while_running_is_counted_lost_not_silent() {
+    let dirs = Dirs::new("damaged");
+    let (pipeline, blocked, entered) = blocked_pipeline(&dirs, open_writer(&dirs.db()));
+    push_events(&pipeline.producer(), 1, 250);
+    wait_until("the writer to stop", || entered.load(Ordering::Acquire));
+    let last = spill_batches(&pipeline, 251, 10);
+    let file = spill_file(&dirs);
+    let mut bytes = std::fs::read(&file).unwrap();
+    let middle = bytes.len() / 2;
+    *bytes.get_mut(middle).unwrap() ^= 0xFF;
+    std::fs::write(&file, &bytes).unwrap();
+    blocked.store(false, Ordering::Release);
+    let flushed = pipeline.flush(Duration::from_secs(20)).unwrap();
+    assert!(flushed.lost_batches > 0, "a loss went unnoticed");
+    assert_eq!(flushed.rows + flushed.lost_batches * 250, last);
+    drop(pipeline.close());
+}
+
+#[test]
+fn a_new_spill_after_the_one_of_a_previous_run_is_counted_when_flushed() {
+    let dirs = Dirs::new("second-spill");
+    let (pipeline, blocked, entered) = blocked_pipeline(&dirs, open_writer(&dirs.db()));
+    push_events(&pipeline.producer(), 1, 250);
+    wait_until("the writer to stop", || entered.load(Ordering::Acquire));
+    let first = spill_batches(&pipeline, 251, 20);
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        blocked.store(false, Ordering::Release);
+    });
+    drop(pipeline.close());
+    closer.join().unwrap();
+    let file = spill_file(&dirs);
+    assert!(file.exists());
+
+    // Run 2 replays the old file, removes it, and spills into a new one.
+    let stalled = Arc::new(AtomicBool::new(false));
+    let pipeline = start_with_gate(&dirs, &stalled);
+    wait_until("the old file to be replayed", || !file.exists());
+    stalled.store(true, Ordering::Release);
+    let last = spill_batches(&pipeline, first + 1, 3);
+    stalled.store(false, Ordering::Release);
+    pipeline.flush(Duration::from_secs(20)).unwrap();
+    drop(pipeline.close());
+    assert_eq!(stored_ts(&dirs.db()), (1..=last).collect::<Vec<_>>());
 }
 
 #[test]

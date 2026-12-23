@@ -11,7 +11,7 @@ spill file and what is deliberately not done. The code is in
 ```text
 capture thread --Batch--> ring --> writer thread --> segment.db (WAL)
                   |
-                  +-- ring full / spill active --> overflow --> spill thread --> spill/spill.bin
+                  +-- ring full / spill active --> overflow --> spill thread --> spill/spill-N.bin
                                                                    (replayed in order by the writer)
 ```
 
@@ -58,19 +58,25 @@ runs `wal_checkpoint(TRUNCATE)` and closes the file.
 
 If the writer stalls (a slow disk, a long checkpoint, Defender scanning the
 WAL) the ring fills. From then on batches go to an in-memory overflow list and
-a second thread appends them to `spill/spill.bin` as `length | CRC-32 |
-payload` records. While a spill is active **everything** goes there, so ids
-stay in order; once the ring and the overflow are empty the writer replays the
-file record by record and removes it.
+a second thread appends them to `spill/spill-<generation>.bin` as `length |
+CRC-32 | payload` records. While a spill is active **everything** goes there, so
+ids stay in order; once the ring and the overflow are empty the writer replays
+the file record by record and removes it.
 
 - The replay position (file generation and byte offset) is committed in the
   same transaction as the replayed rows (`meta.spill_gen`, `meta.spill_offset`).
   After a crash or a quit in the middle of a replay the next start resumes
   exactly after the last record that reached the database: no record is
   committed twice. (A property test found the duplicate this prevents.)
-- A torn tail (a crash in the middle of an append) ends the replay at the last
-  whole record. The batch being appended is lost and is covered by the
-  reconcile pass.
+- Every generation has a file of its own, and a generation is never used twice.
+  The file of an earlier run is replayed, never appended to, and a file is
+  removed only after a position behind it was committed.
+- What cannot be read is given up from the first bad record to the end of the
+  file: a torn tail (a crash in the middle of an append), damage, a file that
+  another program does not let go for 5 seconds. The whole records before it are
+  committed first. The loss is counted in `lost_batches` when the position
+  behind the file is committed; until then the file stays as it is, so a crash
+  in between neither hides the loss nor loses a file that is only locked.
 - A commit that fails (a full disk: `SQLITE_FULL`, a file that refuses writes)
   is not given up. The writer keeps the group, retries every 100 ms and
   reports `Stats::failing` and `commit_failures`; pushes fill the ring and then

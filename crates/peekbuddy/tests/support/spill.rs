@@ -5,21 +5,21 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::engine::{quit_within, spawn, wait_for_window, wait_until_settled};
+use crate::spill_files::is_spilled;
 
 /// Rows still in the spill file when the engine quit are durable, and the
 /// next start replays them (an engine that is quitting does not drain a
-/// backlog first). Starts the engine again until the file is gone, so that
+/// backlog first). Starts the engine again until the files are gone, so that
 /// the log holds what the run produced before it is judged.
 pub fn drain_spill(data: &Path) {
-    let spill = data.join("spill").join("spill.bin");
     for _ in 0..5 {
-        if !spill.exists() {
+        if !is_spilled(data) {
             return;
         }
         let mut engine = spawn(data);
         let window = wait_for_window(data, &mut engine.0);
         let deadline = Instant::now() + Duration::from_mins(30);
-        while spill.exists() {
+        while is_spilled(data) {
             assert!(
                 Instant::now() < deadline,
                 "the spill file was not replayed in 30 minutes"
