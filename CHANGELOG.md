@@ -3,6 +3,18 @@
 All notable changes to PeekBuddy are in this file. It is generated from the
 commit messages by release-plz and git-cliff.
 
+## [1.3.4] - 2026-12-24
+
+### Fixes (1.3.4)
+
+- **store:** Never lose spilled batches silently ([#789](https://github.com/nobuddyorg/PeekBuddy/pull/789))
+- **engine:** Repeat a walk whose rows were not durable ([#790](https://github.com/nobuddyorg/PeekBuddy/pull/790))
+
+### Tests (1.3.4)
+
+- Fix the beta and high-rate nightlies ([#785](https://github.com/nobuddyorg/PeekBuddy/pull/785))
+- **perf:** Judge the nightlies by the engine only ([#787](https://github.com/nobuddyorg/PeekBuddy/pull/787))
+
 ## [1.3.3] - 2026-12-18
 
 ### Other (1.3.3)
