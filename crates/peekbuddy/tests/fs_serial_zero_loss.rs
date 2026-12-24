@@ -61,10 +61,9 @@ fn phase(since: Instant, label: &str) {
 fn wait_for_baseline(data: &Path) {
     let deadline = Instant::now() + Duration::from_secs(180);
     while !all_rows(data).iter().any(|row| {
-        matches!(
-            row.kind,
-            Kind::BaselineEstablished | Kind::ReconcileFinished
-        )
+        // `raw_mask` 1: the walk was given up and runs again.
+        row.kind == Kind::BaselineEstablished
+            || row.kind == Kind::ReconcileFinished && row.raw_mask == 0
     }) {
         assert!(Instant::now() < deadline, "no baseline in 180 s");
         std::thread::sleep(Duration::from_millis(250));

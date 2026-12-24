@@ -465,11 +465,10 @@ impl Observer for ReconcileSignals {
         self.0.signal(root, Signal::ReconcileStarted);
     }
 
-    fn finished(&self, root: RootIdx, summary: Option<&peekbuddy_core::reconcile::walk::Summary>) {
-        let cancelled = summary.is_some_and(|s| s.cancelled);
+    fn finished(&self, root: RootIdx, again: bool) {
         self.0.signal(
             root,
-            if cancelled {
+            if again {
                 Signal::ReconcileCancelled
             } else {
                 Signal::ReconcileDone
@@ -797,13 +796,9 @@ impl Host {
                     ReconcileSignals(s.clone()).started(root);
                 }
             }
-            fn finished(
-                &self,
-                root: RootIdx,
-                summary: Option<&peekbuddy_core::reconcile::walk::Summary>,
-            ) {
+            fn finished(&self, root: RootIdx, again: bool) {
                 if let Some(s) = self.0.get() {
-                    ReconcileSignals(s.clone()).finished(root, summary);
+                    ReconcileSignals(s.clone()).finished(root, again);
                 }
             }
         }

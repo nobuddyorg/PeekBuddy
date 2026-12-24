@@ -761,6 +761,8 @@ fn walks_done(data: &Path, before: i64) -> bool {
                     row.kind,
                     Kind::BaselineEstablished | Kind::ReconcileFinished
                 )
+                // 1: the walk was given up and runs again.
+                && (row.kind == Kind::BaselineEstablished || row.raw_mask == 0)
         })
         .count();
     done >= MANY_ROOTS

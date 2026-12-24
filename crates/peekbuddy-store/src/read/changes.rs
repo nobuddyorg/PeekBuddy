@@ -441,7 +441,7 @@ impl Run {
     ) -> rusqlite::Result<()> {
         let mut statement = conn.prepare(
             "SELECT e.id, e.kind, e.node_id, e.file_id, e.file_id_hi, e.root_id, e.is_dir, \
-             n.parent_id, n.name, n.name_w \
+             n.parent_id, n.name, n.name_w, e.raw_mask \
              FROM event e LEFT JOIN node n ON n.id = e.node_id \
              WHERE e.id > ?1 ORDER BY e.id",
         )?;
@@ -462,6 +462,11 @@ impl Run {
             let is_dir: bool = row.get(6)?;
             // Rows that say nothing about a path need no path.
             if op_for(kind, is_dir, (), 0, 0).is_none() {
+                continue;
+            }
+            // 1: the walk was given up and runs again; 2: it could not look
+            // for what came and went inside the gap. The gap is still open.
+            if kind == Kind::ReconcileFinished && row.get::<_, i64>(10)? != 0 {
                 continue;
             }
             let about_root = kind.is_gap() || kind == Kind::ReconcileFinished;

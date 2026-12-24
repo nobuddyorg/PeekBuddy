@@ -28,9 +28,16 @@ pub struct Config<'a> {
     /// What the live stream created since the last walk, to find the entries
     /// that were created and deleted inside a gap (#290). `None` skips that.
     pub live: Option<&'a dyn LiveLog>,
+    /// A log that cannot be read ends the walk as one to be repeated;
+    /// otherwise it goes on with what was read.
+    pub live_required: bool,
 }
 
 /// What a walk found.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one walk, not a state"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Summary {
     /// Entries seen on disk.
@@ -47,8 +54,11 @@ pub struct Summary {
     pub baseline: bool,
     /// The walk was cancelled; the snapshot is as it was before.
     pub cancelled: bool,
-    /// The rows could not be made durable; the snapshot is as it was before.
+    /// The rows could not be made durable, or the live log not be read; the
+    /// snapshot is as it was before, and the walk has to run again.
     pub not_durable: bool,
+    /// The live log could not be read.
+    pub log_unread: bool,
 }
 
 /// A directory still to list.
@@ -130,6 +140,16 @@ impl<R: RowOut> Walk<'_, R> {
         event.src_ts = counts.2;
         self.out.row(&event, &[]);
     }
+
+    /// Ends a walk that has to run again: its finish row says it was not
+    /// finished. The row is only queued, as the store may be behind.
+    fn abandon<N: Snapshot>(mut self, snapshot: &mut N) -> Summary {
+        snapshot.rollback();
+        self.summary.not_durable = true;
+        let counts = (self.summary.scanned, self.summary.changed, 0);
+        self.state_row(Kind::ReconcileFinished, 1, counts);
+        self.summary
+    }
 }
 
 /// Walks the root and reports what differs from the snapshot.
@@ -154,7 +174,12 @@ where
     match walk(cfg, source, snapshot, out, known) {
         Ok(summary) => Ok(summary),
         Err(error) => {
-            snapshot.rollback();
+            if known.is_some() {
+                let summary = Summary::default();
+                Walk { cfg, out, summary }.abandon(snapshot);
+            } else {
+                snapshot.rollback();
+            }
             Err(error)
         }
     }
@@ -336,14 +361,17 @@ where
         if !baseline {
             walk.state_row(Kind::ReconcileFinished, 1, counts);
         }
-        walk.out.flush();
+        walk.out.flush(cfg.cancel);
         return Ok(walk.summary);
     }
     if !baseline {
         settle(&mut walk, snapshot, root, &created, deleted)?;
         if let Some(live) = cfg.live {
-            // The rows of the live stream must be durable to be read back.
-            walk.out.flush();
+            // The rows of the live stream must be durable to be read back:
+            // what is missing in the log is missing in the lookup (#594).
+            if !walk.out.flush(cfg.cancel) {
+                return Ok(walk.abandon(snapshot));
+            }
             // A path that is gone and that the walk did not already report as
             // deleted: created live, then deleted during the gap. A second
             // row for one that was reported is harmless (the derived view
@@ -353,7 +381,7 @@ where
             // are written as the queue moves on.
             let mut gone = GoneQueue::default();
             let mut cancelled = false;
-            live.since_last_walk(root, &mut |path, row| {
+            let read = live.since_last_walk(root, &mut |path, row| {
                 if cfg.cancel.load(Ordering::Acquire) {
                     cancelled = true;
                     return false;
@@ -376,6 +404,7 @@ where
                 true
             });
             walk.summary.cancelled |= cancelled;
+            walk.summary.log_unread = read.is_err();
             if !walk.summary.cancelled {
                 gone.drain(|path| {
                     walk.row(Kind::ReconciledDeleted, path, &Meta::default());
@@ -385,30 +414,42 @@ where
                 snapshot.rollback();
                 let counts = (walk.summary.scanned, walk.summary.changed, 0);
                 walk.state_row(Kind::ReconcileFinished, 1, counts);
-                walk.out.flush();
+                walk.out.flush(cfg.cancel);
                 return Ok(walk.summary);
+            }
+            if walk.summary.log_unread && cfg.live_required {
+                return Ok(walk.abandon(snapshot));
             }
         }
     }
-    if baseline {
+    if baseline && root_listed {
         let counts = (walk.summary.files, walk.summary.dirs, 0);
-        if root_listed {
-            walk.state_row(Kind::BaselineEstablished, 0, counts);
-        }
-    } else {
-        let elapsed = (cfg.clock)().1.saturating_sub(started) / 100;
-        let counts = (walk.summary.scanned, walk.summary.changed, elapsed);
-        walk.state_row(Kind::ReconcileFinished, 0, counts);
+        walk.state_row(Kind::BaselineEstablished, 0, counts);
     }
-    if !walk.out.flush() {
-        snapshot.rollback();
-        walk.summary.not_durable = true;
-        return Ok(walk.summary);
+    if !walk.out.flush(cfg.cancel) {
+        if baseline {
+            snapshot.rollback();
+            walk.summary.not_durable = true;
+            return Ok(walk.summary);
+        }
+        return Ok(walk.abandon(snapshot));
     }
     if root_listed && known_depth != Some(cfg.depth) {
         snapshot.set_baselined(root, cfg.depth)?;
     }
     snapshot.commit()?;
+    if !baseline {
+        // Last of all: the next walk looks for live rows from the newest
+        // finished walk on, so this row must never be in the log for a walk
+        // that was rolled back, or without the rows before it. If it is lost
+        // itself, the next walk only looks further back.
+        let elapsed = (cfg.clock)().1.saturating_sub(started) / 100;
+        let counts = (walk.summary.scanned, walk.summary.changed, elapsed);
+        // 2: what came and went inside the gap may be missing.
+        let mask = if walk.summary.log_unread { 2 } else { 0 };
+        walk.state_row(Kind::ReconcileFinished, mask, counts);
+        walk.out.flush(cfg.cancel);
+    }
     Ok(walk.summary)
 }
 

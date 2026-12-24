@@ -405,9 +405,9 @@ impl Producer {
     /// Registers a root with the running writer. The writer registers it
     /// before it writes anything it takes from the ring or the spill file
     /// afterwards, so a batch pushed after this call never meets an unknown
-    /// root (which would cost the whole group). Does not wait for the disk;
-    /// a root that cannot be registered leaves its rows unwritable, as at
-    /// start.
+    /// root (which would cost the whole group). Does not wait for the disk.
+    /// A root that cannot be registered (a full disk) is tried again with
+    /// every write; until then its rows are lost, and counted so.
     pub fn register_root(&self, info: RootInfo) {
         let mut state = lock(&self.shared.state);
         state.roots.retain(|queued| queued.idx != info.idx);
@@ -423,6 +423,21 @@ impl Producer {
     pub fn set_caps(&self, caps: Caps, now: u64) {
         lock(&self.shared.state).caps = Some((caps, now));
         self.shared.writer_wake.notify_one();
+    }
+
+    /// Waits until everything pushed before the call is committed, however
+    /// long that takes, as long as the writer gets on: gives up when it has
+    /// committed nothing for `stalled`, or when `stop` is set.
+    ///
+    /// # Errors
+    ///
+    /// [`FlushTimeout`].
+    pub fn flush_while_moving(
+        &self,
+        stalled: Duration,
+        stop: &AtomicBool,
+    ) -> Result<Flushed, FlushTimeout> {
+        flush_moving(&self.shared, stalled, stop)
     }
 
     /// The cursor of `root` to resume from (#260): the last one handed to
@@ -460,6 +475,45 @@ fn flush_shared(shared: &Shared, deadline: Duration) -> Result<Flushed, FlushTim
         lost_batches: shared.lost.load(Ordering::Relaxed),
     })
 }
+
+/// [`Producer::flush_while_moving`].
+fn flush_moving(
+    shared: &Shared,
+    stalled: Duration,
+    stop: &AtomicBool,
+) -> Result<Flushed, FlushTimeout> {
+    let mut state = lock(&shared.state);
+    let target = state.pushed;
+    // The replay of an earlier run's spill commits without counting batches.
+    let position = |state: &State| (state.done, shared.commits.load(Ordering::Relaxed));
+    let mut last = position(&state);
+    let mut since = Instant::now();
+    while state.done < target {
+        if stop.load(Ordering::Acquire) {
+            return Err(FlushTimeout);
+        }
+        let now = position(&state);
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= stalled {
+            return Err(FlushTimeout);
+        }
+        state = shared
+            .progress
+            .wait_timeout(state, STOP_CHECK.min(stalled))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+    drop(state);
+    Ok(Flushed {
+        rows: shared.rows.load(Ordering::Relaxed),
+        lost_batches: shared.lost.load(Ordering::Relaxed),
+    })
+}
+
+/// How often [`Producer::flush_while_moving`] looks at its stop flag.
+const STOP_CHECK: Duration = Duration::from_millis(100);
 
 /// What a flush reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -930,6 +984,7 @@ fn write_loop(
     let mut pending = Pending::new();
     let mut replay = Batch::standard();
     let mut dirty_since: Option<Instant> = None;
+    let mut unregistered: Vec<RootInfo> = Vec::new();
     loop {
         let work = next_work(
             shared,
@@ -941,7 +996,7 @@ fn write_loop(
         );
         // After the work was taken: a root registered before any of its
         // batches was pushed is in the list by now.
-        register_roots(&mut writer, shared);
+        register_roots(&mut writer, shared, &mut unregistered);
         apply_caps(&mut writer, shared);
         match work {
             Work::Stop => return writer,
@@ -1012,14 +1067,16 @@ fn apply_caps(writer: &mut Writer, shared: &Shared) {
     let _ = writer.flush_system_rows();
 }
 
-/// Registers the roots queued by [`Producer::register_root`].
-fn register_roots(writer: &mut Writer, shared: &Shared) {
-    let roots = std::mem::take(&mut lock(&shared.state).roots);
-    for info in &roots {
-        // A failure leaves the root unknown: its rows are dropped with their
-        // group and counted lost, which the engine reports as a gap.
-        let _ = writer.register_root(info);
+/// Registers the roots queued by [`Producer::register_root`], and those that
+/// `failed` before.
+fn register_roots(writer: &mut Writer, shared: &Shared, failed: &mut Vec<RootInfo>) {
+    for info in std::mem::take(&mut lock(&shared.state).roots) {
+        failed.retain(|earlier| earlier.idx != info.idx);
+        failed.push(info);
     }
+    // One that fails is unknown to the writer: its rows are dropped with their
+    // group and counted lost, which the engine reports as a gap.
+    failed.retain(|info| writer.register_root(info).is_err());
 }
 
 /// A passive checkpoint, counted and timed: the writer commits nothing while

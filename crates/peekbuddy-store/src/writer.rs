@@ -277,6 +277,16 @@ impl Writer {
     ///
     /// SQLite failures.
     pub fn register_root(&mut self, info: &RootInfo) -> Result<(), WriteError> {
+        let result = self.try_register_root(info);
+        if result.is_err() {
+            // The ids of nodes that were rolled back: SQLite gives them to
+            // other nodes later.
+            self.interner.clear();
+        }
+        result
+    }
+
+    fn try_register_root(&mut self, info: &RootInfo) -> Result<(), WriteError> {
         let tx = self.conn.transaction()?;
         let found_vol = tx
             .query_row(
@@ -1434,6 +1444,56 @@ pub(crate) mod tests {
         let after = count(&writer, "SELECT count(*) FROM root")
             + count(&writer, "SELECT count(*) FROM vol");
         assert_eq!(before, after);
+    }
+
+    /// The writer registers a root again when it failed, on a full disk say.
+    /// The nodes of the first try were rolled back, and the next ones got
+    /// their ids: paths led in circles.
+    #[test]
+    fn a_root_registered_after_a_failure_has_its_path() {
+        let mut writer = memory_writer();
+        let info = RootInfo {
+            idx: RootIdx(2),
+            vol: VolInfo {
+                guid: String::from(r"\\?\Volume{1}\"),
+                serial: 42,
+                letter: Some(String::from("C:")),
+                journal_id: None,
+            },
+            path: units(r"\\?\C:\New\Projects\second"),
+            recursive: true,
+        };
+        writer
+            .connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER full BEFORE INSERT ON main.node \
+                 WHEN NEW.name = 'second' \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+            )
+            .unwrap();
+        assert!(writer.register_root(&info).is_err());
+        writer
+            .connection()
+            .execute_batch("DROP TRIGGER full")
+            .unwrap();
+        writer.write(&[batch(1, 1, 0)], &[]).unwrap();
+        writer.register_root(&info).unwrap();
+        writer.write(&[batch(2, 1, 2)], &[]).unwrap();
+        let path: String = writer
+            .connection()
+            .query_row(
+                "WITH RECURSIVE up(id, path, depth) AS ( \
+                   SELECT n.parent_id, n.name, 0 FROM event e \
+                     JOIN node n ON n.id = e.node_id WHERE e.ts = 2 \
+                   UNION ALL \
+                   SELECT n.parent_id, n.name || '|' || path, depth + 1 \
+                     FROM up JOIN node n ON n.id = up.id WHERE depth < 20 \
+                 ) SELECT path FROM up ORDER BY depth DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(path, "C:|New|Projects|second|sub|file2.txt");
     }
 
     #[test]

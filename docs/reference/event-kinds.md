@@ -33,7 +33,7 @@ writes what it found as reconciled rows.
 | 13 | `ReconciledDeleted` | The walk found a file that vanished during a gap. |
 | 20 | `ReconciledRenamed` | The walk found a file under a new name or place (same file id); the row carries the new path. |
 | 21 | `ReconcileStarted` | A walk of a root started. `raw_mask` is 1 plus the tag of the gap reason that asked for it, 0 when none did. |
-| 22 | `ReconcileFinished` | A walk finished: `size` is the entries scanned, `file_id` the rows it wrote, `src_ts` its duration in 100 ns ticks. `raw_mask` is 1 when it was cancelled. |
+| 22 | `ReconcileFinished` | A walk finished: `size` is the entries scanned, `file_id` the rows it wrote, `src_ts` its duration in 100 ns ticks. `raw_mask` is 1 when it was cancelled or given up and runs again, 2 when a part of the log could not be read: what came and went inside the gap may be missing. |
 | 23 | `BaselineEstablished` | The first scan of a root wrote its baseline: `size` is the files, `file_id` the directories found. No row per file is written. |
 | 24 | `AccessDenied` | A directory could not be listed; one row per directory per run. |
 

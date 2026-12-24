@@ -77,6 +77,7 @@ fn reconcile_to(
         cancel: &cancel,
         clock,
         live: None,
+        live_required: true,
     };
     let mut rows = Rows::new();
     let summary = run(&cfg, tree, snapshot, &mut rows).unwrap();
@@ -366,6 +367,7 @@ fn a_cancel_stops_within_a_directory_and_keeps_the_previous_snapshot() {
         cancel: &cancel,
         clock,
         live: None,
+        live_required: true,
     };
     let mut rows = Rows::new();
     let summary = run(&cfg, &mut source, &mut s, &mut rows).unwrap();
@@ -393,6 +395,7 @@ fn rows_that_are_not_durable_keep_the_snapshot_where_it_was() {
         cancel: &cancel,
         clock,
         live: None,
+        live_required: true,
     };
     let mut rows = Rows::new();
     rows.durable = false;
@@ -406,6 +409,132 @@ fn rows_that_are_not_durable_keep_the_snapshot_where_it_was() {
         rows.differences(),
         [(Kind::ReconciledCreated, String::from("b.txt"))]
     );
+}
+
+/// #594: the first flush of a walk ran into its deadline while the last one
+/// succeeded. The lookup of the live rows then missed what was not in the log
+/// yet, and the walk still ended as finished: a file that was created live and
+/// deleted in the gap stayed in the log.
+#[test]
+fn a_walk_whose_live_rows_were_not_durable_is_not_finished() {
+    for with_live in [true, false] {
+        let (mut t, mut s) = baselined(&[("a", dir(1))]);
+        t.set(&u("b.txt"), file(2, 1, 1, 1));
+        let before = s.paths(1);
+        let live = crate::reconcile::memory::MemoryLive::created(vec![u("gone.txt")]);
+        let cancel = AtomicBool::new(false);
+        let cfg = Config {
+            root: RootIdx(1),
+            vol: VolIdx(0),
+            depth: Depth::Tree,
+            reason: Some(GapReason::BufferOverflow),
+            cancel: &cancel,
+            clock,
+            // Without a live log the first flush is the one before the end.
+            live: with_live.then_some(&live as &dyn LiveLog),
+            live_required: true,
+        };
+        let mut rows = Rows::new();
+        rows.failing = 1;
+        let summary = run(&cfg, &mut t, &mut s, &mut rows).unwrap();
+        assert!(summary.not_durable && !summary.cancelled);
+        assert_eq!(s.paths(1), before);
+        assert_eq!(
+            rows.rows.last().map(|r| (r.0, r.2.raw_mask)),
+            Some((Kind::ReconcileFinished, 1))
+        );
+        // The repeat finds both, and is finished.
+        let (summary, rows) = reconcile_with_live(&mut t, &mut s, &live);
+        assert!(!summary.not_durable);
+        assert_eq!(
+            rows.differences(),
+            [
+                (Kind::ReconciledCreated, String::from("b.txt")),
+                (Kind::ReconciledDeleted, String::from("gone.txt"))
+            ]
+        );
+        assert_eq!(
+            rows.rows.last().map(|r| (r.0, r.2.raw_mask)),
+            Some((Kind::ReconcileFinished, 0))
+        );
+    }
+}
+
+/// The log and the snapshot agree whichever flush fails: a walk that was
+/// rolled back never says it finished, one that was committed always does.
+#[test]
+fn a_walk_says_it_finished_exactly_when_the_snapshot_moved() {
+    struct FailsAt(Rows, usize);
+    impl RowOut for FailsAt {
+        fn row(&mut self, event: &Event, name: &[u16]) {
+            self.0.row(event, name);
+        }
+        fn flush(&mut self, _: &AtomicBool) -> bool {
+            self.1 = self.1.wrapping_sub(1);
+            self.1 != 0
+        }
+    }
+    for (failing, finished) in [(1, false), (2, false), (3, true), (4, true)] {
+        let (mut t, mut s) = baselined(&[("a", dir(1))]);
+        let before = s.paths(1);
+        t.set(&u("b.txt"), file(2, 1, 1, 1));
+        let live = crate::reconcile::memory::MemoryLive::created(vec![u("gone.txt")]);
+        let cancel = AtomicBool::new(false);
+        let cfg = Config {
+            root: RootIdx(1),
+            vol: VolIdx(0),
+            depth: Depth::Tree,
+            reason: None,
+            cancel: &cancel,
+            clock,
+            live: Some(&live),
+            live_required: true,
+        };
+        let mut out = FailsAt(Rows::new(), failing);
+        let summary = run(&cfg, &mut t, &mut s, &mut out).unwrap();
+        assert_eq!(summary.not_durable, !finished, "flush {failing}");
+        assert_eq!(s.paths(1) != before, finished, "flush {failing}");
+        assert_eq!(
+            out.0.rows.last().map(|r| (r.0, r.2.raw_mask)),
+            Some((Kind::ReconcileFinished, u32::from(!finished))),
+            "flush {failing}"
+        );
+    }
+}
+
+/// A log that cannot be read may hold entries of the gap: the walk runs again,
+/// or, when the caller has given up on the log, ends with what was read.
+#[test]
+fn a_walk_that_could_not_read_the_log_runs_again_unless_it_may_do_without() {
+    for live_required in [true, false] {
+        let (mut t, mut s) = baselined(&[("a", dir(1))]);
+        let before = s.paths(1);
+        t.set(&u("b.txt"), file(2, 1, 1, 1));
+        let mut live = crate::reconcile::memory::MemoryLive::created(vec![u("gone.txt")]);
+        live.unread = true;
+        let cancel = AtomicBool::new(false);
+        let cfg = Config {
+            root: RootIdx(1),
+            vol: VolIdx(0),
+            depth: Depth::Tree,
+            reason: None,
+            cancel: &cancel,
+            clock,
+            live: Some(&live),
+            live_required,
+        };
+        let mut rows = Rows::new();
+        let summary = run(&cfg, &mut t, &mut s, &mut rows).unwrap();
+        assert!(summary.log_unread);
+        assert_eq!(summary.not_durable, live_required);
+        assert_eq!(s.paths(1) == before, live_required);
+        assert_eq!(
+            rows.rows.last().map(|r| (r.0, r.2.raw_mask)),
+            Some((Kind::ReconcileFinished, if live_required { 1 } else { 2 }))
+        );
+        // What was read is reported either way; the repeat finds that row.
+        assert!(kinds(&rows).contains(&Kind::ReconciledDeleted));
+    }
 }
 
 #[test]
@@ -644,6 +773,7 @@ fn the_finish_row_carries_the_elapsed_time_in_100_tick_units() {
         cancel: &cancel,
         clock: jumping,
         live: None,
+        live_required: true,
     };
     let mut rows = Rows::new();
     run(&cfg, &mut t, &mut s, &mut rows).unwrap();
@@ -709,6 +839,7 @@ fn reconcile_with_live(
         cancel: &cancel,
         clock,
         live: Some(live),
+        live_required: true,
     };
     let mut rows = Rows::new();
     let summary = run(&cfg, tree, snapshot, &mut rows).unwrap();
@@ -766,6 +897,7 @@ fn a_cancel_while_reading_the_live_log_rolls_the_walk_back() {
         cancel: &cancel,
         clock,
         live: Some(&live),
+        live_required: true,
     };
     let mut rows = Rows::new();
     let summary = run(&cfg, &mut t, &mut snapshot, &mut rows).unwrap();
@@ -785,7 +917,10 @@ fn live_deletes_are_not_reported_again_and_repeats_once() {
     for _ in 0..100_000 {
         rows.push((u("a\\tmp.txt"), LiveRow::Created));
     }
-    let live = crate::reconcile::memory::MemoryLive { rows };
+    let live = crate::reconcile::memory::MemoryLive {
+        rows,
+        unread: false,
+    };
     let (_, rows) = reconcile_with_live(&mut t, &mut snapshot, &live);
     let deleted: Vec<String> = rows
         .rows
@@ -939,6 +1074,7 @@ fn a_cancelled_change_of_depth_keeps_the_old_one() {
         cancel: &cancel,
         clock,
         live: None,
+        live_required: true,
     };
     let summary = run(&cfg, &mut t, &mut snapshot, &mut Rows::new()).unwrap();
     assert!(summary.cancelled);
@@ -964,6 +1100,7 @@ fn a_flat_walk_does_not_probe_live_rows_of_subfolders() {
         cancel: &cancel,
         clock,
         live: Some(&live),
+        live_required: true,
     };
     let mut rows = Rows::new();
     run(&cfg, &mut t, &mut snapshot, &mut rows).unwrap();

@@ -43,6 +43,7 @@ fn walk(tree: &mut MemoryTree, db: &mut SnapshotDb) -> (Summary, Rows) {
         cancel: &cancel,
         clock,
         live: None,
+        live_required: true,
     };
     let mut rows = Rows::new();
     let summary = run(&cfg, tree, db, &mut rows).unwrap();
@@ -129,6 +130,7 @@ fn a_rollback_leaves_the_previous_snapshot() {
         cancel: &cancel,
         clock,
         live: None,
+        live_required: true,
     };
     let mut rows = Rows::new();
     rows.durable = false;

@@ -576,6 +576,7 @@ fn reconcile(c: &mut Criterion) {
         cancel: &cancel,
         clock: || (1, 1),
         live: None,
+        live_required: true,
     };
     // The baseline: the measured walks find everything unchanged.
     if run(&cfg, &mut tree, &mut snapshot, &mut Rows::new()).is_err() {

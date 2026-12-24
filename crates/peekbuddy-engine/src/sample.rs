@@ -42,12 +42,16 @@ mod tests {
     #[test]
     fn a_sample_of_this_process_has_plausible_numbers() {
         let mut switches = ContextSwitches::new();
-        // CPU time ticks at about 15 ms: burn a little so it is non-zero.
+        // CPU time ticks at about 15 ms, and on a busy machine this thread may
+        // not run at a tick for a while: burn until one is charged.
         let started = std::time::Instant::now();
-        while started.elapsed() < std::time::Duration::from_millis(40) {
+        let mut sample = take(&mut switches);
+        while sample.user_ticks + sample.kernel_ticks == 0
+            && started.elapsed() < std::time::Duration::from_secs(30)
+        {
             std::hint::black_box(0_u64);
+            sample = take(&mut switches);
         }
-        let sample = take(&mut switches);
         assert!(sample.at_us > 0);
         assert!(sample.private_bytes > 0);
         assert!(sample.working_set > 0);

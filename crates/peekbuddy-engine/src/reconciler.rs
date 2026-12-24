@@ -10,12 +10,12 @@
 //! The rows go to the store through [`StoreRows`]; the snapshot is committed
 //! only after those rows are durable.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use peekbuddy_core::event::{Event, GapReason, RootIdx, VolIdx};
 use peekbuddy_core::name::WideStr;
@@ -27,15 +27,56 @@ use peekbuddy_win::reconcile::{BackgroundMode, DirLister};
 
 use crate::live_filters::{FiltersInUse, LiveFilters};
 
-/// How long a walk waits for its rows to reach the disk.
-const FLUSH_DEADLINE: Duration = Duration::from_secs(30);
+/// How long a walk waits for its rows while the store commits nothing. While
+/// it does commit there is no limit: a walk that gave up on a slow disk would
+/// write all of its rows once more.
+const STALLED: Duration = Duration::from_secs(30);
+/// The pause before a root whose walk failed is walked again. It doubles with
+/// every one that fails in a row: on a snapshot or a segment that is damaged
+/// for good, each repeat lists the whole tree for nothing. The other roots do
+/// not wait for it.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_mins(5);
+/// Walks in a row that may fail because the log cannot be read, half a
+/// minute in all. The one after them does without what cannot be read: a
+/// damaged segment does not heal, and the watch would show its gap for ever.
+const UNREAD_WALKS: u32 = 5;
+
+/// A root whose last walk failed.
+#[derive(Debug, Clone, Copy)]
+struct Trouble {
+    /// It is not walked before.
+    until: Instant,
+    /// The pause after the next walk that fails.
+    pause: Duration,
+    /// Walks since the last good one that could not read the log.
+    unread: u32,
+}
+
+impl Trouble {
+    fn new() -> Self {
+        Self {
+            until: Instant::now(),
+            pause: FIRST_PAUSE,
+            unread: 0,
+        }
+    }
+
+    fn rest(&mut self) {
+        self.until = Instant::now() + self.pause;
+        self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+    }
+}
+
+type Troubles = HashMap<RootIdx, Trouble>;
 
 /// Told when a walk starts and ends, so the lifecycle machine can follow.
 pub trait Observer: Send + Sync + 'static {
     /// A walk of `root` started.
     fn started(&self, root: RootIdx);
-    /// A walk of `root` ended; `summary` is `None` when it could not run.
-    fn finished(&self, root: RootIdx, summary: Option<&Summary>);
+    /// A walk of `root` ended. `again`: it was cancelled or it failed, so it
+    /// has to be repeated.
+    fn finished(&self, root: RootIdx, again: bool);
 }
 
 /// An observer that does nothing.
@@ -44,7 +85,7 @@ pub struct NoObserver;
 
 impl Observer for NoObserver {
     fn started(&self, _: RootIdx) {}
-    fn finished(&self, _: RootIdx, _: Option<&Summary>) {}
+    fn finished(&self, _: RootIdx, _: bool) {}
 }
 
 /// One root the worker can walk.
@@ -130,11 +171,11 @@ impl RowOut for StoreRows {
         self.batch = Some(batch);
     }
 
-    fn flush(&mut self) -> bool {
+    fn flush(&mut self, stop: &AtomicBool) -> bool {
         if self.batch.as_ref().is_some_and(|b| !b.is_empty()) {
             self.send();
         }
-        match self.producer.flush(FLUSH_DEADLINE) {
+        match self.producer.flush_while_moving(STALLED, stop) {
             Ok(flushed) => {
                 // Batches lost since the last walk may have held rows of this
                 // one: the snapshot must not move past rows that are gone.
@@ -316,9 +357,9 @@ impl Reconciler {
     #[must_use]
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let mut state = lock(&self.shared.state);
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         while !(state.queue.is_empty() && state.running.is_none() && state.again.is_none()) {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return false;
             }
@@ -355,6 +396,89 @@ impl Drop for Reconciler {
     }
 }
 
+/// Waits for the next root to walk: the first one queued that does not rest
+/// after a walk that failed. `None` when the worker stops.
+fn next_root(shared: &Shared, troubles: &Troubles) -> Option<(RootIdx, Option<GapReason>)> {
+    let mut state = lock(&shared.state);
+    loop {
+        if state.stop {
+            return None;
+        }
+        let now = Instant::now();
+        let left = |root: RootIdx| {
+            troubles
+                .get(&root)
+                .map_or(Duration::ZERO, |trouble: &Trouble| {
+                    trouble.until.saturating_duration_since(now)
+                })
+        };
+        let ready = state
+            .queue
+            .iter()
+            .position(|(root, _)| left(*root).is_zero());
+        if let Some(next) = ready.and_then(|at| state.queue.remove(at)) {
+            state.running = Some(next.0);
+            shared.cancel.store(false, Ordering::Release);
+            return Some(next);
+        }
+        // No timer unless a root rests.
+        state = match state.queue.iter().map(|(root, _)| left(*root)).min() {
+            Some(rest) => {
+                shared
+                    .wake
+                    .wait_timeout(state, rest)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+            }
+            None => shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        };
+    }
+}
+
+/// The root that was running is not any more; it is queued again as `next`,
+/// or when it was asked for meanwhile.
+fn done_with(shared: &Shared, next: Option<(RootIdx, Option<GapReason>)>) {
+    let mut state = lock(&shared.state);
+    state.running = None;
+    let again = state.again.take();
+    if let Some(next) = next.or(again).filter(|_| !state.stop) {
+        state.queue.push_back(next);
+    }
+    drop(state);
+    shared.idle.notify_all();
+}
+
+/// Takes the outcome of a walk into account; returns why it has to run again,
+/// unless it was only cancelled.
+fn judge(
+    troubles: &mut Troubles,
+    root: RootIdx,
+    result: Option<&Result<Summary, String>>,
+) -> Option<String> {
+    let failed = match result {
+        Some(Err(error)) => format!("the snapshot failed: {error}"),
+        Some(Ok(summary)) if summary.cancelled => return None,
+        Some(Ok(summary)) if summary.not_durable => String::from(if summary.log_unread {
+            "the log could not be read"
+        } else {
+            "its rows did not reach the disk"
+        }),
+        _ => {
+            troubles.remove(&root);
+            return None;
+        }
+    };
+    let trouble = troubles.entry(root).or_insert_with(Trouble::new);
+    if matches!(result, Some(Ok(summary)) if summary.log_unread) {
+        trouble.unread += 1;
+    }
+    trouble.rest();
+    Some(failed)
+}
+
 fn work<N: Snapshot, R: RowOut>(
     shared: &Shared,
     mut snapshot: N,
@@ -366,24 +490,17 @@ fn work<N: Snapshot, R: RowOut>(
     let _background = BackgroundMode::enter();
     // Roots whose snapshot was matched to their folder in this run.
     let mut claimed: std::collections::HashSet<RootIdx> = std::collections::HashSet::new();
-    loop {
-        let (root, reason) = {
-            let mut state = lock(&shared.state);
-            loop {
-                if state.stop {
-                    return;
-                }
-                if let Some(next) = state.queue.pop_front() {
-                    state.running = Some(next.0);
-                    shared.cancel.store(false, Ordering::Release);
-                    break next;
-                }
-                state = shared
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        };
+    let mut troubles = Troubles::new();
+    while let Some((root, reason)) = next_root(shared, &troubles) {
+        // A repeated walk writes its rows once more, which would only put a
+        // store that is behind further behind: let it catch up first.
+        if let Some(trouble) = troubles.get_mut(&root)
+            && !rows.flush(&shared.cancel)
+        {
+            trouble.until = Instant::now() + FIRST_PAUSE;
+            done_with(shared, Some((root, reason)));
+            continue;
+        }
         observer.started(root);
         let spec = shared
             .roots
@@ -392,7 +509,7 @@ fn work<N: Snapshot, R: RowOut>(
             .iter()
             .find(|spec| spec.root == root)
             .cloned();
-        let summary = spec.and_then(|spec| {
+        let result = spec.map(|spec| {
             if claimed.insert(spec.root) && snapshot.claim_root(spec.root.0, &spec.path).is_err() {
                 claimed.remove(&spec.root);
             }
@@ -405,18 +522,125 @@ fn work<N: Snapshot, R: RowOut>(
                 cancel: &shared.cancel,
                 clock,
                 live: live.map(|log| log as &dyn LiveLog),
+                live_required: troubles
+                    .get(&root)
+                    .is_none_or(|trouble| trouble.unread < UNREAD_WALKS),
             };
-            run(&cfg, &mut source, &mut snapshot, &mut rows).ok()
+            run(&cfg, &mut source, &mut snapshot, &mut rows).map_err(|error| error.to_string())
         });
-        observer.finished(root, summary.as_ref());
-        let mut state = lock(&shared.state);
-        state.running = None;
-        state.stats.runs += 1;
-        state.stats.last = summary;
-        if let Some(again) = state.again.take().filter(|_| !state.stop) {
-            state.queue.push_back(again);
+        let failed = judge(&mut troubles, root, result.as_ref());
+        if let Some(why) = &failed {
+            crate::instrument::log(&format!(
+                "reconcile: a walk of root {} runs again, {why}",
+                root.0
+            ));
         }
-        drop(state);
-        shared.idle.notify_all();
+        let summary = result.and_then(Result::ok);
+        {
+            let mut state = lock(&shared.state);
+            state.stats.runs += 1;
+            state.stats.last = summary;
+        }
+        observer.finished(
+            root,
+            failed.is_some() || summary.is_some_and(|summary| summary.cancelled),
+        );
+        done_with(shared, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(queue: &[u16]) -> Shared {
+        Shared {
+            state: Mutex::new(State {
+                queue: queue.iter().map(|root| (RootIdx(*root), None)).collect(),
+                running: None,
+                again: None,
+                stop: false,
+                stats: Stats::default(),
+            }),
+            roots: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            idle: Condvar::new(),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    /// One pause held up the gaps of every watch, for up to 15 minutes.
+    #[test]
+    fn a_root_that_rests_does_not_hold_up_the_others() {
+        let shared = shared(&[0, 1]);
+        let mut troubles = Troubles::new();
+        let full = Err(String::from("full"));
+        for _ in 0..5 {
+            assert!(judge(&mut troubles, RootIdx(0), Some(&full)).is_some());
+        }
+        let began = Instant::now();
+        let next = next_root(&shared, &troubles);
+        assert_eq!(next.map(|(root, _)| root), Some(RootIdx(1)));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        done_with(&shared, None);
+        // Alone in the queue it is waited for.
+        if let Some(trouble) = troubles.get_mut(&RootIdx(0)) {
+            trouble.until = Instant::now() + Duration::from_millis(200);
+        }
+        let next = next_root(&shared, &troubles);
+        assert_eq!(next.map(|(root, _)| root), Some(RootIdx(0)));
+        assert!(began.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_failures_of_a_root_are_its_own_and_end_with_a_good_walk() {
+        let mut troubles = Troubles::new();
+        let good = Ok(Summary::default());
+        let unread = Ok(Summary {
+            not_durable: true,
+            log_unread: true,
+            ..Summary::default()
+        });
+        let count = |troubles: &Troubles, root| troubles.get(&root).map(|trouble| trouble.unread);
+        let cancelled = Ok(Summary {
+            cancelled: true,
+            ..Summary::default()
+        });
+        for walks in 1..=UNREAD_WALKS {
+            assert!(judge(&mut troubles, RootIdx(0), Some(&unread)).is_some());
+            assert!(judge(&mut troubles, RootIdx(1), Some(&good)).is_none());
+            assert!(judge(&mut troubles, RootIdx(0), Some(&cancelled)).is_none());
+            assert_eq!(count(&troubles, RootIdx(0)), Some(walks));
+        }
+        judge(&mut troubles, RootIdx(1), Some(&unread));
+        assert_eq!(count(&troubles, RootIdx(1)), Some(1));
+        // The walk that did without the log is over, so the count is too.
+        let without = Ok(Summary {
+            log_unread: true,
+            ..Summary::default()
+        });
+        assert!(judge(&mut troubles, RootIdx(0), Some(&without)).is_none());
+        assert!(!troubles.contains_key(&RootIdx(0)));
+    }
+
+    #[test]
+    fn the_pause_doubles_up_to_its_limit() {
+        let mut trouble = Trouble::new();
+        trouble.rest();
+        assert_eq!(trouble.pause, FIRST_PAUSE * 2);
+        for _ in 0..40 {
+            trouble.rest();
+        }
+        assert_eq!(trouble.pause, LONGEST_PAUSE);
+    }
+
+    #[test]
+    fn a_root_that_was_asked_for_meanwhile_is_queued_once() {
+        let shared = shared(&[]);
+        lock(&shared.state).again = Some((RootIdx(3), None));
+        done_with(&shared, Some((RootIdx(3), Some(GapReason::RingFull))));
+        let state = lock(&shared.state);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!((state.running, state.again), (None, None));
     }
 }
