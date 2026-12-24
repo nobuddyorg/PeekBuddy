@@ -190,24 +190,33 @@ mod tests {
     #[test]
     fn accounting_counts_cpu_and_io_of_the_whole_tree() {
         let job = Job::new().unwrap();
-        let mut child = Command::new("cmd")
-            .args(["/c", "dir C:\\Windows\\System32 >nul"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        job.assign(child.as_handle()).unwrap();
-        child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // CPU time is charged in clock ticks of about 15 ms: a listing that
+        // runs between two of them counts as nothing, so more of them run
+        // until one is charged.
+        let mut started = 0;
+        let accounting = loop {
+            let mut child = Command::new("cmd")
+                .args(["/c", "dir C:\\Windows\\System32 >nul"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            job.assign(child.as_handle()).unwrap();
+            started += 1;
+            child.wait().unwrap();
+            let accounting = job.accounting().unwrap();
+            if accounting.user_ticks + accounting.kernel_ticks > 0 {
+                break accounting;
+            }
+            assert!(Instant::now() < deadline, "no CPU time: {accounting:?}");
+        };
+        assert!(accounting.total_processes >= started);
         // The job's count of live processes can lag a moment behind the exit of
         // the child (a console host it started, on a loaded machine).
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut accounting = job.accounting().unwrap();
-        while accounting.active_processes != 0 && Instant::now() < deadline {
+        while job.accounting().unwrap().active_processes != 0 {
+            assert!(Instant::now() < deadline, "a process is still counted");
             std::thread::sleep(Duration::from_millis(20));
-            accounting = job.accounting().unwrap();
         }
-        assert_eq!(accounting.active_processes, 0);
-        assert!(accounting.total_processes >= 1);
-        assert!(accounting.user_ticks + accounting.kernel_ticks > 0);
         // Any process that ran committed far more than a byte.
         assert!(job.peak_process_commit().unwrap() > 100_000);
     }
