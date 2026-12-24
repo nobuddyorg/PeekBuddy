@@ -262,14 +262,25 @@ jobs:
     permissions:
       contents: read
     env:
-      CARGO_BUILD_WARNINGS: deny
+      # A lint that is new in beta is a warning here, not a red night: it is
+      # due when beta becomes stable. Errors, lints the workspace denies and
+      # failing tests stay red.
+      CARGO_BUILD_WARNINGS: warn
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Beta toolchain
         run: rustup toolchain install beta --profile minimal --component clippy
-      - run: cargo +beta clippy --workspace --all-targets --all-features --locked
+      - name: Clippy
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          cargo +beta clippy --workspace --all-targets --all-features --locked 2>&1 | tee clippy.log
+          grep '^warning: ' clippy.log | grep -v ' generated [0-9]* warning' | sort -u | while read -r line; do
+            echo "::warning title=new in beta::${line#warning: }"
+          done || true
       # The tests run even when clippy fails: a new lint hid them for two nights.
       - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         if: ${{ !cancelled() }}
