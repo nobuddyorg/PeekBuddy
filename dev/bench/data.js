@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798362674419,
+  "lastUpdate": 1798363265098,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -5981,6 +5981,138 @@ window.BENCHMARK_DATA = {
           {
             "name": "viewer/scroll_frame_p99",
             "value": 409750,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "440ecbf3a2c7f5750cbd5f0f9a9420215a94e754",
+          "message": "ci(nightly): only warn about lints new in beta (#791)\n\nA lint that a Rust beta adds failed the night before anyone could act on\nit. It is an annotation now. Errors, lints the workspace denies and\nfailing tests still fail the job.\n\n\nClaude-Session: https://claude.ai/code/session_01UrEomNUaEtME22yUz7ftck\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T09:35:04Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/440ecbf3a2c7f5750cbd5f0f9a9420215a94e754"
+        },
+        "date": 1798363262348,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "filter/eval_6_long_names",
+            "value": 1328.0945210686898,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/eval_6_names",
+            "value": 806.7792252697162,
+            "unit": "ns"
+          },
+          {
+            "name": "filter/mark_6_names",
+            "value": 814.8432893647052,
+            "unit": "ns"
+          },
+          {
+            "name": "metrics/process_list_300",
+            "value": 1058.0218091567172,
+            "unit": "ns"
+          },
+          {
+            "name": "name/fold_50_units",
+            "value": 35.419118311659204,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/extended/64kib",
+            "value": 3064.4278699373126,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/full/64kib",
+            "value": 3139.8527051964884,
+            "unit": "ns"
+          },
+          {
+            "name": "notify_parse/plain/64kib",
+            "value": 5190.691280632119,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/counters_event",
+            "value": 0.3377128331137452,
+            "unit": "ns"
+          },
+          {
+            "name": "perf/milestone_record",
+            "value": 14.116318932442805,
+            "unit": "ns"
+          },
+          {
+            "name": "reconcile/walk_unchanged_2000",
+            "value": 1118059.3408613445,
+            "unit": "ns"
+          },
+          {
+            "name": "reparse/classify_8",
+            "value": 23.450695882848144,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_events_50_rules",
+            "value": 11074.056669051377,
+            "unit": "ns"
+          },
+          {
+            "name": "rules/eval_6_long_events_50_rules",
+            "value": 15689.973836459165,
+            "unit": "ns"
+          },
+          {
+            "name": "store/batch_insert_1000",
+            "value": 3792203.095238095,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_hit_1000",
+            "value": 50787.56052558287,
+            "unit": "ns"
+          },
+          {
+            "name": "store/intern_miss_1000",
+            "value": 3511011.4583333335,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/compact_scroll_frame_p95",
+            "value": 2956825,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_build_12800",
+            "value": 3950450.698412698,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/folds_feed_200_on_12800",
+            "value": 741370.6712962963,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p95",
+            "value": 460350,
+            "unit": "ns"
+          },
+          {
+            "name": "viewer/scroll_frame_p99",
+            "value": 487600,
             "unit": "ns"
           }
         ]
