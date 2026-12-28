@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798451975150,
+  "lastUpdate": 1798452717663,
   "repoUrl": "https://github.com/nobuddyorg/PeekBuddy",
   "entries": {
     "benches (windows-2025)": [
@@ -15401,6 +15401,173 @@ window.BENCHMARK_DATA = {
           {
             "name": "query.subtree_root_scroll_1m",
             "value": 2103320.833333333,
+            "unit": "ns"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Matthias Eggert",
+            "username": "besessener",
+            "email": "8039350+besessener@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "440ecbf3a2c7f5750cbd5f0f9a9420215a94e754",
+          "message": "ci(nightly): only warn about lints new in beta (#791)\n\nA lint that a Rust beta adds failed the night before anyone could act on\nit. It is an annotation now. Errors, lints the workspace denies and\nfailing tests still fail the job.\n\n\nClaude-Session: https://claude.ai/code/session_01UrEomNUaEtME22yUz7ftck\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T09:35:04Z",
+          "url": "https://github.com/nobuddyorg/PeekBuddy/commit/440ecbf3a2c7f5750cbd5f0f9a9420215a94e754"
+        },
+        "date": 1798452715402,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "query.broad_name_rare_kind_1m",
+            "value": 5584794.444444444,
+            "unit": "ns"
+          },
+          {
+            "name": "query.changes_since_1m",
+            "value": 1092496150,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_hidden_count",
+            "value": 246843083.33333334,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_name_nowhere",
+            "value": 286259375,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_open",
+            "value": 3329654.4270833335,
+            "unit": "ns"
+          },
+          {
+            "name": "query.days336_scroll_200_pages",
+            "value": 429986275,
+            "unit": "ns"
+          },
+          {
+            "name": "query.export_1m_rows",
+            "value": 2361944750,
+            "unit": "ns"
+          },
+          {
+            "name": "query.export_name_1m_rows",
+            "value": 2506406200,
+            "unit": "ns"
+          },
+          {
+            "name": "query.filtered_first_1m",
+            "value": 4995064.118629908,
+            "unit": "ns"
+          },
+          {
+            "name": "query.filtered_first_default_1m",
+            "value": 5288071.428571429,
+            "unit": "ns"
+          },
+          {
+            "name": "query.fts_lookup_10m",
+            "value": 14239550.43859649,
+            "unit": "ns"
+          },
+          {
+            "name": "query.fts_lookup_root_1m",
+            "value": 10692340,
+            "unit": "ns"
+          },
+          {
+            "name": "query.hidden_count_10m",
+            "value": 464759000,
+            "unit": "ns"
+          },
+          {
+            "name": "query.hidden_count_1m",
+            "value": 50976192.41071428,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_first_1m",
+            "value": 241216075,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_poll_1m",
+            "value": 1020539.3225806451,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_dat_scroll_1m",
+            "value": 1451841.3157894737,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_first_1m",
+            "value": 495468525,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_poll_1m",
+            "value": 1041364.4471153846,
+            "unit": "ns"
+          },
+          {
+            "name": "query.name_e1_scroll_1m",
+            "value": 5194915,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_keyset_10m",
+            "value": 1100789.1666666667,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_keyset_default_10m",
+            "value": 1128583.59375,
+            "unit": "ns"
+          },
+          {
+            "name": "query.page_newest_default_1m",
+            "value": 1141764.8317267038,
+            "unit": "ns"
+          },
+          {
+            "name": "query.regex_post_filter_1m",
+            "value": 868376050,
+            "unit": "ns"
+          },
+          {
+            "name": "query.regex_post_filter_1m_pages",
+            "value": 648739900,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_resolve_10m",
+            "value": 4956350.879120879,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_first_1m",
+            "value": 187796016.66666666,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_poll_1m",
+            "value": 1076842.5,
+            "unit": "ns"
+          },
+          {
+            "name": "query.subtree_root_scroll_1m",
+            "value": 1515481.5555555555,
             "unit": "ns"
           }
         ]
