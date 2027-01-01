@@ -31,7 +31,7 @@ tracy-client = { workspace = true, optional = true }
 # asked for `wgpu_no_default_features` and the DX12 backend comes from the
 # `wgpu` line below.
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
-eframe = { version = "=0.37.0", default-features = false, features = [
+eframe = { version = "=0.38.1", default-features = false, features = [
   "accesskit",
   "default_fonts",
   "wgpu_no_default_features",
@@ -42,7 +42,7 @@ wgpu = { workspace = true }
 # first, about 255 MB less private bytes than wgpu, and falls back to wgpu
 # when the machine has no OpenGL 2.0 driver, so both are built in.
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-eframe = { version = "=0.37.0", default-features = false, features = [
+eframe = { version = "=0.38.1", default-features = false, features = [
   "accesskit",
   "default_fonts",
   "glow",
